@@ -407,6 +407,7 @@ async fn check_channels() -> Vec<CheckResult> {
             )];
         }
     };
+    #[cfg(any(feature = "discord", feature = "telegram"))]
     use crate::gateway::parse::token_is_resolved;
 
     let tg = &config.gateway.telegram;

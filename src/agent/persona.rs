@@ -136,6 +136,7 @@ impl PersonaRegistry {
     }
 
     /// Every persona, default first.
+    #[cfg_attr(not(feature = "web-api"), allow(dead_code))]
     pub fn list(&self) -> &[Persona] {
         &self.personas
     }

@@ -369,6 +369,27 @@ async fn main() -> anyhow::Result<()> {
         Some(Commands::Tui) | None => {
             info!("Starting OpenShield TUI");
 
+            report_missing_gateway_feature(
+                "discord",
+                config.gateway.discord.enabled,
+                cfg!(feature = "discord"),
+            );
+            report_missing_gateway_feature(
+                "telegram",
+                config.gateway.telegram.enabled,
+                cfg!(feature = "telegram"),
+            );
+            report_missing_gateway_feature(
+                "slack",
+                config.gateway.slack.enabled,
+                cfg!(feature = "slack"),
+            );
+            report_missing_gateway_feature(
+                "matrix",
+                config.gateway.matrix.enabled,
+                cfg!(feature = "matrix"),
+            );
+
             if crate::gateway_channels_hint(&config) {
                 eprintln!(
                     "Channels now run inside `openshield serve`, not the TUI.\nStart `openshield serve` to enable Telegram or Discord."
@@ -1613,13 +1634,13 @@ async fn main() -> anyhow::Result<()> {
             println!("{}", openshield_eval::format_output(&output)?);
         }
         #[cfg(feature = "web-api")]
-        #[cfg(feature = "web-api")]
         Some(Commands::Pair { addr }) => {
             if let Err(e) = pair_cli(addr).await {
                 eprintln!("❌ {}", e);
                 std::process::exit(1);
             }
         }
+        #[cfg(feature = "web-api")]
         Some(Commands::Serve { addr }) => {
             let desktop = config.desktop.clone();
             if !desktop.enabled {
@@ -1734,6 +1755,14 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+fn report_missing_gateway_feature(platform: &str, enabled: bool, compiled: bool) {
+    if let Some(msg) = crate::gateway::missing_feature_warning(platform, enabled, compiled) {
+        tracing::warn!("{msg}");
+        eprintln!("{msg}");
+        debug_log(&msg);
+    }
 }
 
 /// Append a line to the persistent debug log at
