@@ -57,6 +57,7 @@ pub fn mcp_tool_key(server: &str, tool: &str) -> String {
 }
 
 /// Split an `mcp:<server>:<tool>` key. Server names never contain ':'.
+#[cfg_attr(not(feature = "web-api"), allow(dead_code))]
 pub fn parse_mcp_tool_key(key: &str) -> Option<(&str, &str)> {
     let rest = key.strip_prefix("mcp:")?;
     let (server, tool) = rest.split_once(':')?;
@@ -186,6 +187,7 @@ pub fn builtin_tool_names() -> Vec<String> {
 }
 
 /// Where a tool comes from, for the desktop tool manager.
+#[cfg_attr(not(feature = "web-api"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolSource {
@@ -197,6 +199,7 @@ pub enum ToolSource {
 }
 
 /// One row of the tool catalog: every registered tool, enabled or not.
+#[cfg_attr(not(feature = "web-api"), allow(dead_code))]
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ToolCatalogEntry {
     pub name: String,
@@ -208,6 +211,7 @@ pub struct ToolCatalogEntry {
 }
 
 /// Every registered tool with its source, ignoring the disabled set.
+#[cfg_attr(not(feature = "web-api"), allow(dead_code))]
 pub fn tool_catalog() -> Vec<ToolCatalogEntry> {
     fn push(out: &mut Vec<ToolCatalogEntry>, tools: &[Arc<dyn Tool>], source: ToolSource) {
         for t in tools {

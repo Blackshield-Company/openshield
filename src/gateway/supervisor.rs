@@ -18,7 +18,9 @@ use crate::gateway::adapter::{
     RateLimiter,
 };
 use crate::gateway::allowlist::Allowlist;
-use crate::gateway::parse::{BuiltinCommand, ButtonDecision, redact_outbound, token_is_resolved};
+#[cfg(any(feature = "discord", feature = "telegram"))]
+use crate::gateway::parse::token_is_resolved;
+use crate::gateway::parse::{BuiltinCommand, ButtonDecision, redact_outbound};
 use crate::gateway::platform::Platform;
 use crate::gateway::session_map::{ChannelKey, SessionMap};
 
@@ -538,7 +540,36 @@ pub fn channels_configured(config: &crate::config::Config) -> bool {
 }
 
 async fn run(state: AppState, mut shutdown: watch::Receiver<bool>) -> Result<()> {
+    #[cfg_attr(not(any(feature = "discord", feature = "telegram")), allow(unused_mut))]
     let mut adapters: HashMap<Platform, Arc<dyn ChannelAdapter>> = HashMap::new();
+
+    for (platform, enabled, compiled) in [
+        (
+            "telegram",
+            state.config.gateway.telegram.enabled,
+            cfg!(feature = "telegram"),
+        ),
+        (
+            "discord",
+            state.config.gateway.discord.enabled,
+            cfg!(feature = "discord"),
+        ),
+        (
+            "slack",
+            state.config.gateway.slack.enabled,
+            cfg!(feature = "slack"),
+        ),
+        (
+            "matrix",
+            state.config.gateway.matrix.enabled,
+            cfg!(feature = "matrix"),
+        ),
+    ] {
+        if let Some(message) = crate::gateway::missing_feature_warning(platform, enabled, compiled)
+        {
+            warn!("{message}");
+        }
+    }
 
     #[cfg(feature = "telegram")]
     {
@@ -555,13 +586,6 @@ async fn run(state: AppState, mut shutdown: watch::Receiver<bool>) -> Result<()>
             }
         }
     }
-    #[cfg(not(feature = "telegram"))]
-    if state.config.gateway.telegram.enabled {
-        warn!(
-            "Telegram is enabled in config but this binary was built without the telegram feature"
-        );
-    }
-
     #[cfg(feature = "discord")]
     {
         let dc = &state.config.gateway.discord;
@@ -576,11 +600,6 @@ async fn run(state: AppState, mut shutdown: watch::Receiver<bool>) -> Result<()>
             }
         }
     }
-    #[cfg(not(feature = "discord"))]
-    if state.config.gateway.discord.enabled {
-        warn!("Discord is enabled in config but this binary was built without the discord feature");
-    }
-
     if state.config.gateway.slack.enabled {
         warn!("Slack gateway is scaffolding only and is not started by openshield serve");
     }

@@ -4,12 +4,17 @@ use crate::config::Config;
 use openshield_sdk::ModuleHost;
 
 /// Build a [`ModuleHost`] from the loaded OpenShield config.
+#[cfg_attr(not(any(feature = "replay", feature = "eval")), allow(dead_code))]
 pub fn host_from_config(config: &Config) -> ModuleHost {
     host_from_parts(config, None)
 }
 
 /// Like [`host_from_config`], with an explicit config directory for
 /// embedded hosts that have no XDG paths.
+#[cfg_attr(
+    not(any(feature = "replay", feature = "eval", feature = "web-api")),
+    allow(dead_code)
+)]
 pub fn host_from_parts(config: &Config, config_dir: Option<std::path::PathBuf>) -> ModuleHost {
     let mut rates = Vec::new();
     for provider in config.providers.values() {

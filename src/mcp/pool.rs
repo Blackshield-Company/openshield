@@ -359,6 +359,7 @@ impl McpPool {
 
     /// Live status, or None when the pool is not managing `name` (disabled,
     /// not configured, or the pool is inactive).
+    #[cfg_attr(not(feature = "web-api"), allow(dead_code))]
     pub fn status(&self, name: &str) -> Option<ServerStatus> {
         self.shared(name).map(|s| s.status())
     }
@@ -377,6 +378,7 @@ impl McpPool {
     }
 
     /// Tools reported by a connected server (empty unless connected).
+    #[cfg_attr(not(feature = "web-api"), allow(dead_code))]
     pub fn tools(&self, name: &str) -> Vec<McpTool> {
         match self.shared(name) {
             Some(s) if s.status().state == ServerState::Connected => s.tools(),
