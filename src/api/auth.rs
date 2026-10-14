@@ -331,17 +331,16 @@ pub fn cors_layer(extra: Vec<String>) -> tower_http::cors::CorsLayer {
 /// The token is 64 hex chars (two UUIDv4s, no hyphens). The file is created
 /// with mode 0600 on unix so only the owner can read it.
 pub fn ensure_token_file(path: &str) -> anyhow::Result<String> {
-    let expanded = shellexpand::tilde(path).to_string();
-    let path = std::path::Path::new(&expanded);
+    let path = crate::paths::resolve_user_path(path);
 
-    match std::fs::read_to_string(path) {
+    match std::fs::read_to_string(&path) {
         Ok(existing) => {
             let token = existing.trim().to_string();
             if !token.is_empty() {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
                 }
                 return Ok(token);
             }
@@ -358,7 +357,7 @@ pub fn ensure_token_file(path: &str) -> anyhow::Result<String> {
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    crate::config::write_private(path, format!("{token}\n"))?;
+    crate::config::write_private(&path, format!("{token}\n"))?;
     tracing::info!("Generated desktop auth token at {}", path.display());
     Ok(token)
 }
