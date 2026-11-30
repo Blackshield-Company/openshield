@@ -1,6 +1,6 @@
 /// Direct ANSI rendering for the splash screen.
-/// Displays the OpenShield banner with Blackshield sigil art, version info, and session details.
-/// Styled after the Hermes Agent TUI launch screen.
+/// Displays the OpenShield banner with the Black Steel shield, version info,
+/// session details and a live prompt.
 ///
 /// ANTI-FLICKER: Uses a static flag to only clear+draw once. Subsequent calls
 /// just re-flush the existing buffer. This eliminates the seizure-inducing
@@ -18,7 +18,6 @@ use crossterm::{
 use crate::tui::App;
 use crate::tui::ascii_art;
 use crate::tui::sprites::Sprite;
-use crate::tui::theme::{ansi_fg, ansi_reset, current_theme};
 
 static SPLASH_DRAWN: AtomicBool = AtomicBool::new(false);
 
@@ -37,7 +36,7 @@ static SPRITE_FRAME: AtomicUsize = AtomicUsize::new(0);
 const TICKS_PER_FRAME: usize = 10;
 
 /// Draw the full-screen splash screen using direct ANSI output.
-/// Dismissed by any keypress.
+/// Dismissed by the first keypress, which also reaches the input line.
 ///
 /// Anti-flicker: only clears and redraws on the first call. After that,
 /// the screen stays static until the user dismisses it — except the mascot
@@ -67,6 +66,7 @@ pub fn draw_splash_screen(app: &App, term_width: u16, term_height: u16) -> io::R
             branch: detect_git_branch(&directory),
             session: app.session_id.clone(),
             directory,
+            show_shield: app.sprite.is_none(),
         };
 
         // Get banner text
@@ -144,7 +144,14 @@ pub fn draw_splash_screen(app: &App, term_width: u16, term_height: u16) -> io::R
                 let x = (term_width.saturating_sub(max_width as u16)) / 2;
                 (x, vertical_offset)
             };
-            draw_sprite_frame(&mut out, sprite, 0, top, x, max_width)?;
+            draw_sprite_frame(
+                &mut out,
+                sprite.frames_for(app.sprite_state()),
+                0,
+                top,
+                x,
+                max_width,
+            )?;
             SPRITE_TOP.store(top as usize, Ordering::Relaxed);
             SPRITE_X.store(x as usize, Ordering::Relaxed);
             SPRITE_HEIGHT.store(sprite_height as usize, Ordering::Relaxed);
@@ -152,12 +159,9 @@ pub fn draw_splash_screen(app: &App, term_width: u16, term_height: u16) -> io::R
             SPRITE_FRAME.store(0, Ordering::Relaxed);
         }
 
-        // "Press any key" prompt
-        let prompt = format!(
-            "{}Press any key to start{}",
-            ansi_fg(current_theme().accent),
-            ansi_reset()
-        );
+        // Live prompt: the first keystroke dismisses the splash and lands in
+        // the input line (see handle_input), so there is no key gate.
+        let prompt = ascii_art::splash_prompt();
         let prompt_x = (term_width.saturating_sub(visible_width(&prompt) as u16)) / 2;
         queue!(
             out,
@@ -170,20 +174,45 @@ pub fn draw_splash_screen(app: &App, term_width: u16, term_height: u16) -> io::R
 
         // Mark as drawn so we never clear again
         SPLASH_DRAWN.store(true, Ordering::Relaxed);
-    } else if app.sprite.as_ref().is_some_and(|s| s.frame_count() > 1)
+    } else if app.reduced_motion
         && SPRITE_HEIGHT.load(Ordering::Relaxed) > 0
+        && SPRITE_FRAME.load(Ordering::Relaxed) != 0
+        && let Some(sprite) = app.sprite.as_ref()
+    {
+        // Reduced motion switched on mid-animation: settle on the still
+        // (first) frame and stop.
+        let top = SPRITE_TOP.load(Ordering::Relaxed) as u16;
+        let x = SPRITE_X.load(Ordering::Relaxed) as u16;
+        let max_width = SPRITE_MAX_WIDTH.load(Ordering::Relaxed);
+        draw_sprite_frame(
+            &mut out,
+            sprite.frames_for(app.sprite_state()),
+            0,
+            top,
+            x,
+            max_width,
+        )?;
+        SPRITE_FRAME.store(0, Ordering::Relaxed);
+        out.flush()?;
+    } else if sprite_animates(
+        app.sprite
+            .as_ref()
+            .map_or(0, |s| s.frames_for(app.sprite_state()).len()),
+        app.reduced_motion,
+    ) && SPRITE_HEIGHT.load(Ordering::Relaxed) > 0
     {
         // Animated redraw: only the sprite region, in place, on frame change.
         // Same-width frames overwrite cleanly (rows are padded to the frame
         // max width), so no full-screen clear is needed.
         let tick = SPLASH_TICK.fetch_add(1, Ordering::Relaxed);
         let sprite = app.sprite.as_ref().expect("checked above");
-        let frame_idx = (tick / TICKS_PER_FRAME) % sprite.frame_count();
+        let frames = sprite.frames_for(app.sprite_state());
+        let frame_idx = (tick / TICKS_PER_FRAME) % frames.len();
         if frame_idx != SPRITE_FRAME.load(Ordering::Relaxed) {
             let top = SPRITE_TOP.load(Ordering::Relaxed) as u16;
             let x = SPRITE_X.load(Ordering::Relaxed) as u16;
             let max_width = SPRITE_MAX_WIDTH.load(Ordering::Relaxed);
-            draw_sprite_frame(&mut out, sprite, frame_idx, top, x, max_width)?;
+            draw_sprite_frame(&mut out, frames, frame_idx, top, x, max_width)?;
             SPRITE_FRAME.store(frame_idx, Ordering::Relaxed);
             out.flush()?;
         }
@@ -192,17 +221,25 @@ pub fn draw_splash_screen(app: &App, term_width: u16, term_height: u16) -> io::R
     Ok(())
 }
 
+/// True when the splash sprite should animate: it has more than one frame
+/// and reduced motion is off. Otherwise the first frame stays on screen.
+pub(crate) fn sprite_animates(frame_count: usize, reduced_motion: bool) -> bool {
+    frame_count > 1 && !reduced_motion
+}
+
 /// Draw one sprite frame at (`left`, `top`), padding rows to `max_width`
 /// so a previous (longer) frame never leaves residue behind.
 fn draw_sprite_frame(
     out: &mut impl Write,
-    sprite: &Sprite,
+    frames: &[String],
     frame_idx: usize,
     top: u16,
     left: u16,
     max_width: usize,
 ) -> io::Result<()> {
-    let frame = &sprite.frames[frame_idx % sprite.frame_count()];
+    let Some(frame) = frames.get(frame_idx % frames.len().max(1)) else {
+        return Ok(());
+    };
     for (i, line) in frame.lines().enumerate() {
         let visible = visible_width(line);
         let padding = max_width.saturating_sub(visible);
@@ -217,11 +254,17 @@ fn draw_sprite_frame(
     Ok(())
 }
 
-/// Height of the tallest frame (all frames occupy the same row band).
-pub(crate) fn max_frame_height(sprite: &Sprite) -> usize {
+/// Every frame of every animation state.
+fn all_frames(sprite: &Sprite) -> impl Iterator<Item = &String> {
     sprite
         .frames
         .iter()
+        .chain(sprite.states.iter().flat_map(|(_, f)| f.iter()))
+}
+
+/// Height of the tallest frame (all frames occupy the same row band).
+pub(crate) fn max_frame_height(sprite: &Sprite) -> usize {
+    all_frames(sprite)
         .map(|f| f.lines().count())
         .max()
         .unwrap_or(0)
@@ -229,9 +272,7 @@ pub(crate) fn max_frame_height(sprite: &Sprite) -> usize {
 
 /// Widest visible line across all frames — the frame band's clear width.
 pub(crate) fn sprite_max_frame_width(sprite: &Sprite) -> usize {
-    sprite
-        .frames
-        .iter()
+    all_frames(sprite)
         .flat_map(|f| f.lines())
         .map(visible_width)
         .max()
@@ -287,6 +328,34 @@ pub(crate) fn visible_width(s: &str) -> usize {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reduced_motion_keeps_sprite_still() {
+        assert!(sprite_animates(2, false));
+        assert!(!sprite_animates(2, true));
+        assert!(!sprite_animates(1, false));
+        assert!(!sprite_animates(0, false));
+    }
+
+    /// The stock knight animates, so reduced motion has frames to suppress,
+    /// and the still frame is the first frame of each state.
+    #[test]
+    fn stock_knight_has_still_frame_per_state() {
+        use crate::tui::sprites::SpriteState;
+        let sprite = crate::tui::sprites::load_stock_sprite();
+        for state in [
+            SpriteState::Idle,
+            SpriteState::Thinking,
+            SpriteState::Working,
+            SpriteState::Success,
+            SpriteState::Error,
+        ] {
+            let frames = sprite.frames_for(state);
+            assert!(!frames.is_empty(), "{state:?} has a still frame");
+            assert!(sprite_animates(frames.len(), false), "{state:?} animates");
+            assert!(!sprite_animates(frames.len(), true), "{state:?} still");
+        }
+    }
+
     /// Diagnostic + regression: the side-by-side layout decision with the
     /// real banner at a realistic terminal size (200x60). The sprite must
     /// fit to the left of the banner content inside its vertical band.
@@ -299,6 +368,7 @@ mod tests {
             branch: "main".to_string(),
             session: "test-session".to_string(),
             directory: "/tmp/test".to_string(),
+            show_shield: false,
         };
         let term_width = 200u16;
         let term_height = 60u16;
@@ -345,5 +415,29 @@ mod tests {
         // No overlap: sprite's right edge stays SPRITE_GAP left of content.
         let sprite_x = band_min_start - SPRITE_GAP as usize - sprite_width;
         assert!(sprite_x + sprite_width + SPRITE_GAP as usize <= band_min_start);
+    }
+
+    /// The stock sprite must never be taller than the banner, otherwise the
+    /// side-by-side layout is skipped and the sprite stacks above it.
+    #[test]
+    fn stock_sprite_no_taller_than_banner() {
+        let info = ascii_art::SplashInfo {
+            model: "k3".to_string(),
+            provider: "kimi".to_string(),
+            permissions: "coding".to_string(),
+            branch: "main".to_string(),
+            session: "test-session".to_string(),
+            directory: "/tmp/test".to_string(),
+            show_shield: false,
+        };
+        let sprite = crate::tui::sprites::load_stock_sprite();
+        let sprite_height = max_frame_height(&sprite);
+        for width in [100usize, 120, 160, 200] {
+            let banner_height = ascii_art::banner(width, &info).lines().count();
+            assert!(
+                sprite_height <= banner_height,
+                "sprite ({sprite_height} rows) taller than banner ({banner_height} rows) at {width} cols"
+            );
+        }
     }
 }

@@ -173,6 +173,14 @@ pub async fn run_checks(auto_fix: bool) -> Result<DoctorReport> {
     // Check 7: Session exports directory
     report.checks.push(check_sessions_dir().await);
 
+    // Check 8: Built-in companion modules
+    report.checks.push(check_modules().await);
+
+    // Check 9: Channels (Telegram / Discord)
+    for check in check_channels().await {
+        report.checks.push(check);
+    }
+
     // Auto-fix if requested
     if auto_fix {
         for check in &report.checks {
@@ -207,12 +215,14 @@ async fn check_config() -> CheckResult {
             if contents.trim().is_empty() {
                 return CheckResult::critical("Config", "Config file is empty", true);
             }
-            match toml::from_str::<serde_json::Value>(&contents) {
+            // Valid TOML is not enough: every command deserializes it into
+            // `Config`, so a wrong type or a missing field breaks them all.
+            match toml::from_str::<crate::config::Config>(&contents) {
                 Ok(_) => CheckResult::healthy(
                     "Config",
-                    format!("Valid TOML at {}", config_path.display()),
+                    format!("Valid config at {}", config_path.display()),
                 ),
-                Err(e) => CheckResult::critical("Config", format!("Invalid TOML: {}", e), true),
+                Err(e) => CheckResult::critical("Config", format!("Invalid config: {}", e), true),
             }
         }
         Err(e) => CheckResult::critical("Config", format!("Cannot read config: {}", e), false),
@@ -385,6 +395,147 @@ async fn check_sessions_dir() -> CheckResult {
     }
 }
 
+async fn check_modules() -> CheckResult {
+    let config = crate::config::Config::load_or_default()
+        .unwrap_or_else(|_| crate::config::Config::default());
+    CheckResult::healthy("Modules", crate::modules::doctor_message(&config))
+}
+
+async fn check_channels() -> Vec<CheckResult> {
+    let mut out = Vec::new();
+    let config = match crate::config::Config::load_or_default() {
+        Ok(c) => c,
+        Err(e) => {
+            return vec![CheckResult::warning(
+                "Channels",
+                format!("Cannot load config: {e}"),
+                false,
+            )];
+        }
+    };
+    use crate::gateway::parse::token_is_resolved;
+
+    let tg = &config.gateway.telegram;
+    if tg.enabled {
+        #[cfg(not(feature = "telegram"))]
+        out.push(CheckResult::critical(
+            "Telegram",
+            "Enabled in config, but this binary was built without the telegram feature",
+            false,
+        ));
+        #[cfg(feature = "telegram")]
+        {
+            if !token_is_resolved(&tg.bot_token) {
+                out.push(CheckResult::critical(
+                    "Telegram",
+                    "Enabled, but TELEGRAM_BOT_TOKEN is missing or still a ${ENV} placeholder",
+                    false,
+                ));
+            } else if tg.allowed_users.is_empty() {
+                out.push(CheckResult::warning(
+                    "Telegram",
+                    "Enabled with an empty user allowlist; only /pair will be accepted until someone pairs",
+                    false,
+                ));
+            } else {
+                out.push(CheckResult::healthy(
+                    "Telegram",
+                    format!("Enabled, {} allowlisted user(s)", tg.allowed_users.len()),
+                ));
+            }
+        }
+    } else {
+        out.push(CheckResult::healthy("Telegram", "Disabled"));
+    }
+
+    let dc = &config.gateway.discord;
+    if dc.enabled {
+        #[cfg(not(feature = "discord"))]
+        out.push(CheckResult::critical(
+            "Discord",
+            "Enabled in config, but this binary was built without the discord feature",
+            false,
+        ));
+        #[cfg(feature = "discord")]
+        {
+            if !token_is_resolved(&dc.bot_token) {
+                out.push(CheckResult::critical(
+                    "Discord",
+                    "Enabled, but DISCORD_BOT_TOKEN is missing or still a ${ENV} placeholder",
+                    false,
+                ));
+            } else if dc.allowed_users.is_empty() {
+                out.push(CheckResult::warning(
+                    "Discord",
+                    "Enabled with an empty user allowlist; only /pair will be accepted until someone pairs",
+                    false,
+                ));
+            } else {
+                out.push(CheckResult::healthy(
+                    "Discord",
+                    format!("Enabled, {} allowlisted user(s)", dc.allowed_users.len()),
+                ));
+            }
+        }
+    } else {
+        out.push(CheckResult::healthy("Discord", "Disabled"));
+    }
+
+    if config.gateway.slack.enabled {
+        out.push(CheckResult::warning(
+            "Slack",
+            "Enabled in config, but the Slack adapter is scaffolding only and is not started by openshield serve",
+            false,
+        ));
+    }
+    if config.gateway.matrix.enabled {
+        out.push(CheckResult::warning(
+            "Matrix",
+            "Enabled in config, but the Matrix adapter is scaffolding only and is not started by openshield serve",
+            false,
+        ));
+    }
+
+    let allow_path = if config.gateway.allowlist_path.trim().is_empty() {
+        crate::gateway::allowlist::default_path()
+    } else {
+        std::path::PathBuf::from(shellexpand::tilde(&config.gateway.allowlist_path).as_ref())
+    };
+    if allow_path.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&allow_path) {
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    out.push(CheckResult::warning(
+                        "Channels allowlist",
+                        format!("{} mode is {:o}; expected 0600", allow_path.display(), mode),
+                        false,
+                    ));
+                }
+            }
+        }
+    }
+    if let Ok(list) = crate::gateway::allowlist::from_config(&config) {
+        use crate::gateway::platform::Platform;
+        let tg_n = list.user_count(Platform::Telegram);
+        let dc_n = list.user_count(Platform::Discord);
+        if tg_n + dc_n > 0 {
+            out.push(CheckResult::healthy(
+                "Channels allowlist",
+                format!(
+                    "{}: {} telegram, {} discord",
+                    list.path().display(),
+                    tg_n,
+                    dc_n
+                ),
+            ));
+        }
+    }
+    out
+}
+
 async fn try_fix(component: &str) -> Result<String> {
     match component {
         "Config" => {
@@ -392,15 +543,8 @@ async fn try_fix(component: &str) -> Result<String> {
                 .unwrap_or_else(|| std::path::PathBuf::from("."))
                 .join("openshield");
             std::fs::create_dir_all(&config_dir)?;
-            let default_config = crate::config::Config::default();
-            let toml = toml::to_string_pretty(&default_config)
-                .context("Failed to serialize default config")?;
             let config_path = config_dir.join("config.toml");
-            std::fs::write(&config_path, toml).context("Failed to write default config")?;
-            Ok(format!(
-                "Created default config at {}",
-                config_path.display()
-            ))
+            write_default_config(&config_path)
         }
         "Memory DB" => {
             let data_dir = dirs::data_dir()
@@ -448,5 +592,177 @@ async fn try_fix(component: &str) -> Result<String> {
             ))
         }
         _ => Err(anyhow::anyhow!("No fix available for {}", component)),
+    }
+}
+
+/// Write `Config::default()` to `config_path`, backing up a non-empty existing
+/// file first. The first backup is `config.toml.bak`. If that path already
+/// exists, a timestamped `config.toml.bak-<YYYYMMDDThhmmssZ>` is used instead.
+/// A non-empty config is never overwritten unless that backup was written.
+pub(crate) fn write_default_config(config_path: &std::path::Path) -> Result<String> {
+    if let Some(parent) = config_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let backup = backup_existing_config(config_path)?;
+    let default_config = crate::config::Config::default();
+    let toml = default_config
+        .to_toml_for_disk()
+        .context("Failed to serialize default config")?;
+    crate::config::write_private(config_path, &toml).context("Failed to write default config")?;
+    Ok(match backup {
+        Some(bak) => format!(
+            "Created default config at {} (previous config saved to {})",
+            config_path.display(),
+            bak.display()
+        ),
+        None => format!("Created default config at {}", config_path.display()),
+    })
+}
+
+/// Copy a non-empty existing config to a backup path. Returns `Ok(None)` when
+/// the file is missing or empty (those can be replaced without a backup).
+/// Fails without touching `config_path` if the backup cannot be written.
+pub(crate) fn backup_existing_config(
+    config_path: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>> {
+    if !config_path.exists() {
+        return Ok(None);
+    }
+    let contents =
+        std::fs::read(config_path).context("Failed to read existing config for backup")?;
+    if contents.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    let bak = unique_config_backup_path(config_path);
+    crate::config::write_private(&bak, &contents).with_context(|| {
+        format!(
+            "Failed to write config backup at {}; leaving existing config in place",
+            bak.display()
+        )
+    })?;
+    Ok(Some(bak))
+}
+
+fn unique_config_backup_path(config_path: &std::path::Path) -> std::path::PathBuf {
+    let parent = config_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let plain = parent.join("config.toml.bak");
+    if !plain.exists() {
+        return plain;
+    }
+    let ts = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    let stamped = parent.join(format!("config.toml.bak-{ts}"));
+    if !stamped.exists() {
+        return stamped;
+    }
+    for i in 1..1000 {
+        let candidate = parent.join(format!("config.toml.bak-{ts}-{i}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    parent.join(format!(
+        "config.toml.bak-{ts}-{}",
+        uuid::Uuid::new_v4().simple()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openshield-doctor-cfg-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_config_fix_writes_bak_before_overwrite() {
+        let dir = scratch();
+        let path = dir.join("config.toml");
+        let original = "default_model = \"keep-me\"\n";
+        std::fs::write(&path, original).unwrap();
+
+        let msg = write_default_config(&path).unwrap();
+        let bak = dir.join("config.toml.bak");
+        assert!(bak.exists(), "expected config.toml.bak");
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), original);
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        assert_ne!(rewritten, original);
+        assert!(!rewritten.trim().is_empty());
+        assert!(msg.contains("config.toml.bak"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_config_fix_timestamps_bak_if_present() {
+        let dir = scratch();
+        let path = dir.join("config.toml");
+        std::fs::write(dir.join("config.toml.bak"), "old-backup").unwrap();
+        let original = "providers = { gone = true }\n";
+        std::fs::write(&path, original).unwrap();
+
+        write_default_config(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.toml.bak")).unwrap(),
+            "old-backup"
+        );
+        let stamped: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("config.toml.bak-"))
+            .collect();
+        assert_eq!(
+            stamped.len(),
+            1,
+            "expected one timestamped backup, got {stamped:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(&stamped[0])).unwrap(),
+            original
+        );
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        assert_ne!(rewritten, original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_config_fix_skips_backup_when_missing_or_empty() {
+        let dir = scratch();
+        let path = dir.join("config.toml");
+        write_default_config(&path).unwrap();
+        assert!(path.exists());
+        assert!(!dir.join("config.toml.bak").exists());
+
+        std::fs::write(&path, "  \n").unwrap();
+        write_default_config(&path).unwrap();
+        assert!(!dir.join("config.toml.bak").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Directory write-bit semantics are reliable on Unix; Windows treats
+    // directory readonly differently, so this guarantee is checked here.
+    #[cfg(unix)]
+    #[test]
+    fn test_config_fix_refuses_overwrite_if_backup_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch();
+        let path = dir.join("config.toml");
+        let original = "do-not-lose-me = true\n";
+        std::fs::write(&path, original).unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = write_default_config(&path);
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode));
+        assert!(result.is_err(), "expected backup failure, got {result:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

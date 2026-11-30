@@ -5,6 +5,68 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- **config.toml no longer collects resolved API keys** — the first-run config copied any `OPENAI_API_KEY`, `KIMI_API_KEY`, `ANTHROPIC_API_KEY` and so on from the environment into `config.toml` as plain text, and every later save (`/sprite`, `/motion`, `openshield setup`, the doctor's Config fix) wrote back whatever keys and bot tokens had been resolved from the environment or `*.env` files. Saves now write the original `${VAR}` text, and config.toml (and its `.bak`) is written owner-only (0600) on Unix.
+- **Legacy TUI HTTP gateway requires the bearer token and is opt-in** — the 127.0.0.1:9876 API (`openshield server`, and the listener the TUI used to start automatically) now requires the same `Authorization: Bearer` token as `openshield serve` (`[desktop] token_path`, usually `~/.config/openshield/desktop.token`). Non-loopback binds need `[desktop] lan_mode = true`. The TUI no longer starts this gateway by default; enable it with `openshield --tui-http` or `[desktop] tui_http = true`. Desktop and Pocket should keep using `openshield serve` on port 9310.
+
+### Added
+
+- **Channels on `openshield serve`** — Telegram (long polling) and Discord (Gateway websocket) talk to the same harness, sessions, pairing tokens and approval gate as Pocket. An empty user allowlist denies everyone except `/pair`. The TUI no longer starts bots. See `docs/channels.md`. `openshield pair` mints a short-lived code from a running serve process. A systemd unit is in `packaging/systemd/openshield.service`.
+- **`openshield replay` list/open/export and `/api/v1/replay/sessions`** — `openshield replay list`, `open [session-id|export.json|memory.db]`, `export [--redact] <id> [-o path]`, and `verify` read `memory.db` (or a drop-in export file) and print a timeline of messages, tool calls, approvals and audit rows. `export --redact` writes a share pack that scrubs API keys, PEM private keys, `~/.ssh` paths, and a `--deny` denylist (the pack includes a replacement count, never the secret values). `GET /api/v1/replay/sessions`, `GET /api/v1/replay/sessions/{id}`, and `POST /api/v1/replay/sessions/{id}/export` (body `{ "redact": true }`) are mounted next to the existing status route, still behind the serve bearer token. Cost continues to be a blended estimate labelled as such. `openshield replay` other than `status` still exits 2 when `[modules.replay]` is disabled.
+- **Persisted approvals, audit log, and richer session export** — approval decisions (including the 120s timeout-deny) and security audit rows are written to `memory.db` (`approvals` and `audit_log` tables) so they survive process exit. `SessionExport` now includes `tool_calls`, persisted approvals, audit rows, and an estimated USD cost (blended from the model's per-1k input/output rates and labelled `cost_is_estimate`). Older export files still load.
+- **Cargo workspace and built-in modules** — the repo is a Cargo workspace with `crates/openshield-sdk` (module contract: `[modules]` config, hook types, `BuiltinModule`) and `extensions/replay`. `config.toml` accepts a `[modules.<id>]` table (`replay`, `eval`, `armory`, `guard`; default enabled). Cargo features `replay` (default on), `eval`, `armory` and `guard` (the last three are reserved no-ops until those crates land). `openshield replay status`, `GET /api/v1/replay/status`, and `openshield doctor` report compiled/enabled state. The `openshield` package name and library path are unchanged, so desktop and Pocket still talk to `openshield serve` and in-process `openshield::serve_in_process` the same way.
+- **xAI Grok 4.7 out of the box** — the default config now has an `xai` provider (`https://api.x.ai/v1`) with `grok-4.7` (500,000-token context, $2 / $6 per 1M tokens). It uses `XAI_API_KEY` (or `XAI_API_KEY=` in `~/.config/openshield/xai.env`) when set, and the SuperGrok token from `openshield auth xai` otherwise. Before this, `XAI_API_KEY` was documented but no provider read it, and `openshield auth xai` stored a token that nothing used unless the provider was written by hand.
+- **`reasoning_effort` for Grok** — `effort_level` (`/effort low|medium|high|xhigh`) is now sent as `reasoning_effort` to models that declare the `reasoning_effort` capability (the default `grok-4.7` does). Other models never receive the field. Before this, `/effort` only changed a line in the system prompt.
+- **`POST /api/v1/doctor/fix`** — runs `openshield doctor --fix` and returns the post-fix report plus `fixes_applied`, for the Desktop doctor panel.
+
+
+- **Embedded server requires the bearer token** — `serve_in_process` (the Android/Pocket in-app server) no longer runs with `auth: None`. Every REST request, and every WebSocket upgrade, must present the token from `config_dir/desktop.token` (created with mode 0600 on first start; read it with `openshield::embedded_token`) as `Authorization: Bearer`, or `?token=` on `/ws/` upgrades. Non-loopback binds are refused unless `[desktop] lan_mode = true`. `serve_in_process_with_token` accepts a token supplied by the host.
+- **Sandbox path checks cover traversal and compact JSON** — tool arguments such as `{"path":"/etc/passwd"}`, nested JSON values, `--file=/x`, `../x` and `..` are now checked against the working area. `..` is resolved before the allow check, so `<workdir>/missing/../../etc/passwd` no longer passes as inside the working directory. `~` is expanded before the check.
+- **Dependency advisories** — serenity now uses its native-tls backend, which removes `rustls` 0.22 / `rustls-webpki` 0.102.8 (GHSA-82j2-j2ch-gfr8 and related advisories) from the tree. The remaining `rustls-webpki` is 0.103.17 (RUSTSEC-2026-0382). `wayland-scanner` 0.31.11 brings `quick-xml` 0.41.0 (RUSTSEC-2026-0194, RUSTSEC-2026-0195).
+- **Source and release builds need OpenSSL 3** — `discord` is a default feature and now uses native TLS, so source builds on Linux need the OpenSSL development headers and pkg-config (`libssl-dev` and `pkg-config` on Debian/Ubuntu). The Linux release binaries now link `libssl.so.3`.
+
+### Fixed
+
+- **An unknown model no longer goes to a random provider** — when `--model` / `default_model` / a WS or REST `model` named a model that no provider lists, the harness, `openshield chat`, `/api/v1/chat`, `/api/v1/agent` and the WS agent picked "the first" provider of a HashMap, which is effectively random. The prompt could go to a provider nobody chose, or fail with an unrelated `OPENROUTER_API_KEY is undefined`. It is now an error that lists the known models. A config with exactly one provider still sends unlisted model names to it (proxies, Ollama).
+- **`/ws/v1/chat` sends `turn_done` once, at the end of the turn** — it was sent after the first model response, before any tool ran, so clients treated the turn as finished while tools, approvals and the final answer were still streaming. The full answer was also re-sent as one extra `token` after `turn_done`. `turn_done` now comes last, its `ms` is the real turn duration (it was always 0), and the final text is only sent again if it was never streamed.
+- **`headless --json` stdout is pure NDJSON** — the `🛡 OpenShield Headless Mode` banner went to stdout ahead of the JSON events, and with `--yolo` / `--autonomous` the self-improvement report printed its tables there too, so line-by-line JSON parsing failed. In `--json` mode the banner goes to stderr and the report is skipped.
+- **`openshield doctor --fix` works on a broken config** — `doctor` used to load `config.toml` before running, so an invalid or empty config made `doctor --fix` fail with the same parse error it is meant to repair. It now runs before the config is loaded. The Config check also deserializes into the real config type, so valid TOML of the wrong shape (for example `default_model = 5`) is reported instead of passing as healthy. Other commands that hit a bad config now point at `openshield doctor --fix`.
+- **Package author** — `Cargo.toml` `authors` uses the GitHub noreply address.
+- **CI and installer** — three `clippy::needless_bool` errors in `src/providers/mod.rs` are fixed, the test runner tool checks the command before validating paths (and checks blocked prefixes for paths that do not exist), and `install.sh` points at `Blackshield-Company/openshield`.
+
+## [1.2.2] - 2026-10-20
+
+### Fixed
+
+- **xAI/OpenAI streaming errors are visible** — API errors and non-SSE response bodies from xAI or OpenAI-compatible endpoints now surface as errors instead of producing an empty reply. The shared stream parser has tests that run without an xAI login.
+
+## [1.2.1] - 2026-10-17
+
+### Added
+
+- **Reduced motion for the knight** — The terminal knight can show a still frame (the first frame of its current state) instead of animating. Turn it on with `reduced_motion = true` in `config.toml`, by setting `NO_MOTION` or `REDUCE_MOTION` (any value except `0`, `false`, `no` or `off`), or at runtime with `/motion off` (`/motion on` animates again, `/motion toggle` flips it, `/motion` shows the setting; the choice is saved to config). Switching it on mid-animation settles the knight on its still frame. With this, every OpenShield app respects reduced motion: the desktop app and the browser extension already show a still knight under `prefers-reduced-motion`.
+
+## [1.2.0] - 2026-10-16
+
+### Added
+
+- **Web terminal demo** — `openshield demo` serves the full TUI in a browser terminal against a built-in mock model, with an isolated config and no API keys. `openshield mock-provider` runs the mock OpenAI-compatible API on its own.
+
+### Changed
+
+- **Black Steel look** — New brand system in `docs/brand` (shield, wordmark, tokens). The TUI theme and launch screen use the Black Steel palette and a flat shield with a plain Greek cross.
+- **Launch screen** — No more "Press any key to start": the first typed character goes straight into the prompt.
+- **Default sprite is now `none`** — The launch screen shows the Black Steel shield beside the wordmark by default. The knight is still available: set `sprite = "blackshield-mercenary"` in `config.toml` or run `/sprite blackshield-mercenary`. Configs that already set `sprite` explicitly keep their choice.
+- **Knight sprite redrawn** — `blackshield-mercenary` is a new Black Steel knight: great helm with a blood plume, pauldrons, crimson cloak, longsword and a heater shield with a plain Greek cross, drawn in truecolor half-blocks (32×14 cells, two frames). Regenerate it with `scripts/knight-sprite.py`; the old `scripts/petdex-to-ans.py` converter is removed.
+- **Sprite animation states** — Sprite files can group frames under `---state:<name>---` markers (`idle`, `thinking`, `working`, `success`, `error`); files without markers still load as a single idle animation. The knight ships all five states, and the splash picks the state from agent activity.
+
+### Security
+
+- **Dependencies** — Updated vulnerable crates in `Cargo.lock`, including rustls 0.23.46.
+
 ## [1.1.1] - 2026-10-14
 
 ### Security
@@ -20,7 +82,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Release engineering
 
 - **Prebuilt binaries** — Release workflow builds Linux x86_64/aarch64, macOS x86_64/arm64 and Windows x86_64 archives on every `v*` tag, with per-asset `.sha256` files and an aggregate `SHA256SUMS`.
-- **Installer** — `install.sh` now installs from `Blackshield-Company/openshield`: downloads the release binary for your OS/arch, verifies the checksum, and falls back to `cargo install --git`. Supports `OPENSHIELD_VERSION`, `BIN_DIR`, `OPENSHIELD_FROM_SOURCE` and `DRY_RUN`.
+- **Installer** — `install.sh` now installs from `synthalorian/openshield`: downloads the release binary for your OS/arch, verifies the checksum, and falls back to `cargo install --git`. Supports `OPENSHIELD_VERSION`, `BIN_DIR`, `OPENSHIELD_FROM_SOURCE` and `DRY_RUN`.
 - **CI** — rustfmt, clippy (`-D warnings`), shellcheck and tests on Ubuntu, macOS and Windows.
 - **Tests** — Integration tests for the agent plan/execute/verify loop against a mocked OpenAI-compatible provider, the tool approval gate, and the SQLite memory store and search.
 - **SECURITY.md** — Vulnerability reporting policy.
@@ -28,7 +90,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **License metadata** — README badge and `Cargo.toml` now say Apache-2.0, matching `LICENSE` (previously mislabelled MIT).
-- **Repository links** — README, `Cargo.toml` and the installer point at `Blackshield-Company/openshield`.
+- **Repository links** — README, `Cargo.toml` and the installer point at `synthalorian/openshield`.
 
 
 ### Added

@@ -10,6 +10,7 @@
 //! | GET    | /api/v1/health | Health check (+ version, active model, theme) |
 //! | GET    | /api/v1/models | Providers + models from config.toml (router slots) |
 //! | GET    | /api/v1/doctor | Doctor report (reuses `openshield doctor` checks) |
+//! | POST   | /api/v1/doctor/fix | Run `openshield doctor --fix` and return the new report |
 //! | POST   | /api/v1/pair | Short-lived pairing payload {host, port, token, expires} |
 //! | GET    | /api/v1/tools | List available tools |
 //! | POST   | /api/v1/tools/:name | Execute a tool |
@@ -27,6 +28,10 @@
 //! | POST   | /api/v1/chat | Send a chat message (non-streaming) |
 //! | POST   | /api/v1/agent | Run agent task (returns task ID) |
 //! | GET    | /api/v1/agent/:id | Get agent task status |
+//! | GET    | /api/v1/replay/status | Replay module status (compiled/enabled) |
+//! | GET    | /api/v1/replay/sessions | List recorded sessions (plus token cost estimates) |
+//! | GET    | /api/v1/replay/sessions/:id | Session timeline: messages, tool calls, approvals, audit, cost |
+//! | POST   | /api/v1/replay/sessions/:id/export | Write/return a share pack; body `{ "redact": true }`
 //!
 //! ## WebSocket
 //!
@@ -38,8 +43,9 @@
 //! ## Auth
 //!
 //! `openshield serve` attaches bearer-token auth (see `auth`) and enforces it
-//! on every request, including loopback. Embedded hosts that leave `auth` as
-//! `None` stay open. CORS is an origin allowlist; `Host` is validated.
+//! on every request, including loopback. The legacy TUI HTTP gateway
+//! (`openshield server`, port 9876) uses the same token. CORS is an origin
+//! allowlist; `Host` is validated.
 
 pub mod approvals;
 pub mod auth;
@@ -87,6 +93,12 @@ impl AppState {
             Some(dir) => crate::config::Config::load_from_dir(dir),
             None => crate::config::Config::load_or_default(),
         }
+    }
+}
+
+impl axum::extract::FromRef<AppState> for openshield_sdk::ModuleHost {
+    fn from_ref(state: &AppState) -> Self {
+        crate::modules::host_from_parts(&state.config, state.config_dir.clone())
     }
 }
 
@@ -174,7 +186,8 @@ pub fn build_router(state: AppState) -> Router {
     let origins = state.config.desktop.allowed_origins.clone();
     let auth_state = state.clone();
     let host_state = state.clone();
-    Router::new()
+    #[allow(unused_mut)]
+    let mut router = Router::new()
         // Health
         .route("/api/v1/health", get(handlers::health))
         // Tools
@@ -194,6 +207,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/memory/search", get(handlers::memory_search))
         // Doctor + pairing (desktop/pocket companions, design doc §3.1)
         .route("/api/v1/doctor", get(handlers::doctor))
+        .route("/api/v1/doctor/fix", post(handlers::doctor_fix))
         .route("/api/v1/pair", post(handlers::pair))
         // Chat
         .route("/api/v1/chat", post(handlers::chat))
@@ -223,7 +237,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/agent/{id}", get(handlers::get_agent_task))
         // WebSocket
         .route("/ws/v1/chat", get(ws::ws_chat))
-        .route("/ws/v1/agent", get(ws::ws_agent))
+        .route("/ws/v1/agent", get(ws::ws_agent));
+
+    #[cfg(feature = "replay")]
+    if state.config.modules.replay.is_enabled() {
+        router = router.nest("/api/v1/replay", openshield_replay::router());
+    }
+
+    router
         .with_state(state)
         // Bearer token whenever `auth` is Some, including loopback.
         .layer(middleware::from_fn_with_state(

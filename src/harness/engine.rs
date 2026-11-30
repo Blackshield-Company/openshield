@@ -21,7 +21,9 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::config::Config;
-use crate::memory::{MemoryStore, Message as MemoryMessage, ToolCall as MemoryToolCall};
+use crate::memory::{
+    AuditRecord, MemoryStore, Message as MemoryMessage, ToolCall as MemoryToolCall,
+};
 use crate::providers::{
     AccumulatedToolCall, ChatRequest, Message, Provider, StreamChunk, StreamMetrics,
     ToolCallRequest,
@@ -128,6 +130,14 @@ pub struct HarnessEngine {
 
 #[allow(dead_code)]
 impl HarnessEngine {
+    /// `reasoning_effort` for the active model, from `effort_level`
+    /// (`/effort`). `None` for models that don't declare the
+    /// `reasoning_effort` capability, so other providers never see the field.
+    fn reasoning_effort(&self) -> Option<String> {
+        self.app_config
+            .reasoning_effort_for(&self.config.primary_model)
+    }
+
     /// Create a new harness engine.
     pub fn new(
         harness_config: HarnessConfig,
@@ -135,14 +145,8 @@ impl HarnessEngine {
         memory: MemoryStore,
     ) -> Result<Self> {
         // Initialize primary provider
-        let (provider_name, provider_config) = app_config
-            .find_provider_for_model(&harness_config.primary_model)
-            .unwrap_or_else(|| {
-                let (n, p) = app_config.providers.iter().next().unwrap_or_else(|| {
-                    panic!("No providers configured in config");
-                });
-                (n.clone(), p.clone())
-            });
+        let (provider_name, provider_config) =
+            app_config.require_provider_for_model(&harness_config.primary_model)?;
 
         let _primary_provider = Provider::new(
             provider_name,
@@ -168,14 +172,8 @@ impl HarnessEngine {
         let session_id = Uuid::new_v4().to_string();
 
         // Initialize primary provider
-        let (provider_name, provider_config) = app_config
-            .find_provider_for_model(&harness_config.primary_model)
-            .unwrap_or_else(|| {
-                let (n, p) = app_config.providers.iter().next().unwrap_or_else(|| {
-                    panic!("No providers configured in config");
-                });
-                (n.clone(), p.clone())
-            });
+        let (provider_name, provider_config) =
+            app_config.require_provider_for_model(&harness_config.primary_model)?;
 
         let primary_provider = Provider::new(
             provider_name,
@@ -286,6 +284,7 @@ impl HarnessEngine {
             max_tokens: None,
             temperature: None,
             tools: Some(tools.clone()),
+            reasoning_effort: self.reasoning_effort(),
         };
 
         // Query primary model
@@ -347,6 +346,7 @@ impl HarnessEngine {
                     max_tokens: None,
                     temperature: None,
                     tools: Some(tools.clone()),
+                    reasoning_effort: self.reasoning_effort(),
                 };
 
                 let follow_up = self.primary_provider.chat(follow_up_request).await?;
@@ -452,6 +452,7 @@ impl HarnessEngine {
             max_tokens: None,
             temperature: None,
             tools: Some(tools.clone()),
+            reasoning_effort: self.reasoning_effort(),
         };
 
         let (mut rx, mut primary_metrics) =
@@ -617,6 +618,7 @@ impl HarnessEngine {
                         max_tokens: None,
                         temperature: None,
                         tools: Some(tools.clone()),
+                        reasoning_effort: self.reasoning_effort(),
                     };
 
                     let (mut follow_rx, _follow_metrics) = self
@@ -1060,6 +1062,33 @@ impl HarnessEngine {
     }
 
     /// Execute a single tool call with security gating.
+    /// Write an audit row to the in-memory ring and to `memory.db`.
+    fn audit_and_persist(
+        &self,
+        tool: &str,
+        args: &str,
+        approved: bool,
+        risk: crate::security::RiskLevel,
+        reason: &str,
+    ) {
+        self.security_engine
+            .audit(tool, args, approved, risk.clone(), reason);
+        let row = AuditRecord {
+            id: 0,
+            session_id: Some(self.session_id.clone()),
+            timestamp: Utc::now(),
+            action: "tool_execution".to_string(),
+            tool: tool.to_string(),
+            args: args.to_string(),
+            approved,
+            risk_level: format!("{risk:?}").to_lowercase(),
+            reason: reason.to_string(),
+        };
+        if let Err(e) = self.memory.save_audit_record(&row) {
+            tracing::warn!("failed to persist audit row: {e}");
+        }
+    }
+
     async fn execute_tool_call(&self, tool_call: &ToolCallRequest) -> Result<ToolExecutionResult> {
         let start = Instant::now();
         let tool_name = &tool_call.function.name;
@@ -1082,7 +1111,7 @@ impl HarnessEngine {
                     })
                     .await;
                     if !approved {
-                        self.security_engine.audit(
+                        self.audit_and_persist(
                             tool_name,
                             args,
                             false,
@@ -1117,7 +1146,7 @@ impl HarnessEngine {
                 }
             }
             SecurityDecision::Deny { reason } => {
-                self.security_engine.audit(
+                self.audit_and_persist(
                     tool_name,
                     args,
                     false,
@@ -1170,7 +1199,7 @@ impl HarnessEngine {
                 // Tools report usage/parse failures as Ok(String) — detect them
                 // so the DB and analytics record the real outcome.
                 let ok = !crate::tools::tool_output_indicates_failure(&sanitized);
-                self.security_engine.audit(
+                self.audit_and_persist(
                     tool_name,
                     args,
                     ok,
@@ -1195,7 +1224,7 @@ impl HarnessEngine {
                 }
             }
             Some(Err(e)) => {
-                self.security_engine.audit(
+                self.audit_and_persist(
                     tool_name,
                     args,
                     false,

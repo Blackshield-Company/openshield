@@ -176,6 +176,13 @@ pub struct DesktopConfig {
     /// Extra CORS origins allowed besides Tauri and loopback HTTP origins.
     #[serde(default)]
     pub allowed_origins: Vec<String>,
+    /// When true, the TUI (`openshield` / `openshield tui`) also starts the
+    /// legacy HTTP gateway on 127.0.0.1:9876. Off by default — Pocket and
+    /// Desktop talk to `openshield serve` on port 9310. The gateway always
+    /// requires the same bearer token as `serve`. Can also be enabled with
+    /// `--tui-http`.
+    #[serde(default)]
+    pub tui_http: bool,
 }
 
 impl Default for DesktopConfig {
@@ -189,6 +196,7 @@ impl Default for DesktopConfig {
             lan_mode: false,
             allowed_hosts: Vec::new(),
             allowed_origins: Vec::new(),
+            tui_http: false,
         }
     }
 }
@@ -265,13 +273,23 @@ pub struct Config {
     /// repo scan on huge/non-project directories.
     #[serde(default = "default_code_index_enabled")]
     pub code_index_enabled: bool,
-    /// Mascot sprite shown on the splash screen. "blackshield-mercenary" is
-    /// the stock sprite; "none" disables the sprite (banner-only splash).
+    /// Mascot sprite shown on the splash screen. Defaults to "none" (the
+    /// Black Steel shield layout); "blackshield-mercenary" is the stock
+    /// knight sprite.
     /// Custom sprites: drop `*.ans`/`*.txt` files in
     /// ~/.config/openshield/sprites/ (they override stock sprites of the
     /// same name). Switch at runtime with /sprite.
     #[serde(default = "default_sprite")]
     pub sprite: String,
+    /// Reduced motion: the splash sprite shows a still frame (the first
+    /// frame of the current state) instead of animating. Also enabled by
+    /// the `NO_MOTION` or `REDUCE_MOTION` environment variables. Toggle at
+    /// runtime with /motion.
+    #[serde(default)]
+    pub reduced_motion: bool,
+    /// Built-in companion modules (replay, eval, armory, guard).
+    #[serde(default)]
+    pub modules: openshield_sdk::ModulesConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -312,6 +330,9 @@ fn default_theme() -> String {
     "blackshield".to_string()
 }
 
+/// Reasoning-effort levels accepted by xAI's `reasoning_effort` parameter.
+pub const REASONING_EFFORT_LEVELS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
 fn default_effort() -> String {
     "medium".to_string()
 }
@@ -320,8 +341,12 @@ fn default_code_index_enabled() -> bool {
     true
 }
 
+/// Default: no mascot sprite, so the splash shows the Black Steel shield
+/// beside the wordmark. Opt into the knight with
+/// `sprite = "blackshield-mercenary"` or `/sprite blackshield-mercenary`.
+/// A sprite set explicitly in config.toml is always kept.
 fn default_sprite() -> String {
-    "blackshield-mercenary".to_string()
+    "none".to_string()
 }
 
 // Deprecated: kept for backward compatibility. Use gateway instead.
@@ -398,8 +423,8 @@ impl Config {
             config
         } else {
             let config = Config::default();
-            if let Ok(content) = toml::to_string_pretty(&config) {
-                let _ = std::fs::write(&config_path, content);
+            if let Ok(content) = config.to_toml_for_disk() {
+                let _ = write_private(&config_path, &content);
             }
             config
         };
@@ -449,6 +474,7 @@ impl Config {
     fn resolve_env_keys(&mut self) -> Result<()> {
         for provider in self.providers.values_mut() {
             // If api_key looks like ${VAR}, resolve from env
+            let original_key = provider.api_key.clone();
             if provider.api_key.starts_with("${") && provider.api_key.ends_with("}") {
                 let var_name = &provider.api_key[2..provider.api_key.len() - 1];
                 if let Ok(val) = std::env::var(var_name) {
@@ -481,7 +507,9 @@ impl Config {
                             }
                             // Also insert into headers if they reference env vars
                             for hval in provider.headers.values_mut() {
-                                if hval == &format!("${{{}}}", key) {
+                                let placeholder = format!("${{{}}}", key);
+                                if hval == &placeholder {
+                                    remember_secret(val, &placeholder);
                                     *hval = val.to_string();
                                 }
                             }
@@ -489,6 +517,7 @@ impl Config {
                     }
                 }
             }
+            remember_secret(&provider.api_key, &original_key);
         }
 
         // Resolve gateway tokens from env vars
@@ -508,10 +537,42 @@ impl Config {
         std::fs::create_dir_all(&config_dir)?;
 
         let config_path = config_dir.join("config.toml");
-        let content = toml::to_string_pretty(self).context("Failed to serialize config")?;
-        std::fs::write(&config_path, content)
+        let content = self.to_toml_for_disk()?;
+        write_private(&config_path, &content)
             .with_context(|| format!("Failed to write {}", config_path.display()))?;
         Ok(())
+    }
+
+    /// Serialize for config.toml with every secret that was resolved from
+    /// the environment or an env file put back as the text it came from
+    /// (usually `${VAR}`).
+    pub fn to_toml_for_disk(&self) -> Result<String> {
+        let mut disk = self.clone();
+        for provider in disk.providers.values_mut() {
+            if let Some(orig) = original_for(&provider.api_key) {
+                provider.api_key = orig;
+            }
+            for hval in provider.headers.values_mut() {
+                if let Some(orig) = original_for(hval) {
+                    *hval = orig;
+                }
+            }
+        }
+        for token in [
+            &mut disk.gateway.discord.bot_token,
+            &mut disk.gateway.telegram.bot_token,
+            &mut disk.gateway.slack.bot_token,
+            &mut disk.gateway.slack.app_token,
+            &mut disk.gateway.matrix.access_token,
+            &mut disk.gateway.whatsapp.access_token,
+        ] {
+            if let Some(t) = token.as_ref()
+                && let Some(orig) = original_for(t)
+            {
+                *token = Some(orig);
+            }
+        }
+        toml::to_string_pretty(&disk).context("Failed to serialize config")
     }
 
     /// Find a provider that has the given model.
@@ -520,6 +581,53 @@ impl Config {
             .iter()
             .find(|(_, p)| p.models.iter().any(|m| m.name == model_name))
             .map(|(n, p)| (n.clone(), p.clone()))
+    }
+
+    /// The `reasoning_effort` to send for `model_name`: the configured
+    /// `effort_level` when the model declares the `reasoning_effort`
+    /// capability and the level is one xAI accepts, otherwise `None`.
+    pub fn reasoning_effort_for(&self, model_name: &str) -> Option<String> {
+        let supports = self.providers.values().any(|p| {
+            p.models.iter().any(|m| {
+                m.name == model_name && m.capabilities.iter().any(|c| c == "reasoning_effort")
+            })
+        });
+        if !supports {
+            return None;
+        }
+        let level = self.effort_level.trim().to_ascii_lowercase();
+        REASONING_EFFORT_LEVELS
+            .contains(&level.as_str())
+            .then_some(level)
+    }
+
+    /// The provider that lists `model_name`. An unlisted model goes to the
+    /// only provider when exactly one is configured (proxies and local
+    /// servers that accept any model name). With several, it is an error
+    /// naming the known models: `providers` is a HashMap, so "the first
+    /// one" was a random pick that could send the prompt, and a bogus model
+    /// name, to a provider nobody chose.
+    pub fn require_provider_for_model(&self, model_name: &str) -> Result<(String, ProviderConfig)> {
+        if let Some(found) = self.find_provider_for_model(model_name) {
+            return Ok(found);
+        }
+        if self.providers.is_empty() {
+            anyhow::bail!("No providers configured. Run `openshield setup` first.");
+        }
+        if self.providers.len() == 1
+            && let Some((n, p)) = self.providers.iter().next()
+        {
+            return Ok((n.clone(), p.clone()));
+        }
+        let mut known: Vec<String> = self.all_models().into_iter().map(|(m, _)| m).collect();
+        known.sort();
+        known.dedup();
+        anyhow::bail!(
+            "Unknown model '{}': no provider in config.toml lists it. Known models: {}. \
+             Add it under [[providers.<name>.models]] or pick one of these.",
+            model_name,
+            known.join(", ")
+        )
     }
 
     /// Get all models across all providers as (model_name, provider_name) tuples.
@@ -598,6 +706,36 @@ impl Default for Config {
                 kind: ProviderKind::OpenAiCompatible,
                 headers: HashMap::new(),
                 env_file: None,
+            },
+        );
+
+        // xAI (Grok). One provider, two ways in: an API key from
+        // XAI_API_KEY (or ~/.config/openshield/xai.env), or, when no key is
+        // set, the SuperGrok subscription token from `openshield auth xai`.
+        providers.insert(
+            "xai".to_string(),
+            ProviderConfig {
+                base_url: "https://api.x.ai/v1".to_string(),
+                api_key: env_or_placeholder("XAI_API_KEY"),
+                models: vec![ModelConfig {
+                    name: "grok-4.7".to_string(),
+                    context_length: 500_000,
+                    // Standard (< 200k prompt tokens) rates; xAI bills
+                    // longer prompts at 2x.
+                    cost_per_1k_input: 0.002,
+                    cost_per_1k_output: 0.006,
+                    capabilities: vec![
+                        "code".to_string(),
+                        "chat".to_string(),
+                        "analysis".to_string(),
+                        "reasoning".to_string(),
+                        "reasoning_effort".to_string(),
+                        "vision".to_string(),
+                    ],
+                }],
+                kind: ProviderKind::XaiOauth,
+                headers: HashMap::new(),
+                env_file: Some("xai.env".to_string()),
             },
         );
 
@@ -856,12 +994,20 @@ impl Default for Config {
                     typing_indicator: true,
                     multi_model_enabled: false,
                     multi_model_secondary: vec![],
+                    allowed_users: vec![],
+                    thread_per_session: true,
+                    rate_limit_per_min: 20,
+                    max_inbound_bytes: 8_000_000,
                 },
                 telegram: crate::gateway::TelegramConfig {
                     enabled: false,
                     bot_token: Some(env_or_placeholder("TELEGRAM_BOT_TOKEN")),
                     allowed_chats: vec![],
                     require_command_prefix: false,
+                    allowed_users: vec![],
+                    dm_only: true,
+                    rate_limit_per_min: 20,
+                    max_inbound_bytes: 5_000_000,
                 },
                 slack: crate::gateway::SlackConfig {
                     enabled: false,
@@ -878,6 +1024,8 @@ impl Default for Config {
                 },
                 whatsapp: crate::gateway::WhatsAppConfig::default(),
                 mcp: crate::gateway::McpGatewayConfig::default(),
+                allowlist_path: String::new(),
+                persist_paired_users: true,
             },
             user_name: "user".to_string(),
             theme: "blackshield".to_string(),
@@ -903,12 +1051,68 @@ impl Default for Config {
             effort_level: "medium".to_string(),
             code_index_enabled: true,
             sprite: default_sprite(),
+            reduced_motion: false,
+            modules: Default::default(),
         }
     }
 }
 
 fn env_or_placeholder(key: &str) -> String {
-    std::env::var(key).unwrap_or_else(|_| format!("${{{}}}", key))
+    let placeholder = format!("${{{}}}", key);
+    match std::env::var(key) {
+        Ok(val) => {
+            remember_secret(&val, &placeholder);
+            val
+        }
+        Err(_) => placeholder,
+    }
+}
+
+/// Secrets resolved from the environment or an env file, mapped back to the
+/// config text they came from (`${VAR}` or the original value). `save()`
+/// writes the original text, so a resolved API key or bot token never lands
+/// in config.toml just because a setting such as `/motion` was saved.
+static RESOLVED_SECRETS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> =
+    std::sync::OnceLock::new();
+
+fn remember_secret(resolved: &str, original: &str) {
+    if resolved.is_empty() || resolved == original {
+        return;
+    }
+    if let Ok(mut map) = RESOLVED_SECRETS
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+    {
+        map.insert(resolved.to_string(), original.to_string());
+    }
+}
+
+fn original_for(value: &str) -> Option<String> {
+    RESOLVED_SECRETS.get()?.lock().ok()?.get(value).cloned()
+}
+
+/// Write `content` to `path`, owner-only (0600) on Unix: config.toml can
+/// hold literal API keys.
+pub fn write_private(path: &std::path::Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        // An existing file keeps its old mode on open; tighten it.
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(content.as_ref())?;
+        f.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content)
+    }
 }
 
 /// Resolve a gateway token from env var if it uses ${VAR} syntax.
@@ -919,6 +1123,7 @@ fn resolve_gateway_token(token: &mut Option<String>) {
     {
         let var_name = &t[2..t.len() - 1];
         if let Ok(val) = std::env::var(var_name) {
+            remember_secret(&val, t);
             *token = Some(val);
         }
     }
@@ -1062,6 +1267,8 @@ mod tests {
             effort_level: "medium".to_string(),
             code_index_enabled: true,
             sprite: "blackshield-mercenary".to_string(),
+            reduced_motion: false,
+            modules: Default::default(),
         }
     }
 
@@ -1164,5 +1371,256 @@ mod tests {
             "openai_compatible"
         );
         assert_eq!(ProviderKind::Anthropic.to_string(), "anthropic");
+    }
+
+    #[test]
+    fn sprite_defaults_to_none_when_unset() {
+        let full = toml::to_string(&Config::default()).expect("serialize default config");
+        let without_sprite: String = full
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("sprite ="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed: Config = toml::from_str(&without_sprite).expect("parse config");
+        assert_eq!(parsed.sprite, "none");
+    }
+
+    #[test]
+    fn explicit_sprite_in_config_is_kept() {
+        let cfg = Config {
+            sprite: "blackshield-mercenary".to_string(),
+            ..Config::default()
+        };
+        let text = toml::to_string(&cfg).expect("serialize config");
+        let parsed: Config = toml::from_str(&text).expect("parse config");
+        assert_eq!(parsed.sprite, "blackshield-mercenary");
+    }
+
+    #[test]
+    fn reduced_motion_defaults_to_off_when_unset() {
+        assert!(!Config::default().reduced_motion);
+        let full = toml::to_string(&Config::default()).expect("serialize default config");
+        let without: String = full
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("reduced_motion ="))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed: Config = toml::from_str(&without).expect("parse config");
+        assert!(!parsed.reduced_motion);
+    }
+
+    #[test]
+    fn reduced_motion_in_config_is_kept() {
+        let cfg = Config {
+            reduced_motion: true,
+            ..Config::default()
+        };
+        let text = toml::to_string(&cfg).expect("serialize config");
+        assert!(text.contains("reduced_motion = true"));
+        let parsed: Config = toml::from_str(&text).expect("parse config");
+        assert!(parsed.reduced_motion);
+    }
+
+    #[test]
+    fn default_config_ships_grok_4_7_on_xai() {
+        let config = Config::default();
+        let xai = config.providers.get("xai").expect("xai provider");
+        assert_eq!(xai.base_url, "https://api.x.ai/v1");
+        assert_eq!(xai.kind, ProviderKind::XaiOauth);
+        assert_eq!(xai.env_file.as_deref(), Some("xai.env"));
+        let grok = xai
+            .models
+            .iter()
+            .find(|m| m.name == "grok-4.7")
+            .expect("grok-4.7 model");
+        assert_eq!(grok.context_length, 500_000);
+        assert!(grok.capabilities.iter().any(|c| c == "reasoning_effort"));
+        let (provider, _) = config.find_provider_for_model("grok-4.7").unwrap();
+        assert_eq!(provider, "xai");
+        // Round-trips through TOML the way it is written to disk.
+        let text = toml::to_string_pretty(&config).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.providers["xai"].models[0].context_length, 500_000);
+    }
+
+    #[test]
+    fn reasoning_effort_follows_effort_level_for_capable_models_only() {
+        let mut config = Config::default();
+        for level in ["low", "medium", "high", "xhigh"] {
+            config.effort_level = level.to_string();
+            assert_eq!(
+                config.reasoning_effort_for("grok-4.7").as_deref(),
+                Some(level)
+            );
+        }
+        config.effort_level = " XHigh ".to_string();
+        assert_eq!(
+            config.reasoning_effort_for("grok-4.7").as_deref(),
+            Some("xhigh")
+        );
+        config.effort_level = "max".to_string();
+        assert_eq!(config.reasoning_effort_for("grok-4.7"), None);
+        config.effort_level = "high".to_string();
+        assert_eq!(config.reasoning_effort_for("gpt-4o"), None);
+        assert_eq!(config.reasoning_effort_for("no-such-model"), None);
+    }
+
+    fn provider_with_key(api_key: &str, env_file: Option<String>) -> ProviderConfig {
+        ProviderConfig {
+            base_url: "http://127.0.0.1:9/v1".to_string(),
+            api_key: api_key.to_string(),
+            models: vec![],
+            kind: ProviderKind::OpenAiCompatible,
+            headers: HashMap::new(),
+            env_file,
+        }
+    }
+
+    #[test]
+    fn save_never_writes_secrets_resolved_from_env() {
+        let var = format!("OPENSHIELD_TEST_SAVE_KEY_{}", std::process::id());
+        let secret = "sk-test-env-secret-0001";
+        // SAFETY: unique variable name, only read by this test.
+        unsafe { std::env::set_var(&var, secret) };
+        let mut config = Config::default();
+        config.providers.clear();
+        config.providers.insert(
+            "p".to_string(),
+            provider_with_key(&format!("${{{var}}}"), None),
+        );
+        config.gateway.telegram.bot_token = Some(format!("${{{var}}}"));
+        config.resolve_env_keys().unwrap();
+        assert_eq!(config.providers["p"].api_key, secret, "resolved in memory");
+        assert_eq!(config.gateway.telegram.bot_token.as_deref(), Some(secret));
+
+        let disk = config.to_toml_for_disk().unwrap();
+        assert!(
+            !disk.contains(secret),
+            "secret leaked into config.toml:\n{disk}"
+        );
+        assert!(
+            disk.contains(&format!("api_key = \"${{{var}}}\"")),
+            "{disk}"
+        );
+        // In-memory config is untouched by serialization.
+        assert_eq!(config.providers["p"].api_key, secret);
+        unsafe { std::env::remove_var(&var) };
+    }
+
+    #[test]
+    fn save_never_writes_secrets_resolved_from_env_file() {
+        let dir = std::env::temp_dir().join(format!("openshield-envfile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env_path = dir.join("p.env");
+        let secret = "sk-test-envfile-secret-0002";
+        std::fs::write(&env_path, format!("P_API_KEY={secret}\n")).unwrap();
+        let mut config = Config::default();
+        config.providers.clear();
+        config.providers.insert(
+            "p".to_string(),
+            provider_with_key("${P_API_KEY}", Some(env_path.to_string_lossy().to_string())),
+        );
+        config.resolve_env_keys().unwrap();
+        assert_eq!(config.providers["p"].api_key, secret);
+        let disk = config.to_toml_for_disk().unwrap();
+        assert!(!disk.contains(secret), "{disk}");
+        assert!(disk.contains("api_key = \"${P_API_KEY}\""), "{disk}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn literal_keys_in_config_are_kept() {
+        let mut config = Config::default();
+        config.providers.clear();
+        config.providers.insert(
+            "p".to_string(),
+            provider_with_key("literal-dummy-key", None),
+        );
+        config.resolve_env_keys().unwrap();
+        assert!(
+            config
+                .to_toml_for_disk()
+                .unwrap()
+                .contains("literal-dummy-key")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_is_owner_only_even_for_existing_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("openshield-private-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_private(&path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_model_is_an_error_not_a_random_provider() {
+        let config = Config::default();
+        let err = config
+            .require_provider_for_model("no-such-model-xyz")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Unknown model 'no-such-model-xyz'"), "{err}");
+        assert!(err.contains("gpt-4o"), "should list known models: {err}");
+        let (provider, _) = config.require_provider_for_model("gpt-4o").unwrap();
+        assert_eq!(provider, "openai");
+
+        // A single provider still takes unlisted names (proxies, Ollama).
+        let mut single = Config::default();
+        single.providers.retain(|name, _| name == "local");
+        let (provider, _) = single.require_provider_for_model("llama3:8b").unwrap();
+        assert_eq!(provider, "local");
+
+        let mut empty = Config::default();
+        empty.providers.clear();
+        let err = empty
+            .require_provider_for_model("gpt-4o")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("No providers configured"), "{err}");
+    }
+
+    #[test]
+    fn modules_default_when_table_missing() {
+        let full = toml::to_string(&Config::default()).expect("serialize default config");
+        let mut without = String::new();
+        let mut skipping = false;
+        for line in full.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("[modules") {
+                skipping = true;
+                continue;
+            }
+            if skipping && trimmed.starts_with('[') {
+                skipping = false;
+            }
+            if skipping {
+                continue;
+            }
+            without.push_str(line);
+            without.push('\n');
+        }
+        let parsed: Config = toml::from_str(&without).expect("parse config without modules");
+        assert!(parsed.modules.replay.is_enabled());
+        assert!(!parsed.modules.armory.require_signatures);
+    }
+
+    #[test]
+    fn modules_replay_can_be_disabled() {
+        let mut cfg = Config::default();
+        cfg.modules.replay.enabled = false;
+        let text = toml::to_string(&cfg).expect("serialize");
+        assert!(text.contains("[modules.replay]"));
+        let parsed: Config = toml::from_str(&text).expect("parse");
+        assert!(!parsed.modules.replay.is_enabled());
+        assert!(parsed.modules.eval.is_enabled());
     }
 }

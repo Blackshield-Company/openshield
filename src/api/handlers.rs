@@ -347,7 +347,14 @@ pub async fn execute_tool(Path(name): Path<String>, body: Json<ToolRequest>) -> 
     let result = if let Some(async_tool) = crate::tools::find_async_tool(&name) {
         async_tool.execute_async(&body.args).await
     } else if let Some(tool) = crate::tools::find_tool(&name) {
-        tool.execute(&body.args)
+        // Sync tools may block (reqwest::blocking, child processes). Run them
+        // off the async workers; dropping a blocking client on a runtime
+        // worker panics.
+        let args = body.args.clone();
+        match tokio::task::spawn_blocking(move || tool.execute(&args)).await {
+            Ok(result) => result,
+            Err(e) => Err(anyhow::anyhow!("tool task failed: {}", e)),
+        }
     } else {
         return (
             StatusCode::NOT_FOUND,
@@ -514,8 +521,48 @@ pub async fn list_models(State(state): State<AppState>) -> Json<serde_json::Valu
 
 /// GET /api/v1/doctor — doctor report, reusing `openshield doctor`'s checks.
 pub async fn doctor() -> impl IntoResponse {
-    match crate::doctor::run_checks(false).await {
+    doctor_report(false).await
+}
+
+/// POST /api/v1/doctor/fix — run `openshield doctor --fix`, then re-check
+/// so the GUI shows the post-fix status plus `fixes_applied`.
+///
+/// Only the master desktop token may call this. Pairing tokens receive 403
+/// (they are accepted elsewhere, but a Fix must not rewrite config.toml).
+pub async fn doctor_fix(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    if let Some(auth) = &state.auth {
+        let presented = super::auth::bearer_from_headers(&headers).unwrap_or("");
+        if !auth.is_master(presented) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "forbidden: master token required" })),
+            )
+                .into_response();
+        }
+    }
+    doctor_report(true).await
+}
+
+async fn doctor_report(auto_fix: bool) -> axum::response::Response {
+    match crate::doctor::run_checks(auto_fix).await {
         Ok(report) => {
+            // After applying fixes, re-run checks so the payload reflects
+            // the new state. Keep the list of fixes from the first pass.
+            let fixes = report.fixes_applied.clone();
+            let report = if auto_fix && !fixes.is_empty() {
+                match crate::doctor::run_checks(false).await {
+                    Ok(mut fresh) => {
+                        fresh.fixes_applied = fixes.clone();
+                        fresh
+                    }
+                    Err(_) => report,
+                }
+            } else {
+                report
+            };
             let checks: Vec<serde_json::Value> = report
                 .checks
                 .iter()
@@ -538,6 +585,7 @@ pub async fn doctor() -> impl IntoResponse {
                 "warnings": report.warning_count(),
                 "critical": report.critical_count(),
                 "checks": checks,
+                "fixes_applied": report.fixes_applied,
             }))
             .into_response()
         }
@@ -766,27 +814,20 @@ pub async fn chat(State(state): State<AppState>, body: Json<ApiChatRequest>) -> 
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
-    // Route to the provider that owns the requested model; fall back to
-    // the first provider for unlisted models (proxies, passthroughs).
-    let (provider_name, provider_config) =
-        match config.find_provider_for_model(&model).or_else(|| {
-            config
-                .providers
-                .iter()
-                .next()
-                .map(|(n, p)| (n.clone(), p.clone()))
-        }) {
-            Some(x) => x,
-            None => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ApiError {
-                        error: "No providers configured".to_string(),
-                    }),
-                )
-                    .into_response();
-            }
-        };
+    // Route to the provider that owns the requested model. Unlisted models
+    // (proxies, passthroughs) only fall back when one provider is configured.
+    let (provider_name, provider_config) = match config.require_provider_for_model(&model) {
+        Ok(x) => x,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiError {
+                    error: e.to_string(),
+                }),
+            )
+                .into_response();
+        }
+    };
 
     let provider = crate::providers::Provider::new(
         provider_name,
@@ -889,26 +930,20 @@ pub async fn start_agent_task(
 
         let model = model_override.unwrap_or_else(|| config.default_model.clone());
 
-        // Route to the provider that owns the model; fall back to first.
-        let (provider_name, provider_config) =
-            match config.find_provider_for_model(&model).or_else(|| {
-                config
-                    .providers
-                    .iter()
-                    .next()
-                    .map(|(n, p)| (n.clone(), p.clone()))
-            }) {
-                Some(x) => x,
-                None => {
-                    let mut tasks = state_clone.running_tasks.write().await;
-                    if let Some(t) = tasks.iter_mut().find(|t| t.id == task_id_clone) {
-                        t.status = AgentTaskStatus::Failed;
-                        t.result = Some("No providers configured".to_string());
-                        t.updated_at = chrono::Utc::now().to_rfc3339();
-                    }
-                    return;
+        // Route to the provider that owns the model (single-provider
+        // configs also take unlisted model names).
+        let (provider_name, provider_config) = match config.require_provider_for_model(&model) {
+            Ok(x) => x,
+            Err(e) => {
+                let mut tasks = state_clone.running_tasks.write().await;
+                if let Some(t) = tasks.iter_mut().find(|t| t.id == task_id_clone) {
+                    t.status = AgentTaskStatus::Failed;
+                    t.result = Some(e.to_string());
+                    t.updated_at = chrono::Utc::now().to_rfc3339();
                 }
-            };
+                return;
+            }
+        };
 
         let provider = crate::providers::Provider::new(
             provider_name,

@@ -1,8 +1,15 @@
+[workspace]
+members = [
+    "crates/openshield-sdk",
+    "extensions/replay",
+]
+resolver = "2"
+
 [package]
 name = "openshield"
-version = "1.1.1"
+version = "1.2.2"
 edition = "2024"
-authors = ["synth <synthalorian@gmail.com>"]
+authors = ["synthalorian <212206047+synthalorian@users.noreply.github.com>"]
 description = "The harness that learns. The agent that decides."
 license = "Apache-2.0"
 repository = "https://github.com/Blackshield-Company/openshield"
@@ -29,7 +36,7 @@ name = "openshield"
 path = "src/lib.rs"
 
 [features]
-default = ["discord", "telegram", "slack", "matrix", "web-api"]
+default = ["discord", "telegram", "slack", "matrix", "web-api", "replay", "eval", "armory", "guard"]
 discord = ["serenity"]
 telegram = ["teloxide"]
 slack = ["slack-morphism"]
@@ -39,9 +46,17 @@ claw-delegation = []
 opencode-delegation = []
 claude-delegation = []
 github-native = []
-web-api = ["axum", "tokio-util", "tower-http"]
+web-api = ["axum", "tokio-util", "tower-http", "portable-pty", "openshield-sdk/web-api", "openshield-replay?/web-api"]
+# Built-in companion modules. `replay` is implemented; `eval`, `armory` and
+# `guard` are reserved feature names for later crates (currently no-ops).
+replay = ["dep:openshield-replay"]
+eval = []
+armory = []
+guard = []
 
 [dependencies]
+openshield-sdk = { path = "crates/openshield-sdk" }
+openshield-replay = { path = "extensions/replay", optional = true }
 # Allocator — glibc malloc retains freed heap in per-thread arenas, which
 # ratchets VmSize upward in long sessions (observed: 18GB VM after a long
 # autonomous run, mostly swapped, triggering the OOM killer). mimalloc
@@ -81,7 +96,7 @@ shellexpand = "3.1.2"
 subtle = "2"
 async-stream = "0.3"
 tower = "0.5"
-serenity = { version = "0.12", features = ["client", "gateway", "model", "cache", "rustls_backend"], optional = true }
+serenity = { version = "0.12", default-features = false, features = ["default_native_tls", "client", "gateway", "model", "cache"], optional = true }
 async-trait = "0.1"
 teloxide = { version = "0.17", features = ["macros"], optional = true }
 slack-morphism = { version = "2.22", optional = true }
@@ -91,6 +106,7 @@ octocrab = { version = "0.43", optional = true }
 axum = { version = "0.8", features = ["ws"], optional = true }
 tokio-util = { version = "0.7", features = ["compat"], optional = true }
 tower-http = { version = "0.6", features = ["cors"], optional = true }
+portable-pty = { version = "0.9", optional = true }
 rusqlite = { version = "0.37", features = ["bundled", "chrono"] }
 tungstenite = "0.29.0"
 

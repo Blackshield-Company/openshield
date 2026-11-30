@@ -1,20 +1,32 @@
-# OpenShield
+<p align="center">
+  <img src=".github/preview.png" alt="OpenShield: AI coding agent in your terminal" width="100%">
+</p>
 
-AI coding agent in your terminal. Rust. Open source. Blackshield by default.
+<h1 align="center">OpenShield</h1>
 
-![OpenShield](openshield.png)
+<p align="center">AI coding agent in your terminal. Rust. Open source. Any provider.</p>
 
-[![Version](https://img.shields.io/github/v/release/Blackshield-Company/openshield?color=C1121F&label=version)](https://github.com/Blackshield-Company/openshield/releases)
-[![CI](https://github.com/Blackshield-Company/openshield/actions/workflows/ci.yml/badge.svg)](https://github.com/Blackshield-Company/openshield/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-Apache--2.0-8A8F98)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.91%2B-C9A227)](https://rust-lang.org)
+<p align="center">
+  <a href="https://github.com/Blackshield-Company/openshield/releases"><img alt="Release" src="https://img.shields.io/github/v/release/Blackshield-Company/openshield?sort=semver&display_name=tag&label=release&color=C1121F&labelColor=17171D&cacheSeconds=3600"></a>
+  <a href="https://github.com/Blackshield-Company/openshield/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Blackshield-Company/openshield/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-9AA0A8?labelColor=17171D"></a>
+  <a href="https://rust-lang.org"><img alt="Rust 1.91+" src="https://img.shields.io/badge/rust-1.91%2B-D4A72C?labelColor=17171D"></a>
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#first-run">First run</a> ·
+  <a href="#local-models-ollama-llamacpp">Local models</a> ·
+  <a href="#commands">Commands</a> ·
+  <a href="docs/brand/README.md">Brand</a>
+</p>
 
 ## What It Does
 
 - **Persistent memory** — SQLite-backed sessions with keyword and semantic search. Close the terminal, come back next week, it still knows what you were doing.
 - **Any model provider** — Works with any OpenAI-compatible API. OpenRouter, llama-swap, xAI, local servers. Not locked to anyone.
 - **Autonomous agent mode** — Plans, executes, verifies, retries. You approve the plan, it does the work.
-- **Blackshield TUI** — Blood, steel, bone, and void palette with the Blackshield Mercenary shield on launch.
+- **Black Steel TUI** — Void, steel, bone and blood palette, a flat shield with a plain Greek cross, and a launch screen you can start typing into.
 
 ## Install
 
@@ -26,7 +38,7 @@ Downloads the prebuilt binary for your platform (Linux x86_64/aarch64, macOS x86
 
 Options: `OPENSHIELD_VERSION=v1.1.0` pins a release, `BIN_DIR=/path` changes the install directory, `OPENSHIELD_FROM_SOURCE=1` forces a source build, `DRY_RUN=1` prints the plan without installing.
 
-Windows: download `openshield-x86_64-pc-windows-msvc.zip` from the releases page. From source anywhere: `cargo install --git https://github.com/Blackshield-Company/openshield --locked`.
+Windows: download `openshield-x86_64-pc-windows-msvc.zip` from the releases page. From source anywhere: `cargo install --git https://github.com/Blackshield-Company/openshield --locked`. Source builds on Linux need the OpenSSL development headers and pkg-config (see [Development](#development)). The Linux release binaries link `libssl.so.3`.
 
 ## First Run
 
@@ -91,7 +103,11 @@ For llama.cpp `llama-server` or llama-swap, use the same layout with `base_url =
 | `openshield stats` | Token usage and model performance |
 | `openshield models` | List available models |
 | `openshield config` | Show configuration |
-| `openshield serve` | Desktop/Pocket API. Bearer token required on every request, including loopback (`~/.config/openshield/desktop.token`; WebSocket may use `?token=`) |
+| `openshield serve` | Desktop/Pocket API, and the host for Telegram/Discord channels. Bearer token required on every request, including loopback (`~/.config/openshield/desktop.token`; WebSocket may use `?token=`) |
+| `openshield pair` | Mint a short-lived pairing code from a running `openshield serve`. Paste `/pair <code>` in a Telegram or Discord DM. |
+| `openshield server` | Legacy HTTP gateway on 127.0.0.1:9876. Same bearer token as `serve`. The TUI does not start this unless you pass `--tui-http` or set `[desktop] tui_http = true`. Prefer `openshield serve`. |
+
+Telegram and Discord setup, systemd, and Termux:Boot notes are in [docs/channels.md](docs/channels.md).
 
 ## TUI Keybindings
 
@@ -122,9 +138,13 @@ default_model = "gpt-4o"
 auto_route = true
 cost_limit_usd = 10.0
 theme = "blackshield"
-# Mascot sprite on the splash screen ("none" disables it).
+# Mascot sprite on the splash screen. Default "none" shows the Black Steel
+# shield; "blackshield-mercenary" brings back the knight.
 # Custom sprites: ~/.config/openshield/sprites/*.ans|*.txt
-sprite = "blackshield-mercenary"
+sprite = "none"
+# Reduced motion: the knight shows a still frame instead of animating.
+# NO_MOTION=1 or REDUCE_MOTION=1 does the same; /motion on|off toggles it.
+reduced_motion = false
 
 [providers.openai]
 base_url = "https://api.openai.com/v1"
@@ -142,6 +162,10 @@ capabilities = ["code", "chat", "analysis"]
 
 ## Development
 
+`discord` is a default feature and uses the system TLS library (native-tls). Source builds on Linux therefore need the OpenSSL development headers and pkg-config: `pkg-config` and `libssl-dev` on Debian/Ubuntu, or `pkgconf-pkg-config` and `openssl-devel` on Fedora. macOS and Windows use the platform TLS stack and do not need those packages.
+
+The Linux release binaries (and a default `cargo build --release` on Linux) link `libssl.so.3`. The runtime library ships with current Debian, Ubuntu, Fedora and similar distributions (`libssl3` or `openssl-libs`).
+
 ```bash
 git clone https://github.com/Blackshield-Company/openshield
 cd openshield
@@ -158,8 +182,10 @@ CARGO_PROFILE_RELEASE_LTO=false cargo build --release -j4
 ## More
 
 - [CHANGELOG.md](CHANGELOG.md) — Version history
-- [ROADMAP.md](ROADMAP.md) — Future plans
-- [STATUS.md](STATUS.md) — Current development status
+- [docs/planning/ROADMAP.md](docs/planning/ROADMAP.md) — Future plans
+- [docs/planning/STATUS.md](docs/planning/STATUS.md) — Current development status
+- [docs/planning/](docs/planning/) — Audits, plans and release notes
+- [docs/brand/](docs/brand/README.md) — Logo, wordmark, colors and type
 
 ## License
 
@@ -174,3 +200,51 @@ Security issues: see [SECURITY.md](SECURITY.md).
 If this project saved you time, solved a problem, or kept your terminal a little more steel-forged, you can fuel the next one:
 
 [![Buy Me A Coffee](https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png)](https://buymeacoffee.com/synthalorian)
+
+## xAI (Grok)
+
+The default config includes an `xai` provider with `grok-4.7` (500k context). Sign in one of two ways:
+
+- **API key:** export `XAI_API_KEY`, or put `XAI_API_KEY=...` in `~/.config/openshield/xai.env` (chmod 600).
+- **SuperGrok subscription:** run `openshield auth xai`, open the URL it prints, and enter the code. The token is stored in `~/.config/openshield/xai-auth.json` and refreshed automatically. It is used whenever no API key is set.
+
+Then set `default_model = "grok-4.7"`, pick it with `/model grok-4.7` in the TUI, or pass `--model grok-4.7` to `openshield agent`, `chat` or `headless`. `/effort low|medium|high|xhigh` sets Grok's `reasoning_effort` (`effort_level` in config).
+
+A config written by an older version has no `xai` provider. Add it:
+
+```toml
+[providers.xai]
+base_url = "https://api.x.ai/v1"
+api_key = "${XAI_API_KEY}"
+kind = "xai_oauth"
+env_file = "xai.env"
+
+[[providers.xai.models]]
+name = "grok-4.7"
+context_length = 500000
+cost_per_1k_input = 0.002
+cost_per_1k_output = 0.006
+capabilities = ["code", "chat", "analysis", "reasoning", "reasoning_effort", "vision"]
+```
+
+## Demo: web terminal + mock provider (no API keys)
+
+```bash
+cargo run --release -- demo                 # open http://127.0.0.1:7681
+cargo run --release -- demo --bind 0.0.0.0 --port 8080
+cargo run --release -- mock-provider        # mock OpenAI-compatible API only, http://127.0.0.1:7682/v1
+```
+
+`openshield demo` starts a built-in mock model (canned replies, no network), writes an
+isolated config whose only provider is that mock, and serves a browser terminal
+(xterm.js over WebSocket) running the full TUI. Your own `~/.config/openshield` is not used.
+
+| Env var | Default | Purpose |
+|---|---|---|
+| `OPENSHIELD_DEMO_PORT` | `7681` | Web terminal port (`--port` overrides) |
+| `OPENSHIELD_DEMO_BIND` | `127.0.0.1` | Bind address (`--bind` overrides) |
+| `OPENSHIELD_DEMO_DIR` | `$TMPDIR/openshield-demo` | Isolated config/data/workspace dir |
+| `OPENSHIELD_MOCK_PORT` | `7682` | Port for `mock-provider` |
+
+The web terminal has no authentication and gives a shell-capable agent session, so only
+expose it beyond loopback on a sandboxed host.

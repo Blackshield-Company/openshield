@@ -267,6 +267,11 @@ pub(crate) struct App {
     /// Active mascot sprite for the splash screen. None = banner-only
     /// (`sprite = "none"` in config or explicitly disabled).
     sprite: Option<crate::tui::sprites::Sprite>,
+    /// Reduced motion: the splash sprite shows a still frame. Set from
+    /// `reduced_motion` in config, `NO_MOTION`/`REDUCE_MOTION`, or /motion.
+    pub(crate) reduced_motion: bool,
+    /// True when an environment variable forces reduced motion.
+    reduced_motion_env: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -513,6 +518,8 @@ impl App {
                 (Some(sprite), warning)
             };
 
+        let reduced_motion_env = crate::tui::sprites::reduced_motion_from_env();
+
         let mut app = Self {
             input: String::new(),
             cursor_position: 0,
@@ -670,6 +677,8 @@ impl App {
             chat_area_rect: None,
             copy_selected_idx: None,
             sprite,
+            reduced_motion: config.reduced_motion || reduced_motion_env,
+            reduced_motion_env,
         };
 
         // Surface unknown-sprite config warnings as a chat system message.
@@ -712,6 +721,45 @@ impl App {
         }
         if let Err(e) = self.config.save() {
             self.add_system_message(format!("⚠️ Sprite changed but config save failed: {}", e));
+        }
+    }
+
+    /// Handle `/motion [on|off|still|toggle|status]`. Off means reduced
+    /// motion: the sprite shows a still frame. Persisted to config.
+    fn set_motion(&mut self, arg: &str) {
+        use crate::tui::sprites::{MotionCommand, parse_motion_command};
+        let Some(cmd) = parse_motion_command(arg) else {
+            self.add_system_message(
+                "❌ Usage: /motion [on|off|toggle]. Off shows a still sprite.".to_string(),
+            );
+            return;
+        };
+        let want_still = match cmd {
+            MotionCommand::Status => {
+                self.add_system_message(self.motion_status());
+                return;
+            }
+            MotionCommand::Animate => false,
+            MotionCommand::Still => true,
+            MotionCommand::Toggle => !self.reduced_motion,
+        };
+        self.config.reduced_motion = want_still;
+        self.reduced_motion = want_still || self.reduced_motion_env;
+        let mut msg = self.motion_status();
+        if !want_still && self.reduced_motion_env {
+            msg.push_str(" NO_MOTION or REDUCE_MOTION is set, so the sprite stays still.");
+        }
+        self.add_system_message(msg);
+        if let Err(e) = self.config.save() {
+            self.add_system_message(format!("⚠️ Motion changed but config save failed: {}", e));
+        }
+    }
+
+    fn motion_status(&self) -> String {
+        if self.reduced_motion {
+            "🛡 Motion: reduced (still sprite).".to_string()
+        } else {
+            "🛡 Motion: on (animated sprite).".to_string()
         }
     }
 
@@ -2143,12 +2191,36 @@ fn approve_pending_tool(app: &mut App, label: &str) {
     }
 }
 
+impl App {
+    /// Mascot animation state for the current agent activity.
+    pub(crate) fn sprite_state(&self) -> crate::tui::sprites::SpriteState {
+        crate::tui::sprites::agent_sprite_state(
+            self.is_streaming,
+            !self.streaming_content.is_empty(),
+            matches!(self.mode, AppMode::ToolApproval | AppMode::Agent),
+        )
+    }
+}
+
+/// True for keys that should be typed into the input line when they dismiss
+/// the splash screen: printable characters without Ctrl/Alt.
+fn splash_key_types_text(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Char(_))
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
 async fn handle_input(app: &mut App, key: KeyEvent) -> Result<bool> {
-    // Splash mode: any key dismisses the splash screen
+    // Splash mode: the first key dismisses the splash screen. Typed text
+    // (plain characters) also goes straight into the input line, so the
+    // splash prompt is live; any other key only dismisses.
     if app.mode == AppMode::Splash {
         app.mode = AppMode::Normal;
         crate::tui::render::request_redraw();
-        return Ok(false); // Don't exit
+        if !splash_key_types_text(&key) {
+            return Ok(false); // Don't exit
+        }
     }
 
     // Command palette mode: handle palette navigation
@@ -2974,6 +3046,7 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
             • /sprite           — List available mascot sprites\n\
             • /sprite <name>    — Switch sprite (persisted to config)\n\
             • /sprite none      — Disable sprite (banner-only splash)\n\
+            • /motion [on|off]  — Animate the sprite or show a still frame\n\
             \n\
             Branch commands:\n\
             • /branch <name>    — Create new branch\n\
@@ -3253,6 +3326,14 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
     }
     if let Some(name) = input.strip_prefix("/sprite ") {
         app.set_sprite(name);
+        return Ok(());
+    }
+    if input == "/motion" {
+        app.set_motion("");
+        return Ok(());
+    }
+    if let Some(arg) = input.strip_prefix("/motion ") {
+        app.set_motion(arg);
         return Ok(());
     }
 
@@ -3580,7 +3661,7 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
             })
             .collect();
 
-        let export = SessionExport::from_tui_state(
+        let mut export = SessionExport::from_tui_state(
             app.session_id.clone(),
             app.model.clone(),
             export_messages,
@@ -3588,6 +3669,12 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
             app.tokens_used,
             app.tool_calls_count,
         );
+        if let Err(e) = export.attach_from_store(&app.memory) {
+            tracing::warn!("export could not attach memory rows: {e}");
+        }
+        if let Some(mc) = &app.model_config {
+            export.set_cost_estimate(mc.cost_per_1k_input, mc.cost_per_1k_output);
+        }
 
         let result = if let Some(path) = path_override {
             export.save_to_file(path).map(|_| path.to_string())
@@ -5070,8 +5157,16 @@ async fn stream_model_response_task(
                                 crate::harness::HarnessEvent::AssistantComplete {
                                     content,
                                     metrics,
+                                    tool_calls,
                                     ..
                                 } => {
+                                    // Text written alongside tool calls would
+                                    // otherwise be overwritten by the
+                                    // follow-up below and never shown.
+                                    if !tool_calls.is_empty() && !content.trim().is_empty() {
+                                        let _ = tx2
+                                            .send(StreamEvent::InterimAssistant(content.clone()));
+                                    }
                                     final_content = content;
                                     final_metrics = Some(metrics);
                                 }
@@ -6497,6 +6592,7 @@ async fn generate_commit_message(app: &mut App) -> Result<String> {
         temperature: Some(0.3),
         max_tokens: Some(100),
         tools: None,
+        reasoning_effort: None,
     };
 
     let response = match app.provider.chat(request).await {
@@ -6795,5 +6891,39 @@ fn format_progress(progress: &crate::agent::coding::AgentProgress) -> String {
             let status = if *success { "✅" } else { "⚠️" };
             format!("{} Done: {}", status, message)
         }
+    }
+}
+
+#[cfg(test)]
+mod splash_input_tests {
+    use super::splash_key_types_text;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn typed_characters_pass_through_the_splash() {
+        assert!(splash_key_types_text(&KeyEvent::new(
+            KeyCode::Char('h'),
+            KeyModifiers::NONE
+        )));
+        assert!(splash_key_types_text(&KeyEvent::new(
+            KeyCode::Char('/'),
+            KeyModifiers::SHIFT
+        )));
+    }
+
+    #[test]
+    fn control_keys_only_dismiss_the_splash() {
+        assert!(!splash_key_types_text(&KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!splash_key_types_text(&KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE
+        )));
+        assert!(!splash_key_types_text(&KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE
+        )));
     }
 }
