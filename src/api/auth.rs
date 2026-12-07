@@ -1,8 +1,8 @@
 //! Bearer-token auth for `openshield serve`.
 //!
-//! Whenever `AppState::auth` is `Some`, every request must present the master
-//! token or an unexpired pairing token. Loopback binds are not exempt.
-//! Embedded hosts that leave `auth` as `None` (Android) stay open.
+//! Every request must present the master token or an unexpired pairing token.
+//! Loopback binds are not exempt, and requests fail closed when `AppState::auth`
+//! is `None`.
 //!
 //! Tokens come from `Authorization: Bearer <token>`. WebSocket upgrade paths
 //! (`/ws/…`) may also pass `?token=` because browsers cannot set headers on
@@ -150,15 +150,15 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
-/// Axum middleware: require a bearer token whenever `state.auth` is `Some`,
-/// including loopback binds. No-op only when `auth` is `None` (embedded hosts).
+/// Axum middleware: require a bearer token on every request, including
+/// loopback binds. Missing auth state fails closed.
 pub async fn require_bearer(
     State(state): State<crate::api::AppState>,
     req: Request,
     next: Next,
 ) -> Response {
     let Some(auth) = &state.auth else {
-        return next.run(req).await;
+        return unauthorized();
     };
     match presented_token(&req) {
         Some(token) if auth.accepts(&token) => next.run(req).await,
@@ -329,16 +329,25 @@ pub fn cors_layer(extra: Vec<String>) -> tower_http::cors::CorsLayer {
 /// Read (generating if missing) the desktop bearer token file.
 ///
 /// The token is 64 hex chars (two UUIDv4s, no hyphens). The file is created
-/// with mode 600 on unix so only the owner can read it.
+/// with mode 0600 on unix so only the owner can read it.
 pub fn ensure_token_file(path: &str) -> anyhow::Result<String> {
     let expanded = shellexpand::tilde(path).to_string();
     let path = std::path::Path::new(&expanded);
 
-    if let Ok(existing) = std::fs::read_to_string(path) {
-        let token = existing.trim().to_string();
-        if !token.is_empty() {
-            return Ok(token);
+    match std::fs::read_to_string(path) {
+        Ok(existing) => {
+            let token = existing.trim().to_string();
+            if !token.is_empty() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+                }
+                return Ok(token);
+            }
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
 
     if let Some(parent) = path.parent() {
@@ -349,12 +358,7 @@ pub fn ensure_token_file(path: &str) -> anyhow::Result<String> {
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    std::fs::write(path, format!("{token}\n"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
+    crate::config::write_private(path, format!("{token}\n"))?;
     tracing::info!("Generated desktop auth token at {}", path.display());
     Ok(token)
 }
@@ -397,6 +401,73 @@ mod tests {
         }
         let req = builder.body(Body::empty()).unwrap();
         app.clone().oneshot(req).await.unwrap().status()
+    }
+
+    #[cfg(unix)]
+    fn token_test_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openshield-auth-{name}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    fn token_mode(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_token_file_is_reused_and_chmodded() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = token_test_dir("existing");
+        let path = dir.join("desktop.token");
+        let contents = "existing-test-token\n";
+        std::fs::write(&path, contents).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let token = ensure_token_file(path.to_str().unwrap()).unwrap();
+
+        assert!(token == "existing-test-token");
+        assert!(std::fs::read_to_string(&path).unwrap() == contents);
+        assert_eq!(token_mode(&path), 0o600);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_token_file_is_owner_only() {
+        let dir = token_test_dir("new");
+        let path = dir.join("nested").join("desktop.token");
+
+        let token = ensure_token_file(path.to_str().unwrap()).unwrap();
+
+        assert_eq!(token.len(), 64);
+        assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(std::fs::read_to_string(&path).unwrap().trim() == token);
+        assert_eq!(token_mode(&path), 0o600);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_token_file_is_replaced_with_owner_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = token_test_dir("empty");
+        let path = dir.join("desktop.token");
+        std::fs::write(&path, "").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let token = ensure_token_file(path.to_str().unwrap()).unwrap();
+
+        assert!(!token.is_empty());
+        assert!(std::fs::read_to_string(&path).unwrap().trim() == token);
+        assert_eq!(token_mode(&path), 0o600);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -494,6 +565,57 @@ mod tests {
             status(&app, "GET", "/api/v1/health", Some("wrong"), host).await,
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    #[tokio::test]
+    async fn test_missing_auth_state_fails_closed() {
+        let mut state = app_state("master", true);
+        state.auth = None;
+        let app = crate::api::build_router(state);
+        let host = Some("127.0.0.1:9310");
+
+        assert_eq!(
+            status(&app, "GET", "/api/v1/health", None, host).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status(&app, "GET", "/api/v1/health", Some("master"), host).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mutating_routes_require_bearer_token() {
+        let app = crate::api::build_router(app_state("master", true));
+        let host = Some("localhost:9310");
+        #[allow(unused_mut)]
+        let mut routes = vec![
+            ("POST", "/api/v1/tools/test"),
+            ("POST", "/api/v1/doctor/fix"),
+            ("POST", "/api/v1/pair"),
+            ("POST", "/api/v1/chat"),
+            ("POST", "/api/v1/sessions"),
+            ("DELETE", "/api/v1/sessions/test"),
+            ("POST", "/api/v1/approvals/test"),
+            ("POST", "/api/v1/swarm/start"),
+            ("POST", "/api/v1/swarm/stop"),
+            ("POST", "/api/v1/agent"),
+        ];
+        #[cfg(feature = "replay")]
+        routes.push(("POST", "/api/v1/replay/sessions/test/export"));
+
+        for (method, uri) in routes {
+            assert_eq!(
+                status(&app, method, uri, None, host).await,
+                StatusCode::UNAUTHORIZED,
+                "missing token: {method} {uri}"
+            );
+            assert_eq!(
+                status(&app, method, uri, Some("wrong"), host).await,
+                StatusCode::UNAUTHORIZED,
+                "wrong token: {method} {uri}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -68,7 +68,7 @@ pub struct AppState {
     /// `dirs::config_dir()` is None. When set, per-request config reloads
     /// use `Config::load_from_dir` instead of `load_or_default`.
     pub config_dir: Option<std::path::PathBuf>,
-    /// Bearer-token auth state. `None` = no enforcement (embedded hosts).
+    /// Bearer-token auth state. Requests fail closed when this is `None`.
     /// `openshield serve` always sets this and requires the token on every
     /// request, including loopback.
     pub auth: Option<Arc<auth::AuthState>>,
@@ -246,7 +246,7 @@ pub fn build_router(state: AppState) -> Router {
 
     router
         .with_state(state)
-        // Bearer token whenever `auth` is Some, including loopback.
+        // Bearer token on every request, including loopback; missing auth fails closed.
         .layer(middleware::from_fn_with_state(
             auth_state,
             auth::require_bearer,

@@ -587,16 +587,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tool_execute_requires_bearer_token() {
+    async fn mutating_routes_require_bearer_token() {
         let app = test_app("master-token");
-        assert_eq!(
-            status(&app, "POST", "/v1/tools/execute", None).await,
-            StatusCode::UNAUTHORIZED
-        );
-        // A request with the token is authenticated; a missing body may still
-        // be rejected as a bad request, but it must not be 401.
-        let status = status(&app, "POST", "/v1/tools/execute", Some("master-token")).await;
-        assert_ne!(status, StatusCode::UNAUTHORIZED);
+        for uri in ["/v1/chat", "/v1/memory", "/v1/tools/execute"] {
+            assert_eq!(
+                status(&app, "POST", uri, None).await,
+                StatusCode::UNAUTHORIZED,
+                "missing token: {uri}"
+            );
+            assert_eq!(
+                status(&app, "POST", uri, Some("wrong")).await,
+                StatusCode::UNAUTHORIZED,
+                "wrong token: {uri}"
+            );
+            assert_ne!(
+                status(&app, "POST", uri, Some("master-token")).await,
+                StatusCode::UNAUTHORIZED,
+                "valid token: {uri}"
+            );
+        }
     }
 
     #[test]
