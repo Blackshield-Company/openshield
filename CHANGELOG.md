@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`chat` and `agent` stop MCP servers on Ctrl+C, SIGTERM or SIGHUP** — a one-shot `openshield chat` or `openshield agent` that was killed by a signal exited without shutting down its MCP servers. It now stops them first (5 second limit) and exits with 128 + the signal number, the same way `openshield headless` already did.
+- **Splash MCP status stays clear of the banner on small terminals** — on short terminals the MCP badge and notices above the splash prompt could be drawn over the bottom of the banner or the mascot sprite. The block now only uses rows between the bottom of the banner/sprite and the prompt, shows fewer notices when space is tight (the badge is kept), and is not drawn when there is no free row.
+- **Plugin script test no longer depends on bash** — `plugins::tests::registered_plugin_runs_its_script_with_args_on_stdin` ran its script with `bash`, which on Windows CI is the WSL launcher and fails when no distribution is installed. The test now runs a Python script with whichever of `python3` or `python` is available.
+
 - **MCP stdio replies are matched by request id** — a long-lived connection no longer breaks when a server prints a log line, sends a notification (`notifications/message`, `tools/list_changed`) or a server request between answers, and an exited server is reported as such instead of as a JSON parse error. Notifications no longer carry a bogus `"id": 0`.
 - **Native MCP client speaks the MCP wire format** — initialize, `tools/list` and `tools/call` payloads now use the spec's camelCase fields (`protocolVersion`, `serverInfo`, `inputSchema`, `isError`, `mimeType`) and accept an empty `tools: {}` capability. Before this, real MCP servers failed the handshake. Snake_case is still accepted.
 - **MCP stdio servers shut down cleanly** — closing a connection now closes the server's stdin and kills it after 2 seconds if it has not exited, and servers are killed if a connection is dropped. Before this, disconnecting waited forever on any server that kept running.

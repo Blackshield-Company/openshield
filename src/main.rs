@@ -667,6 +667,7 @@ async fn main() -> anyhow::Result<()> {
                 println!("       openshield agent 'add tests' --model qwen-local");
             } else {
                 let mcp_lease = crate::mcp::session::acquire(&config).await;
+                crate::mcp::session::exit_on_termination_signal();
                 let agent_config = agent::AgentConfig::from_app_config(&config, model.as_deref());
                 let agent = match agent::Agent::new(agent_config, &config) {
                     Ok(a) => a,
@@ -756,6 +757,7 @@ async fn main() -> anyhow::Result<()> {
                 println!("       openshield chat 'review this' --file src/main.rs");
             } else {
                 let mcp_lease = crate::mcp::session::acquire(&config).await;
+                crate::mcp::session::exit_on_termination_signal();
                 let model_name = model.as_deref().unwrap_or(&config.default_model);
                 let (provider_name, provider_config) =
                     match config.require_provider_for_model(model_name) {

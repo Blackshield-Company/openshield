@@ -77,6 +77,53 @@ pub fn watch_config(dir: std::path::PathBuf) {
     }));
 }
 
+static SIGNAL_GUARD: std::sync::Once = std::sync::Once::new();
+
+/// Stop every MCP server when the process is asked to quit (Ctrl+C, SIGTERM,
+/// SIGHUP), then exit with 128 + signal. For one-shot commands (`chat`,
+/// `agent`) that have no other cleanup path. Installed once per process.
+pub fn exit_on_termination_signal() {
+    SIGNAL_GUARD.call_once(|| {
+        tokio::spawn(async {
+            let signal = termination_signal().await;
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(5), shared().shutdown()).await;
+            std::process::exit(128 + signal);
+        });
+    });
+}
+
+/// Resolves when the process is asked to stop and returns the signal number.
+pub async fn termination_signal() -> i32 {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).ok();
+        let mut hup = signal(SignalKind::hangup()).ok();
+        let wait = |s: &mut Option<tokio::signal::unix::Signal>| {
+            let mut s = s.take();
+            async move {
+                match s.as_mut() {
+                    Some(s) => {
+                        s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => 2,
+            _ = wait(&mut term) => 15,
+            _ = wait(&mut hup) => 1,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        2
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

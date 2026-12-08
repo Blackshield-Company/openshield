@@ -31,6 +31,9 @@ static SPRITE_X: AtomicUsize = AtomicUsize::new(0);
 /// Monotonic tick driving the frame cadence; last-drawn frame index.
 static SPLASH_TICK: AtomicUsize = AtomicUsize::new(0);
 static SPRITE_FRAME: AtomicUsize = AtomicUsize::new(0);
+/// First row below everything the splash draws (banner and sprite), so the
+/// MCP status block can stay clear of it on small terminals.
+static CONTENT_BOTTOM: AtomicUsize = AtomicUsize::new(0);
 
 /// Frames advance every N splash ticks (~60fps tick → ~6fps animation).
 const TICKS_PER_FRAME: usize = 10;
@@ -159,6 +162,17 @@ pub fn draw_splash_screen(app: &App, term_width: u16, term_height: u16) -> io::R
             SPRITE_FRAME.store(0, Ordering::Relaxed);
         }
 
+        let sprite_bottom = if (side_fits || stacked_fits) && sprite.is_some() {
+            let top = SPRITE_TOP.load(Ordering::Relaxed) as u16;
+            top + SPRITE_HEIGHT.load(Ordering::Relaxed) as u16
+        } else {
+            0
+        };
+        CONTENT_BOTTOM.store(
+            (banner_top + banner_height).max(sprite_bottom) as usize,
+            Ordering::Relaxed,
+        );
+
         // Live prompt: the first keystroke dismisses the splash and lands in
         // the input line (see handle_input), so there is no key gate.
         let prompt = ascii_art::splash_prompt();
@@ -240,11 +254,14 @@ fn draw_mcp_status(
     term_height: u16,
 ) -> io::Result<()> {
     let lines = app.mcp_splash_lines();
-    let key = lines
-        .iter()
-        .map(|(t, ok)| format!("{ok}{t}"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let key = format!(
+        "{term_width}x{term_height}:{}",
+        lines
+            .iter()
+            .map(|(t, ok)| format!("{ok}{t}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
     let Ok(mut last) = MCP_STATUS_DRAWN.lock() else {
         return Ok(());
     };
@@ -254,16 +271,23 @@ fn draw_mcp_status(
     *last = Some(key);
 
     let theme = crate::tui::theme::current_theme();
-    // Rows directly above the prompt (the prompt sits at height - 3).
-    let bottom = term_height.saturating_sub(4);
-    let rows = 4u16; // badge + up to 3 notices
-    let top = bottom.saturating_sub(rows - 1);
+    let content_bottom = CONTENT_BOTTOM.load(Ordering::Relaxed) as u16;
+    let Some((top, bottom)) = mcp_block_rows(term_height, content_bottom) else {
+        return Ok(());
+    };
+    let rows = bottom - top + 1;
     for row in top..=bottom {
         queue!(out, MoveTo(0, row), Print(" ".repeat(term_width as usize)))?;
     }
+    // Newest notices win when there is no room for all of them; the badge
+    // (first line) is always kept.
     let shown = lines.len().min(rows as usize);
+    let mut visible: Vec<&(String, bool)> = lines.iter().take(1).collect();
+    if shown > 1 {
+        visible.extend(lines.iter().skip(lines.len() - (shown - 1)));
+    }
     let start = bottom + 1 - shown.max(1) as u16;
-    for (i, (text, all_up)) in lines.iter().take(rows as usize).enumerate() {
+    for (i, (text, all_up)) in visible.iter().enumerate() {
         let text = truncate_visible(text, term_width.saturating_sub(2) as usize);
         let x = (term_width.saturating_sub(visible_width(&text) as u16)) / 2;
         let color = if *all_up {
@@ -280,6 +304,20 @@ fn draw_mcp_status(
         )?;
     }
     out.flush()
+}
+
+/// Rows available for the MCP status block on the splash: between the bottom
+/// of the banner/sprite (`content_bottom`, first free row) and the prompt
+/// (drawn at `term_height - 3`). Returns the inclusive row range, at most 4
+/// rows (badge + 3 notices), or None when not even one row is free.
+fn mcp_block_rows(term_height: u16, content_bottom: u16) -> Option<(u16, u16)> {
+    let bottom = term_height.checked_sub(4)?;
+    if content_bottom > bottom {
+        return None;
+    }
+    let free = bottom - content_bottom + 1;
+    let rows = free.min(4);
+    Some((bottom + 1 - rows, bottom))
 }
 
 /// Cut `text` to `max` visible columns (ANSI-free input), adding an ellipsis.
@@ -519,5 +557,21 @@ mod tests {
                 "sprite ({sprite_height} rows) taller than banner ({banner_height} rows) at {width} cols"
             );
         }
+    }
+
+    #[test]
+    fn mcp_block_sits_above_the_prompt_and_below_the_banner() {
+        // Tall terminal: all 4 rows, ending right above the prompt (row h-3).
+        assert_eq!(mcp_block_rows(50, 30), Some((43, 46)));
+        // Lowest allowed row is h-4 = 20. Content ends at 21: no free row.
+        assert_eq!(mcp_block_rows(24, 21), None);
+        // Content ends at 19: two free rows.
+        assert_eq!(mcp_block_rows(24, 19), Some((19, 20)));
+        // Exactly one free row.
+        assert_eq!(mcp_block_rows(24, 20), Some((20, 20)));
+        // Banner reaches the prompt.
+        assert_eq!(mcp_block_rows(24, 22), None);
+        // Tiny terminal.
+        assert_eq!(mcp_block_rows(3, 0), None);
     }
 }
