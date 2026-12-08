@@ -442,7 +442,10 @@ impl App {
             memory.create_session_with_project(&session_id, &model, "general", &project_path)?;
         }
 
-        let persona_registry = crate::agent::persona::PersonaRegistry::new(&config.agent);
+        let mut persona_registry = crate::agent::persona::PersonaRegistry::new(&config.agent);
+        if let Some(id) = config.agent_persona.as_deref() {
+            let _ = persona_registry.switch_to(id);
+        }
         let soul_prompt = persona_registry.active_system_prompt();
 
         // Build filesystem capabilities description
@@ -833,7 +836,15 @@ impl App {
 
         {
             let mgr = arc_manager.lock().await;
-            if let Err(e) = mgr.connect_all(&self.config.gateway.mcp.servers).await {
+            // [gateway.mcp] enabled is the documented master switch
+            // (`openshield mcp status`); per-server `enabled` is honored
+            // inside connect_all.
+            let servers: &[crate::gateway::McpServerConfig] = if self.config.gateway.mcp.enabled {
+                &self.config.gateway.mcp.servers
+            } else {
+                &[]
+            };
+            if let Err(e) = mgr.connect_all(servers).await {
                 tracing::warn!("MCP connect_all error: {}", e);
             }
 

@@ -78,17 +78,27 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
 /// MCP Initialize request params.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InitializeParams {
+    #[serde(alias = "protocol_version")]
     pub protocol_version: String,
     pub capabilities: ClientCapabilities,
+    #[serde(alias = "client_info")]
     pub client_info: Implementation,
 }
 
 /// MCP Initialize response result.
+///
+/// MCP is camelCase on the wire (`protocolVersion`, `serverInfo`); the
+/// snake_case aliases keep older OpenShield-to-OpenShield peers working.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct InitializeResult {
+    #[serde(alias = "protocol_version")]
     pub protocol_version: String,
+    #[serde(default)]
     pub capabilities: ServerCapabilities,
+    #[serde(alias = "server_info")]
     pub server_info: Implementation,
 }
 
@@ -102,7 +112,9 @@ pub struct ClientCapabilities {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct RootsCapability {
+    #[serde(default, alias = "list_changed")]
     pub list_changed: bool,
 }
 
@@ -120,18 +132,25 @@ pub struct ServerCapabilities {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct PromptsCapability {
+    #[serde(default, alias = "list_changed")]
     pub list_changed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct ResourcesCapability {
+    #[serde(default)]
     pub subscribe: bool,
+    #[serde(default, alias = "list_changed")]
     pub list_changed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct ToolsCapability {
+    #[serde(default, alias = "list_changed")]
     pub list_changed: bool,
 }
 
@@ -144,19 +163,30 @@ pub struct Implementation {
 
 /// Tool definition from `tools/list`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct McpTool {
     pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "input_schema"
+    )]
     pub input_schema: Option<Value>,
 }
 
 /// Result of `tools/list`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ToolsListResult {
+    #[serde(default)]
     pub tools: Vec<McpTool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "next_cursor"
+    )]
     pub next_cursor: Option<String>,
 }
 
@@ -169,9 +199,11 @@ pub struct CallToolParams {
 
 /// Result of `tools/call`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CallToolResult {
+    #[serde(default)]
     pub content: Vec<ToolContent>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "is_error")]
     pub is_error: Option<bool>,
 }
 
@@ -182,15 +214,20 @@ pub enum ToolContent {
     #[serde(rename = "text")]
     Text { text: String },
     #[serde(rename = "image")]
-    Image { data: String, mime_type: String },
+    Image {
+        data: String,
+        #[serde(rename = "mimeType", alias = "mime_type")]
+        mime_type: String,
+    },
     #[serde(rename = "resource")]
     Resource { resource: EmbeddedResource },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EmbeddedResource {
     pub uri: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "mime_type")]
     pub mime_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -279,5 +316,42 @@ mod tests {
             serde_json::to_string(&params).expect("JSON-RPC params serialization should not fail");
         assert!(json.contains("openshield"));
         assert!(json.contains("2024-11-05"));
+        // MCP is camelCase on the wire.
+        assert!(json.contains("\"protocolVersion\""));
+        assert!(json.contains("\"clientInfo\""));
+    }
+
+    #[test]
+    fn test_spec_initialize_result_parses() {
+        let raw = r#"{"protocolVersion":"2024-11-05","capabilities":{"tools":{},"logging":{}},"serverInfo":{"name":"fake","version":"1.0"}}"#;
+        let result: InitializeResult = serde_json::from_str(raw).expect("spec initialize result");
+        assert_eq!(result.protocol_version, "2024-11-05");
+        assert_eq!(result.server_info.name, "fake");
+        let tools = result.capabilities.tools.expect("tools capability");
+        assert!(!tools.list_changed);
+    }
+
+    #[test]
+    fn test_legacy_snake_case_initialize_result_still_parses() {
+        let raw = r#"{"protocol_version":"2024-11-05","capabilities":{"tools":{"list_changed":true}},"server_info":{"name":"old","version":"0.1"}}"#;
+        let result: InitializeResult = serde_json::from_str(raw).expect("legacy initialize result");
+        assert!(result.capabilities.tools.expect("tools").list_changed);
+    }
+
+    #[test]
+    fn test_spec_tools_list_and_call_result_parse() {
+        let raw = r#"{"tools":[{"name":"echo","description":"Echo","inputSchema":{"type":"object"}}],"nextCursor":"c2"}"#;
+        let list: ToolsListResult = serde_json::from_str(raw).expect("tools/list");
+        assert_eq!(list.tools[0].name, "echo");
+        assert!(list.tools[0].input_schema.is_some());
+        assert_eq!(list.next_cursor.as_deref(), Some("c2"));
+
+        let raw =
+            r#"{"content":[{"type":"image","data":"AA==","mimeType":"image/png"}],"isError":true}"#;
+        let call: CallToolResult = serde_json::from_str(raw).expect("tools/call");
+        assert_eq!(call.is_error, Some(true));
+        assert!(
+            matches!(&call.content[0], ToolContent::Image { mime_type, .. } if mime_type == "image/png")
+        );
     }
 }

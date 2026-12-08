@@ -216,6 +216,19 @@ pub struct Config {
     pub providers: HashMap<String, ProviderConfig>,
     pub memory_db_path: PathBuf,
     pub tools_enabled: Vec<String>,
+    /// Tools switched off from the desktop app or CLI. Names match the
+    /// tool catalog (`GET /api/v1/tools/catalog`). Disabled tools are
+    /// hidden from the model and refuse to execute.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools_disabled: Vec<String>,
+    /// Hook plugins (`.openshield/hooks/`) switched off. A disabled plugin
+    /// stays on disk but is not offered to the model.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins_disabled: Vec<String>,
+    /// Selected agent persona id (see `PersonaRegistry`). `None` keeps the
+    /// configured `[agent]` identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_persona: Option<String>,
     pub auto_route: bool,
     pub cost_limit_usd: f64,
     #[serde(default)]
@@ -536,6 +549,16 @@ impl Config {
             .join("openshield");
         std::fs::create_dir_all(&config_dir)?;
 
+        let config_path = config_dir.join("config.toml");
+        let content = self.to_toml_for_disk()?;
+        write_private(&config_path, &content)
+            .with_context(|| format!("Failed to write {}", config_path.display()))?;
+        Ok(())
+    }
+
+    /// Write config.toml into an explicit directory (embedded hosts, tests).
+    pub fn save_to_dir(&self, config_dir: &std::path::Path) -> Result<()> {
+        std::fs::create_dir_all(config_dir)?;
         let config_path = config_dir.join("config.toml");
         let content = self.to_toml_for_disk()?;
         write_private(&config_path, &content)
@@ -978,6 +1001,9 @@ impl Default for Config {
                 "search".to_string(),
                 "edit".to_string(),
             ],
+            tools_disabled: Vec::new(),
+            plugins_disabled: Vec::new(),
+            agent_persona: None,
             auto_route: true,
             cost_limit_usd: 10.0,
             agent: AgentIdentity::default(),
@@ -1244,6 +1270,9 @@ mod tests {
             providers,
             memory_db_path: std::path::PathBuf::from("/tmp/test_openshield_memory.db"),
             tools_enabled: vec!["fs".to_string(), "terminal".to_string()],
+            tools_disabled: Vec::new(),
+            plugins_disabled: Vec::new(),
+            agent_persona: None,
             auto_route: true,
             cost_limit_usd: 10.0,
             agent: AgentIdentity::default(),

@@ -120,6 +120,7 @@ pub fn in_process_state(
         .parse()
         .map_err(|e| anyhow::anyhow!("serve_in_process: invalid bind address {addr:?}: {e}"))?;
     let mut config = config::Config::load_from_dir(config_dir)?;
+    tools::apply_tool_policy(&config);
     if !sock.ip().is_loopback() && !config.desktop.lan_mode {
         anyhow::bail!(
             "serve_in_process: refusing to bind non-loopback {addr} without [desktop] lan_mode = true"

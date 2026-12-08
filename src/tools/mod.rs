@@ -69,8 +69,126 @@ pub fn register_plugin_tools(tools: Vec<Arc<dyn Tool>>) {
     }
 }
 
-/// Get all native + capability + MCP tools.
+/// Tool names switched off in config (`tools_disabled` + `plugins_disabled`).
+static DISABLED_TOOLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Apply the config's tool/plugin switches to the process-wide registry.
+/// Called after every config load so a toggle from the desktop app takes
+/// effect on the next turn without a restart.
+pub fn apply_tool_policy(config: &crate::config::Config) {
+    set_disabled_tools(
+        config
+            .tools_disabled
+            .iter()
+            .chain(config.plugins_disabled.iter())
+            .cloned(),
+    );
+}
+
+/// Replace the disabled-tool set.
+pub fn set_disabled_tools(names: impl IntoIterator<Item = String>) {
+    if let Ok(mut guard) = DISABLED_TOOLS.lock() {
+        guard.clear();
+        guard.extend(names.into_iter().filter(|n| !n.trim().is_empty()));
+        guard.sort();
+        guard.dedup();
+    }
+}
+
+/// True when `name` is switched off in config.
+pub fn is_tool_disabled(name: &str) -> bool {
+    DISABLED_TOOLS
+        .lock()
+        .map(|g| g.iter().any(|n| n == name))
+        .unwrap_or(false)
+}
+
+/// Turn `name` on (remove from the deny list) or off (add it). Returns true
+/// when the list changed. Used for both `tools_disabled` and
+/// `plugins_disabled`.
+pub fn set_name_enabled(disabled: &mut Vec<String>, name: &str, enabled: bool) -> bool {
+    let present = disabled.iter().any(|n| n == name);
+    if enabled && present {
+        disabled.retain(|n| n != name);
+        true
+    } else if !enabled && !present {
+        disabled.push(name.to_string());
+        disabled.sort();
+        true
+    } else {
+        false
+    }
+}
+
+/// Drop every tool whose name is in `disabled`.
+pub fn filter_disabled(tools: Vec<Arc<dyn Tool>>, disabled: &[String]) -> Vec<Arc<dyn Tool>> {
+    if disabled.is_empty() {
+        return tools;
+    }
+    tools
+        .into_iter()
+        .filter(|t| !disabled.iter().any(|d| d == t.name()))
+        .collect()
+}
+
+/// Where a tool comes from, for the desktop tool manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSource {
+    Native,
+    Capability,
+    Mcp,
+    Custom,
+    Plugin,
+}
+
+/// One row of the tool catalog: every registered tool, enabled or not.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ToolCatalogEntry {
+    pub name: String,
+    pub description: String,
+    pub source: ToolSource,
+}
+
+/// Every registered tool with its source, ignoring the disabled set.
+pub fn tool_catalog() -> Vec<ToolCatalogEntry> {
+    fn push(out: &mut Vec<ToolCatalogEntry>, tools: &[Arc<dyn Tool>], source: ToolSource) {
+        for t in tools {
+            if out.iter().any(|e| e.name == t.name()) {
+                continue;
+            }
+            out.push(ToolCatalogEntry {
+                name: t.name().to_string(),
+                description: t.description().to_string(),
+                source,
+            });
+        }
+    }
+    let mut out = Vec::new();
+    push(&mut out, &get_native_tools(), ToolSource::Native);
+    push(&mut out, &get_capability_tools(), ToolSource::Capability);
+    if let Ok(mcp) = MCP_TOOLS.lock() {
+        push(&mut out, &mcp, ToolSource::Mcp);
+    }
+    push(
+        &mut out,
+        &crate::tools::custom::get_custom_tools(),
+        ToolSource::Custom,
+    );
+    if let Ok(plugins) = PLUGIN_TOOLS.lock() {
+        push(&mut out, &plugins, ToolSource::Plugin);
+    }
+    out
+}
+
+/// Get all enabled native + capability + MCP + custom + plugin tools.
 pub fn get_tools() -> Vec<Arc<dyn Tool>> {
+    let disabled = DISABLED_TOOLS.lock().map(|g| g.clone()).unwrap_or_default();
+    filter_disabled(get_all_tools(), &disabled)
+}
+
+/// Every registered tool, including ones switched off in config.
+pub fn get_all_tools() -> Vec<Arc<dyn Tool>> {
     let mut tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(android::AndroidTool),
         Arc::new(edit::EditTool),
@@ -777,6 +895,9 @@ pub fn get_async_tools() -> Vec<std::sync::Arc<dyn AsyncTool>> {
 
 /// Find an async tool by name.
 pub fn find_async_tool(name: &str) -> Option<std::sync::Arc<dyn AsyncTool>> {
+    if is_tool_disabled(name) {
+        return None;
+    }
     get_async_tools().into_iter().find(|t| t.name() == name)
 }
 
@@ -1632,5 +1753,84 @@ mod normalize_tests {
             normalize_tool_args("todo", r#"{"action":"cancel","id":"2"}"#),
             "--cancel 2"
         );
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    struct FakeTool(&'static str);
+
+    impl Tool for FakeTool {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            "fake"
+        }
+        fn execute(&self, _args: &str) -> Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn filter_disabled_drops_only_named_tools() {
+        let tools: Vec<Arc<dyn Tool>> = vec![
+            Arc::new(FakeTool("alpha")),
+            Arc::new(FakeTool("beta")),
+            Arc::new(FakeTool("gamma")),
+        ];
+        let kept = filter_disabled(tools, &["beta".to_string()]);
+        let names: Vec<&str> = kept.iter().map(|t| t.name()).collect();
+        assert_eq!(names, vec!["alpha", "gamma"]);
+    }
+
+    #[test]
+    fn set_name_enabled_toggles_deny_list() {
+        let mut list = Vec::new();
+        assert!(set_name_enabled(&mut list, "web", false));
+        assert!(!set_name_enabled(&mut list, "web", false));
+        assert_eq!(list, vec!["web".to_string()]);
+        assert!(set_name_enabled(&mut list, "web", true));
+        assert!(list.is_empty());
+        assert!(!set_name_enabled(&mut list, "web", true));
+    }
+
+    #[test]
+    fn filter_disabled_is_noop_for_empty_set() {
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(FakeTool("alpha"))];
+        assert_eq!(filter_disabled(tools, &[]).len(), 1);
+    }
+
+    #[test]
+    fn catalog_lists_native_tools_with_source() {
+        let catalog = tool_catalog();
+        let terminal = catalog
+            .iter()
+            .find(|e| e.name == "terminal")
+            .expect("terminal is a native tool");
+        assert_eq!(terminal.source, ToolSource::Native);
+        // No duplicates by name.
+        let mut names: Vec<&str> = catalog.iter().map(|e| e.name.as_str()).collect();
+        let before = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(before, names.len());
+    }
+
+    #[test]
+    fn disabled_set_round_trips_and_ignores_blank_names() {
+        // Names that no real tool uses, so parallel tests are unaffected.
+        set_disabled_tools(vec![
+            "__policy_test_tool__".to_string(),
+            " ".to_string(),
+            "__policy_test_tool__".to_string(),
+        ]);
+        assert!(is_tool_disabled("__policy_test_tool__"));
+        assert!(!is_tool_disabled(" "));
+        assert!(find_async_tool("__policy_test_tool__").is_none());
+        set_disabled_tools(Vec::new());
+        assert!(!is_tool_disabled("__policy_test_tool__"));
     }
 }

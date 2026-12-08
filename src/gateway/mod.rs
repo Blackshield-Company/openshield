@@ -192,6 +192,10 @@ pub struct McpGatewayConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpServerConfig {
     pub name: String,
+    /// Per-server switch. Disabled servers stay in config but are not
+    /// connected. Defaults to on so existing configs keep working.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     pub transport: McpTransport,
 }
 
@@ -200,11 +204,14 @@ pub struct McpServerConfig {
 pub enum McpTransport {
     Stdio {
         command: String,
+        #[serde(default)]
         args: Vec<String>,
+        #[serde(default)]
         env: std::collections::HashMap<String, String>,
     },
     Sse {
         url: String,
+        #[serde(default)]
         headers: std::collections::HashMap<String, String>,
     },
 }

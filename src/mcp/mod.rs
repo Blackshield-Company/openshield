@@ -220,7 +220,7 @@ impl McpManager {
 
     /// Connect to all configured MCP servers.
     pub async fn connect_all(&self, configs: &[McpServerConfig]) -> Result<()> {
-        for config in configs {
+        for config in configs.iter().filter(|c| c.enabled) {
             match McpConnection::connect(config).await {
                 Ok(mut conn) => {
                     if conn.supports_tools()

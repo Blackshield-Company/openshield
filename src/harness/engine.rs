@@ -863,7 +863,8 @@ impl HarnessEngine {
     /// Build the system prompt including agent soul and triggered skills.
     fn build_system_prompt(&self, user_message: &str) -> Result<String> {
         let soul = crate::agent::soul::load_soul_from_config(&self.app_config);
-        let mut prompt = soul.system_prompt();
+        let mut prompt = crate::agent::persona::selected_persona_prompt(&self.app_config)
+            .unwrap_or_else(|| soul.system_prompt());
 
         // Add tool instructions
         prompt.push_str("\n\n## AVAILABLE TOOLS\n");

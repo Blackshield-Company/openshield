@@ -135,6 +135,11 @@ impl PersonaRegistry {
         }
     }
 
+    /// Every persona, default first.
+    pub fn list(&self) -> &[Persona] {
+        &self.personas
+    }
+
     /// Get the currently active persona.
     pub fn active(&self) -> &Persona {
         &self.personas[self.active_idx]
@@ -181,9 +186,60 @@ impl PersonaRegistry {
     }
 }
 
+/// System prompt for the persona selected in `config.agent_persona`.
+///
+/// `None` when nothing (or the default persona) is selected, or the id is
+/// unknown, so callers keep the configured `[agent]` soul prompt unchanged.
+pub fn selected_persona_prompt(config: &crate::config::Config) -> Option<String> {
+    let id = config.agent_persona.as_deref()?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let mut registry = PersonaRegistry::new(&config.agent);
+    let persona = registry.switch_to(id)?;
+    if persona.is_default {
+        return None;
+    }
+    Some(persona.system_prompt.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selected_persona_prompt_uses_non_default_persona() {
+        let mut config = crate::config::Config::default();
+        assert!(selected_persona_prompt(&config).is_none());
+        config.agent_persona = Some("debugger".to_string());
+        let prompt = selected_persona_prompt(&config).expect("debugger persona");
+        assert!(prompt.contains("The Debugger"));
+        config.agent_persona = Some("ARCHITECT".to_string());
+        assert!(
+            selected_persona_prompt(&config)
+                .unwrap()
+                .contains("The Architect")
+        );
+    }
+
+    #[test]
+    fn selected_persona_prompt_ignores_default_and_unknown_ids() {
+        let mut config = crate::config::Config::default();
+        let default_id = PersonaRegistry::new(&config.agent).active().id.clone();
+        config.agent_persona = Some(default_id);
+        assert!(selected_persona_prompt(&config).is_none());
+        config.agent_persona = Some("nobody".to_string());
+        assert!(selected_persona_prompt(&config).is_none());
+        config.agent_persona = Some("  ".to_string());
+        assert!(selected_persona_prompt(&config).is_none());
+    }
+
+    #[test]
+    fn list_exposes_every_persona_with_one_default() {
+        let registry = PersonaRegistry::default();
+        assert!(registry.list().len() >= 3);
+        assert_eq!(registry.list().iter().filter(|p| p.is_default).count(), 1);
+    }
 
     #[test]
     fn test_default_registry_is_openshield() {

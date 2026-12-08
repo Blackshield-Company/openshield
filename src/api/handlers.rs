@@ -853,7 +853,9 @@ pub async fn chat(State(state): State<AppState>, body: Json<ApiChatRequest>) -> 
     let history = open_memory(&state)
         .map(|m| session_history_messages(&m, &session_id, 40))
         .unwrap_or_default();
-    let mut messages = vec![msg("system", soul.system_prompt())];
+    let system_prompt = crate::agent::persona::selected_persona_prompt(&config)
+        .unwrap_or_else(|| soul.system_prompt());
+    let mut messages = vec![msg("system", system_prompt)];
     messages.extend(history);
     messages.push(msg("user", body.message.clone()));
 

@@ -600,6 +600,14 @@ mod tests {
             ("POST", "/api/v1/swarm/start"),
             ("POST", "/api/v1/swarm/stop"),
             ("POST", "/api/v1/agent"),
+            ("PUT", "/api/v1/tools/test"),
+            ("PUT", "/api/v1/plugins/test"),
+            ("PUT", "/api/v1/mcp"),
+            ("POST", "/api/v1/mcp/servers"),
+            ("PUT", "/api/v1/mcp/servers/test"),
+            ("DELETE", "/api/v1/mcp/servers/test"),
+            ("POST", "/api/v1/mcp/servers/test/test"),
+            ("PUT", "/api/v1/agents/active"),
         ];
         #[cfg(feature = "replay")]
         routes.push(("POST", "/api/v1/replay/sessions/test/export"));

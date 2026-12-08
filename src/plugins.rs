@@ -174,14 +174,14 @@ impl PluginRegistry {
         Ok(path)
     }
 
-    pub fn enable(&mut self, _name: &str) -> Result<()> {
-        // Placeholder: in full impl, would toggle a config flag
-        Ok(())
+    /// Turn a plugin back on (removes it from `plugins_disabled` in config.toml).
+    pub fn enable(&mut self, name: &str) -> Result<()> {
+        set_plugin_enabled_on_disk(name, true)
     }
 
-    pub fn disable(&mut self, _name: &str) -> Result<()> {
-        // Placeholder: in full impl, would toggle a config flag
-        Ok(())
+    /// Switch a plugin off (adds it to `plugins_disabled` in config.toml).
+    pub fn disable(&mut self, name: &str) -> Result<()> {
+        set_plugin_enabled_on_disk(name, false)
     }
 
     /// Register all loaded plugins as native tools.
@@ -242,8 +242,23 @@ impl PluginRegistry {
     }
 }
 
+fn set_plugin_enabled_on_disk(name: &str, enabled: bool) -> Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        anyhow::bail!("Plugin name is required");
+    }
+    let mut config = crate::config::Config::load_or_default()?;
+    if crate::tools::set_name_enabled(&mut config.plugins_disabled, name, enabled) {
+        config.save()?;
+    }
+    Ok(())
+}
+
 pub fn list_plugins_cli() {
     let mut registry = PluginRegistry::new();
+    let disabled = crate::config::Config::load_or_default()
+        .map(|c| c.plugins_disabled)
+        .unwrap_or_default();
     match registry.load_from_disk() {
         Ok(count) => {
             if count == 0 {
@@ -252,7 +267,12 @@ pub fn list_plugins_cli() {
             } else {
                 println!("🔌 {} plugin(s) loaded:", count);
                 for p in registry.list() {
-                    println!("  - {}: {}", p.name, p.description);
+                    let off = if disabled.iter().any(|d| d == &p.name) {
+                        " (disabled)"
+                    } else {
+                        ""
+                    };
+                    println!("  - {}{}: {}", p.name, off, p.description);
                 }
             }
         }

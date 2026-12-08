@@ -343,6 +343,8 @@ async fn main() -> anyhow::Result<()> {
         "openshield could not load its config. Run `openshield doctor` to see what is wrong, \
          or `openshield doctor --fix` to back it up to config.toml.bak and write a fresh one",
     )?;
+    // Honor tool/plugin switches (tools_disabled / plugins_disabled).
+    crate::tools::apply_tool_policy(&config);
 
     // Load user-defined custom tools from config
     let custom_tools = crate::tools::custom::load_custom_tools();

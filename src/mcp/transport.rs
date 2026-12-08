@@ -63,7 +63,9 @@ impl McpTransport {
 /// Stdio transport — spawns a subprocess and communicates over stdin/stdout.
 pub struct StdioTransport {
     child: Child,
-    stdin: ChildStdin,
+    /// `None` once closed: dropping the pipe is what tells a stdio MCP
+    /// server to exit (tokio's `shutdown()` only flushes it).
+    stdin: Option<ChildStdin>,
     stdout_reader: BufReader<ChildStdout>,
 }
 
@@ -77,7 +79,11 @@ impl StdioTransport {
         cmd.args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit());
+            .stderr(std::process::Stdio::inherit())
+            // A connection dropped mid-handshake (e.g. a timed-out probe
+            // from the desktop "Test" button) must not leave the server
+            // process running.
+            .kill_on_drop(true);
 
         for (key, val) in env {
             cmd.env(key, val);
@@ -92,7 +98,7 @@ impl StdioTransport {
 
         Ok(Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             stdout_reader: BufReader::new(stdout),
         })
     }
@@ -114,11 +120,15 @@ impl Transport for StdioTransport {
         let json = serde_json::to_string(request).context("Failed to serialize request")?;
         let line = format!("{}\n", json);
 
-        self.stdin
+        let stdin = self
+            .stdin
+            .as_mut()
+            .context("MCP stdio transport is closed")?;
+        stdin
             .write_all(line.as_bytes())
             .await
             .context("Failed to write to stdin")?;
-        self.stdin.flush().await.context("Failed to flush stdin")?;
+        stdin.flush().await.context("Failed to flush stdin")?;
 
         // Read response line
         let mut response_line = String::new();
@@ -135,11 +145,15 @@ impl Transport for StdioTransport {
             serde_json::to_string(notification).context("Failed to serialize notification")?;
         let line = format!("{}\n", json);
 
-        self.stdin
+        let stdin = self
+            .stdin
+            .as_mut()
+            .context("MCP stdio transport is closed")?;
+        stdin
             .write_all(line.as_bytes())
             .await
             .context("Failed to write notification to stdin")?;
-        self.stdin.flush().await.context("Failed to flush stdin")?;
+        stdin.flush().await.context("Failed to flush stdin")?;
 
         Ok(())
     }
@@ -152,8 +166,17 @@ impl Transport for StdioTransport {
     }
 
     async fn close(&mut self) -> Result<()> {
-        let _ = self.stdin.shutdown().await;
-        let _ = self.child.wait().await;
+        // Close the pipe (EOF) so the server can exit on its own, then give
+        // it a moment before killing it: a hung server must never hang us.
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.shutdown().await;
+        }
+        if tokio::time::timeout(std::time::Duration::from_secs(2), self.child.wait())
+            .await
+            .is_err()
+        {
+            let _ = self.child.kill().await;
+        }
         Ok(())
     }
 }

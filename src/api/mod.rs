@@ -14,6 +14,18 @@
 //! | POST   | /api/v1/pair | Short-lived pairing payload {host, port, token, expires} |
 //! | GET    | /api/v1/tools | List available tools |
 //! | POST   | /api/v1/tools/:name | Execute a tool |
+//! | GET    | /api/v1/tools/catalog | Every tool with source + enabled flag |
+//! | PUT    | /api/v1/tools/:name | `{enabled}` — switch a tool on/off (master token) |
+//! | GET    | /api/v1/plugins | Hook plugins on disk + enabled flag |
+//! | PUT    | /api/v1/plugins/:name | `{enabled}` — switch a plugin on/off (master token) |
+//! | GET    | /api/v1/mcp | MCP master switch + servers (env/header values redacted) |
+//! | PUT    | /api/v1/mcp | `{enabled}` — MCP master switch (master token) |
+//! | POST   | /api/v1/mcp/servers | Add an MCP server (master token) |
+//! | PUT    | /api/v1/mcp/servers/:name | Edit an MCP server; `null` env/header values keep the saved value (master token) |
+//! | DELETE | /api/v1/mcp/servers/:name | Remove an MCP server (master token) |
+//! | POST   | /api/v1/mcp/servers/:name/test | Connect, handshake, list tools (master token) |
+//! | GET    | /api/v1/agents | Agent personas + the selected one |
+//! | PUT    | /api/v1/agents/active | `{id}` — select a persona; `null` = configured default (master token) |
 //! | GET    | /api/v1/diagnostics | All LSP diagnostics |
 //! | GET    | /api/v1/diagnostics/:file | Diagnostics for a file |
 //! | GET    | /api/v1/sessions | List sessions |
@@ -51,11 +63,12 @@ pub mod approvals;
 pub mod auth;
 pub mod handlers;
 pub mod swarm;
+pub mod toolbox;
 pub mod ws;
 
 use axum::Router;
 use axum::middleware;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -89,9 +102,23 @@ impl AppState {
     /// Reload config fresh from disk so edits (e.g. provider keys saved
     /// from a host app's config view) apply without a server restart.
     pub fn reload_config(&self) -> anyhow::Result<crate::config::Config> {
-        match &self.config_dir {
+        let config = match &self.config_dir {
             Some(dir) => crate::config::Config::load_from_dir(dir),
             None => crate::config::Config::load_or_default(),
+        }?;
+        // Tool/plugin switches made from the desktop take effect on the next
+        // request. Unit tests skip the process-wide registry so parallel
+        // tests never see each other's toggles.
+        #[cfg(not(test))]
+        crate::tools::apply_tool_policy(&config);
+        Ok(config)
+    }
+
+    /// Write config.toml back to where `reload_config` reads it from.
+    pub fn persist_config(&self, config: &crate::config::Config) -> anyhow::Result<()> {
+        match &self.config_dir {
+            Some(dir) => config.save_to_dir(dir),
+            None => config.save(),
         }
     }
 }
@@ -192,7 +219,29 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/health", get(handlers::health))
         // Tools
         .route("/api/v1/tools", get(handlers::list_tools))
-        .route("/api/v1/tools/{name}", post(handlers::execute_tool))
+        .route("/api/v1/tools/catalog", get(toolbox::tool_catalog))
+        .route(
+            "/api/v1/tools/{name}",
+            post(handlers::execute_tool).put(toolbox::set_tool_enabled),
+        )
+        // Tool manager (desktop 0.4): plugins, MCP servers, agent personas
+        .route("/api/v1/plugins", get(toolbox::list_plugins))
+        .route("/api/v1/plugins/{name}", put(toolbox::set_plugin_enabled))
+        .route(
+            "/api/v1/mcp",
+            get(toolbox::get_mcp).put(toolbox::set_mcp_enabled),
+        )
+        .route("/api/v1/mcp/servers", post(toolbox::create_mcp_server))
+        .route(
+            "/api/v1/mcp/servers/{name}",
+            put(toolbox::update_mcp_server).delete(toolbox::delete_mcp_server),
+        )
+        .route(
+            "/api/v1/mcp/servers/{name}/test",
+            post(toolbox::test_mcp_server),
+        )
+        .route("/api/v1/agents", get(toolbox::list_agents))
+        .route("/api/v1/agents/active", put(toolbox::set_active_agent))
         // Diagnostics
         .route("/api/v1/diagnostics", get(handlers::all_diagnostics))
         .route(
