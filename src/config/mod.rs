@@ -1,3 +1,4 @@
+pub mod preserve;
 pub mod setup;
 
 use anyhow::{Context, Result};
@@ -550,7 +551,7 @@ impl Config {
         std::fs::create_dir_all(&config_dir)?;
 
         let config_path = config_dir.join("config.toml");
-        let content = self.to_toml_for_disk()?;
+        let content = self.to_toml_preserving(&config_path)?;
         write_private(&config_path, &content)
             .with_context(|| format!("Failed to write {}", config_path.display()))?;
         Ok(())
@@ -560,10 +561,22 @@ impl Config {
     pub fn save_to_dir(&self, config_dir: &std::path::Path) -> Result<()> {
         std::fs::create_dir_all(config_dir)?;
         let config_path = config_dir.join("config.toml");
-        let content = self.to_toml_for_disk()?;
+        let content = self.to_toml_preserving(&config_path)?;
         write_private(&config_path, &content)
             .with_context(|| format!("Failed to write {}", config_path.display()))?;
         Ok(())
+    }
+
+    /// Like [Self::to_toml_for_disk], merged into the file already at
+    /// `path` so the user's comments and layout survive an API or CLI write.
+    /// Falls back to the plain serialization when there is no file yet, it
+    /// does not parse, or the merge would not reproduce this config exactly.
+    pub fn to_toml_preserving(&self, path: &std::path::Path) -> Result<String> {
+        let fresh = self.to_toml_for_disk()?;
+        Ok(match std::fs::read_to_string(path) {
+            Ok(existing) => preserve::merge_preserving(&existing, &fresh).unwrap_or(fresh),
+            Err(_) => fresh,
+        })
     }
 
     /// Serialize for config.toml with every secret that was resolved from
