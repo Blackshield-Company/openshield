@@ -166,6 +166,9 @@ enum Commands {
     Mcp {
         #[arg(default_value = "status")]
         cmd: String,
+        /// Print the result as JSON (`status` only)
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     Swarm {
         #[arg(default_value = "status")]
@@ -663,15 +666,19 @@ async fn main() -> anyhow::Result<()> {
                 println!("       openshield agent 'fix the bug in src/main.rs'");
                 println!("       openshield agent 'add tests' --model qwen-local");
             } else {
+                let mcp_lease = crate::mcp::session::acquire(&config).await;
                 let agent_config = agent::AgentConfig::from_app_config(&config, model.as_deref());
                 let agent = match agent::Agent::new(agent_config, &config) {
                     Ok(a) => a,
                     Err(e) => {
                         eprintln!("❌ Agent error: {}", e);
+                        mcp_lease.release().await;
                         std::process::exit(1);
                     }
                 };
-                match agent.run_task(&task).await {
+                let outcome = agent.run_task(&task).await;
+                mcp_lease.release().await;
+                match outcome {
                     Ok(result) => {
                         println!(
                             "\n🛡 Agent Result: {}",
@@ -748,12 +755,14 @@ async fn main() -> anyhow::Result<()> {
                 println!("       openshield chat 'hello' --model k3");
                 println!("       openshield chat 'review this' --file src/main.rs");
             } else {
+                let mcp_lease = crate::mcp::session::acquire(&config).await;
                 let model_name = model.as_deref().unwrap_or(&config.default_model);
                 let (provider_name, provider_config) =
                     match config.require_provider_for_model(model_name) {
                         Ok(found) => found,
                         Err(e) => {
                             eprintln!("❌ {e}");
+                            mcp_lease.release().await;
                             std::process::exit(1);
                         }
                     };
@@ -806,6 +815,7 @@ async fn main() -> anyhow::Result<()> {
                         }
                         Err(e) => {
                             eprintln!("❌ Failed to read file {}: {}", path, e);
+                            mcp_lease.release().await;
                             std::process::exit(1);
                         }
                     }
@@ -907,9 +917,11 @@ async fn main() -> anyhow::Result<()> {
                     }
                     Err(e) => {
                         eprintln!("❌ Error: {}", e);
+                        mcp_lease.release().await;
                         std::process::exit(1);
                     }
                 }
+                mcp_lease.release().await;
             }
         }
 
@@ -1047,44 +1059,49 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        Some(Commands::Mcp { cmd }) => match cmd.as_str() {
+        Some(Commands::Mcp { cmd, json }) => match cmd.as_str() {
             "status" => {
-                println!("🔌 MCP Status");
-                println!("{}", "─".repeat(60));
-
-                if !config.gateway.mcp.enabled {
-                    println!("  MCP is disabled in config.");
-                    println!("  Set [gateway.mcp] enabled = true to enable.");
-                } else if config.gateway.mcp.servers.is_empty() {
-                    println!("  MCP enabled but no servers configured.");
-                    println!("  Add servers under [[gateway.mcp.servers]] in config.");
+                // Connect to every configured server, list its tools, report
+                // failures, then close everything and exit.
+                let report =
+                    crate::mcp::probe::probe(&config, crate::mcp::probe::PROBE_TIMEOUT).await;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
                 } else {
-                    println!("  Configured servers: {}", config.gateway.mcp.servers.len());
-                    for server in &config.gateway.mcp.servers {
-                        let transport_type = match &server.transport {
-                            crate::gateway::McpTransport::Stdio { command, .. } => {
-                                format!("stdio: {}", command)
-                            }
-                            crate::gateway::McpTransport::Sse { url, .. } => {
-                                format!("sse: {}", url)
-                            }
-                        };
-                        println!("  • {} ({})", server.name, transport_type);
-                    }
-                    println!();
-                    println!("  Run `openshield` (TUI mode) to connect to MCP servers.");
+                    print!("{}", crate::mcp::probe::render_text(&report));
                 }
             }
             "tools" => {
                 println!("🔌 MCP Tools");
                 println!("{}", "─".repeat(60));
-                println!("  MCP tools are discovered dynamically at runtime.");
-                println!("  Start the TUI to connect to servers and discover tools.");
+                let report =
+                    crate::mcp::probe::probe(&config, crate::mcp::probe::PROBE_TIMEOUT).await;
+                let mut any = false;
+                for server in &report.servers {
+                    for tool in &server.tools {
+                        any = true;
+                        println!(
+                            "  • {} (server: {}){}",
+                            tool.exposed_name,
+                            server.name,
+                            if tool.enabled {
+                                ""
+                            } else {
+                                " — switched off"
+                            }
+                        );
+                    }
+                }
+                if !any {
+                    println!("  No tools discovered. Run `openshield mcp status` for details.");
+                }
             }
             _ => {
                 println!("🔌 MCP Commands");
-                println!("  openshield mcp status - Show MCP configuration");
-                println!("  openshield mcp tools  - Show tool discovery info");
+                println!(
+                    "  openshield mcp status [--json] - Connect to MCP servers and show their live state"
+                );
+                println!("  openshield mcp tools           - List the tools the servers offer");
             }
         },
         Some(Commands::Swarm { cmd, prompt }) => match cmd.as_str() {
@@ -1603,7 +1620,7 @@ async fn main() -> anyhow::Result<()> {
             };
             let bind_ip = bind_sock.ip();
 
-            // Design doc §6: lan_mode defaults to false and binding a
+            // Design doc `6: lan_mode defaults to false and binding a
             // non-loopback address without it refuses to start.
             let lan_mode = !bind_ip.is_loopback();
             if lan_mode && !desktop.lan_mode {
@@ -1654,7 +1671,7 @@ async fn main() -> anyhow::Result<()> {
                 ),
                 swarm: Arc::new(crate::api::swarm::SwarmState::new()),
                 started: std::time::Instant::now(),
-                mcp: Default::default(),
+                mcp: crate::mcp::session::shared(),
             };
             let channels = crate::gateway::supervisor::spawn(state.clone());
             let serve_result = crate::api::serve(state, &bind_addr).await;

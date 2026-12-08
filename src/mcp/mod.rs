@@ -8,6 +8,8 @@
 //! text for the TUI.
 
 pub mod pool;
+pub mod probe;
+pub mod session;
 pub mod view;
 
 /// Scriptable stdio MCP server (python3) used by pool and API tests.

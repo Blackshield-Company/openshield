@@ -174,6 +174,7 @@ pub fn draw_splash_screen(app: &App, term_width: u16, term_height: u16) -> io::R
 
         // Mark as drawn so we never clear again
         SPLASH_DRAWN.store(true, Ordering::Relaxed);
+        draw_mcp_status(&mut out, app, term_width, term_height)?;
     } else if app.reduced_motion
         && SPRITE_HEIGHT.load(Ordering::Relaxed) > 0
         && SPRITE_FRAME.load(Ordering::Relaxed) != 0
@@ -218,7 +219,86 @@ pub fn draw_splash_screen(app: &App, term_width: u16, term_height: u16) -> io::R
         }
     }
 
+    if SPLASH_DRAWN.load(Ordering::Relaxed) {
+        draw_mcp_status(&mut out, app, term_width, term_height)?;
+    }
+
     Ok(())
+}
+
+/// Last MCP status block drawn on the splash, so it is only rewritten when
+/// it changes (the splash is otherwise static to avoid flicker).
+static MCP_STATUS_DRAWN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Show the live MCP badge and recent MCP notices above the splash prompt.
+/// The splash hides the chat feed and the status bar, so without this the
+/// notices and badge only appear after the first keypress.
+fn draw_mcp_status(
+    out: &mut impl Write,
+    app: &App,
+    term_width: u16,
+    term_height: u16,
+) -> io::Result<()> {
+    let lines = app.mcp_splash_lines();
+    let key = lines
+        .iter()
+        .map(|(t, ok)| format!("{ok}{t}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let Ok(mut last) = MCP_STATUS_DRAWN.lock() else {
+        return Ok(());
+    };
+    if last.as_deref() == Some(key.as_str()) {
+        return Ok(());
+    }
+    *last = Some(key);
+
+    let theme = crate::tui::theme::current_theme();
+    // Rows directly above the prompt (the prompt sits at height - 3).
+    let bottom = term_height.saturating_sub(4);
+    let rows = 4u16; // badge + up to 3 notices
+    let top = bottom.saturating_sub(rows - 1);
+    for row in top..=bottom {
+        queue!(out, MoveTo(0, row), Print(" ".repeat(term_width as usize)))?;
+    }
+    let shown = lines.len().min(rows as usize);
+    let start = bottom + 1 - shown.max(1) as u16;
+    for (i, (text, all_up)) in lines.iter().take(rows as usize).enumerate() {
+        let text = truncate_visible(text, term_width.saturating_sub(2) as usize);
+        let x = (term_width.saturating_sub(visible_width(&text) as u16)) / 2;
+        let color = if *all_up {
+            theme.success
+        } else {
+            theme.accent_secondary
+        };
+        queue!(
+            out,
+            MoveTo(x, start + i as u16),
+            crossterm::style::SetForegroundColor(color),
+            Print(&text),
+            ResetColor
+        )?;
+    }
+    out.flush()
+}
+
+/// Cut `text` to `max` visible columns (ANSI-free input), adding an ellipsis.
+fn truncate_visible(text: &str, max: usize) -> String {
+    if visible_width(text) <= max {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > max.saturating_sub(1) {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
 }
 
 /// True when the splash sprite should animate: it has more than one frame

@@ -139,7 +139,7 @@ pub fn in_process_state(
         ),
         swarm: std::sync::Arc::new(api::swarm::SwarmState::new()),
         started: std::time::Instant::now(),
-        mcp: Default::default(),
+        mcp: crate::mcp::session::shared(),
     })
 }
 

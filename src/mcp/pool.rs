@@ -178,6 +178,9 @@ struct Inner {
     entries: Mutex<HashMap<String, Entry>>,
     sync_lock: tokio::sync::Mutex<()>,
     handle: Mutex<Option<tokio::runtime::Handle>>,
+    /// Front ends using this pool (see [McpPool::acquire]). Tokio mutex:
+    /// it is held across the awaits that start or stop the servers.
+    users: tokio::sync::Mutex<usize>,
 }
 
 /// Cheap to clone; all clones share one pool.
@@ -213,6 +216,7 @@ impl McpPool {
                 entries: Mutex::new(HashMap::new()),
                 sync_lock: tokio::sync::Mutex::new(()),
                 handle: Mutex::new(None),
+                users: tokio::sync::Mutex::new(0),
             }),
         }
     }
@@ -223,6 +227,31 @@ impl McpPool {
     pub async fn start(&self, config: &Config) {
         self.inner.active.store(true, Ordering::SeqCst);
         self.sync(config).await;
+    }
+
+    /// Claim this pool for one front end (TUI, `serve`, headless, chat,
+    /// agent). Starts it on the first claim; later claims just re-sync with
+    /// `config`. Pair with [McpPool::release], which stops the pool when the
+    /// last claim is gone. Front ends in the same process therefore share
+    /// one set of connections.
+    pub async fn acquire(&self, config: &Config) {
+        let mut users = self.inner.users.lock().await;
+        if *users == 0 || !self.is_active() {
+            self.start(config).await;
+        } else {
+            self.sync(config).await;
+        }
+        *users += 1;
+    }
+
+    /// Give back a claim taken with [McpPool::acquire]. Stops every server
+    /// when it was the last one.
+    pub async fn release(&self) {
+        let mut users = self.inner.users.lock().await;
+        *users = users.saturating_sub(1);
+        if *users == 0 {
+            self.shutdown().await;
+        }
     }
 
     /// True once [McpPool::start] ran (and [McpPool::shutdown] has not).

@@ -98,7 +98,68 @@ impl Default for HeadlessConfig {
 /// work is run inside `tokio::task::spawn_blocking` with a local single-threaded
 /// runtime. The outer async future is therefore `Send` and can be spawned on the
 /// main tokio runtime.
+/// Run a headless task with the live MCP pool attached.
+///
+/// The pool is the process-wide one ([crate::mcp::session]): if `serve` or the
+/// TUI already runs it, this run reuses those connections; otherwise it starts
+/// them and stops them again when the run ends, on success and on error, so no
+/// MCP server is left behind.
 pub async fn run_headless(
+    config: HeadlessConfig,
+    provider: crate::providers::Provider,
+    model: String,
+    security: SecurityEngine,
+    event_tx: Option<mpsc::UnboundedSender<HeadlessEvent>>,
+) -> Result<String> {
+    let app_config = crate::config::Config::load_or_default().unwrap_or_default();
+    let lease = crate::mcp::session::acquire(&app_config).await;
+    if let Some(dir) = crate::mcp::view::ConfigWatch::default_dir() {
+        crate::mcp::session::watch_config(dir);
+    }
+    let result = tokio::select! {
+        result = run_headless_inner(config, provider, model, security, event_tx) => result,
+        signal = termination_signal() => {
+            lease.release().await;
+            std::process::exit(128 + signal);
+        }
+    };
+    lease.release().await;
+    result
+}
+
+/// Resolves when the process is asked to stop (Ctrl+C, SIGTERM, SIGHUP) and
+/// returns the signal number, so MCP servers can be shut down first.
+async fn termination_signal() -> i32 {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).ok();
+        let mut hup = signal(SignalKind::hangup()).ok();
+        let wait = |s: &mut Option<tokio::signal::unix::Signal>| {
+            let mut s = s.take();
+            async move {
+                match s.as_mut() {
+                    Some(s) => {
+                        s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => 2,
+            _ = wait(&mut term) => 15,
+            _ = wait(&mut hup) => 1,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        2
+    }
+}
+
+async fn run_headless_inner(
     config: HeadlessConfig,
     _provider: crate::providers::Provider,
     _model: String,

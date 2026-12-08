@@ -155,7 +155,7 @@ impl AppState {
                 crate::tools::apply_tool_policy(&config);
                 crate::plugins::refresh_global_plugins();
             }
-            self.mcp.start(&config).await;
+            self.mcp.acquire(&config).await;
         }
         let state = self.clone();
         tokio::spawn(async move {
@@ -389,7 +389,7 @@ pub async fn serve(state: AppState, addr: &str) -> anyhow::Result<()> {
     let watcher = state.start_background().await;
     let result = axum::serve(listener, app).await;
     watcher.abort();
-    state.mcp.shutdown().await;
+    state.mcp.release().await;
     result?;
     Ok(())
 }

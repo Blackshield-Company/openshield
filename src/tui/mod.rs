@@ -175,8 +175,12 @@ pub(crate) struct App {
     /// Live MCP connections: the same pool `openshield serve` runs on
     /// (connects, health-checks, reconnects with backoff).
     mcp_pool: crate::mcp::pool::McpPool,
+    /// This TUI's claim on the shared pool (released on exit).
+    mcp_lease: Option<crate::mcp::session::Lease>,
     /// Notices MCP state changes so the feed reports each once.
     mcp_tracker: crate::mcp::view::StatusTracker,
+    /// Recent MCP notices, repeated on the splash screen (which hides the feed).
+    mcp_splash_notes: std::collections::VecDeque<String>,
     /// Notices edits to config.toml (servers, master switch, tool switches).
     mcp_config_watch: Option<crate::mcp::view::ConfigWatch>,
     /// Last time the MCP pool was polled for the feed.
@@ -577,8 +581,10 @@ impl App {
             profile_registry: crate::security::ProfileRegistry::new(),
             security_engine,
             autonomous_mode: false,
-            mcp_pool: crate::mcp::pool::McpPool::default(),
+            mcp_pool: crate::mcp::session::shared(),
+            mcp_lease: None,
             mcp_tracker: crate::mcp::view::StatusTracker::new(),
+            mcp_splash_notes: std::collections::VecDeque::new(),
             mcp_config_watch: None,
             mcp_last_poll: Instant::now(),
             tool_approval_shown_at: None,
@@ -842,7 +848,7 @@ impl App {
     /// Start the live MCP pool. Servers connect in the background; the feed
     /// reports each one as it comes up (or fails and retries).
     async fn init_mcp(&mut self) {
-        self.mcp_pool.start(&self.config).await;
+        self.mcp_lease = Some(crate::mcp::session::acquire(&self.config).await);
         self.mcp_config_watch =
             crate::mcp::view::ConfigWatch::default_dir().map(crate::mcp::view::ConfigWatch::new);
         let starting = self
@@ -885,6 +891,10 @@ impl App {
         let notes = self.mcp_tracker.changes(&rows);
         if !notes.is_empty() {
             for note in notes {
+                self.mcp_splash_notes.push_back(note.clone());
+                while self.mcp_splash_notes.len() > 3 {
+                    self.mcp_splash_notes.pop_front();
+                }
                 self.add_system_message(note);
             }
             crate::tui::render::request_redraw();
@@ -898,6 +908,17 @@ impl App {
         Some((text, crate::mcp::view::all_connected(&self.config, &rows)))
     }
 
+    /// Lines drawn on the splash screen: the MCP badge plus recent notices.
+    /// Empty when no MCP server is configured to run.
+    pub(crate) fn mcp_splash_lines(&self) -> Vec<(String, bool)> {
+        let Some((badge, all_up)) = self.mcp_badge() else {
+            return Vec::new();
+        };
+        let mut lines = vec![(format!("🔌 {badge}"), all_up)];
+        lines.extend(self.mcp_splash_notes.iter().map(|n| (n.clone(), all_up)));
+        lines
+    }
+
     /// `/mcp`: live status of every configured server.
     fn show_mcp_status(&mut self) {
         let rows = self.mcp_pool.statuses();
@@ -907,7 +928,9 @@ impl App {
 
     /// Stop every MCP server before the TUI exits.
     async fn shutdown_mcp(&mut self) {
-        self.mcp_pool.shutdown().await;
+        if let Some(lease) = self.mcp_lease.take() {
+            lease.release().await;
+        }
     }
 
     fn list_branches(&mut self) {
