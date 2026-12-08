@@ -1654,6 +1654,7 @@ async fn main() -> anyhow::Result<()> {
                 ),
                 swarm: Arc::new(crate::api::swarm::SwarmState::new()),
                 started: std::time::Instant::now(),
+                mcp: Default::default(),
             };
             let channels = crate::gateway::supervisor::spawn(state.clone());
             let serve_result = crate::api::serve(state, &bind_addr).await;

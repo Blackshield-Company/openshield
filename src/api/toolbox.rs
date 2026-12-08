@@ -87,8 +87,8 @@ async fn mutate<T>(
             format!("Failed to save config: {e}"),
         )
     })?;
-    #[cfg(not(test))]
-    crate::tools::apply_tool_policy(&config);
+    // Tool policy, hook plugins and the live MCP pool follow the new config.
+    state.apply_runtime(&config).await;
     Ok((out, config))
 }
 
@@ -99,8 +99,8 @@ pub struct EnabledBody {
 
 // ── Tools ────────────────────────────────────────────────────────────────
 
-/// Hook plugins on disk. `openshield serve` does not load them into the
-/// tool registry itself, so they are listed straight from the hook dirs.
+/// Hook plugins found in the hook dirs (the same scan `serve` publishes
+/// to the tool registry, so the list shows what is on disk right now).
 fn disk_plugins() -> Vec<crate::plugins::PluginTool> {
     let mut registry = crate::plugins::PluginRegistry::new();
     let _ = registry.load_from_disk();
@@ -109,14 +109,32 @@ fn disk_plugins() -> Vec<crate::plugins::PluginTool> {
     plugins
 }
 
-fn full_catalog() -> Vec<ToolCatalogEntry> {
+fn full_catalog(state: &AppState) -> Vec<ToolCatalogEntry> {
     let mut entries = crate::tools::tool_catalog();
+    // Live MCP tools straight from the pool (the process-wide registry
+    // holds the same ones under `serve`, but not in embedded hosts).
+    for t in state.mcp.exposed_tools() {
+        if !entries.iter().any(|e| e.name == t.exposed_name) {
+            entries.push(ToolCatalogEntry {
+                name: t.exposed_name,
+                description: format!(
+                    "{} [via MCP server: {}]",
+                    t.tool.description.as_deref().unwrap_or("MCP tool"),
+                    t.server
+                ),
+                source: ToolSource::Mcp,
+                key: Some(t.key),
+            });
+        }
+    }
     for p in disk_plugins() {
         if !entries.iter().any(|e| e.name == p.name) {
+            let key = Some(crate::tools::plugin_key(&p.name));
             entries.push(ToolCatalogEntry {
                 name: p.name,
                 description: p.description,
                 source: ToolSource::Plugin,
+                key,
             });
         }
     }
@@ -124,10 +142,16 @@ fn full_catalog() -> Vec<ToolCatalogEntry> {
 }
 
 fn tool_enabled(config: &Config, entry: &ToolCatalogEntry) -> bool {
-    let off = |list: &[String]| list.iter().any(|n| n == &entry.name);
+    let listed = |list: &[String]| {
+        list.iter()
+            .any(|n| n == &entry.name || entry.key.as_deref() == Some(n.as_str()))
+    };
     match entry.source {
-        ToolSource::Plugin => !off(&config.plugins_disabled) && !off(&config.tools_disabled),
-        _ => !off(&config.tools_disabled),
+        ToolSource::Plugin => {
+            !config.plugins_disabled.iter().any(|n| n == &entry.name)
+                && !listed(&config.tools_disabled)
+        }
+        _ => !listed(&config.tools_disabled),
     }
 }
 
@@ -136,12 +160,13 @@ fn tool_json(config: &Config, entry: &ToolCatalogEntry) -> Value {
         "name": entry.name,
         "description": entry.description,
         "source": entry.source,
+        "key": entry.key,
         "enabled": tool_enabled(config, entry),
     })
 }
 
-fn catalog_json(config: &Config) -> Value {
-    let entries = full_catalog();
+fn catalog_json(state: &AppState, config: &Config) -> Value {
+    let entries = full_catalog(state);
     let tools: Vec<Value> = entries.iter().map(|e| tool_json(config, e)).collect();
     let enabled = entries.iter().filter(|e| tool_enabled(config, e)).count();
     json!({
@@ -154,7 +179,7 @@ fn catalog_json(config: &Config) -> Value {
 /// GET /api/v1/tools/catalog — every tool, its source and whether it is on.
 pub async fn tool_catalog(State(state): State<AppState>) -> Response {
     match load(&state) {
-        Ok(config) => Json(catalog_json(&config)).into_response(),
+        Ok(config) => Json(catalog_json(&state, &config)).into_response(),
         Err(r) => r.into_response(),
     }
 }
@@ -170,7 +195,7 @@ pub async fn set_tool_enabled(
     if let Err(r) = require_master(&state, &headers) {
         return r.into_response();
     }
-    let Some(entry) = full_catalog().into_iter().find(|e| e.name == name) else {
+    let Some(entry) = full_catalog(&state).into_iter().find(|e| e.name == name) else {
         return error(StatusCode::NOT_FOUND, format!("Unknown tool '{name}'")).into_response();
     };
     let result = mutate(&state, |config| {
@@ -180,7 +205,9 @@ pub async fn set_tool_enabled(
                 crate::tools::set_name_enabled(&mut config.tools_disabled, &name, true);
             }
         } else {
-            crate::tools::set_name_enabled(&mut config.tools_disabled, &name, body.enabled);
+            // MCP tools are keyed `mcp:<server>:<tool>`; the rest by name.
+            let key = entry.key.as_deref().unwrap_or(&name);
+            crate::tools::set_name_enabled(&mut config.tools_disabled, key, body.enabled);
         }
         Ok(())
     })
@@ -283,12 +310,92 @@ pub fn server_view(server: &McpServerConfig) -> Value {
     }
 }
 
-fn mcp_json(config: &Config) -> Value {
-    let servers: Vec<Value> = config.gateway.mcp.servers.iter().map(server_view).collect();
+/// Live connection state of one configured server, as the pool sees it.
+/// `disabled`: switched off (server or master). `stopped`: should be
+/// running but this host keeps no pool. Otherwise `connecting`,
+/// `connected` or `error` straight from the pool.
+fn live_status(state: &AppState, config: &Config, server: &McpServerConfig) -> Value {
+    let idle = |label: &str| {
+        json!({
+            "state": label,
+            "error": null,
+            "tool_count": 0,
+            "attempts": 0,
+            "since_ms": null,
+            "next_retry_ms": null,
+        })
+    };
+    if !config.gateway.mcp.enabled || !server.enabled {
+        return idle("disabled");
+    }
+    match state.mcp.status(&server.name) {
+        Some(s) => json!(s),
+        None => idle("stopped"),
+    }
+}
+
+/// Tools a connected server offers, each with its own on/off switch.
+fn live_tools(state: &AppState, config: &Config, server: &McpServerConfig) -> Vec<Value> {
+    state
+        .mcp
+        .exposed_tools()
+        .into_iter()
+        .filter(|t| t.server == server.name)
+        .map(|t| {
+            let enabled = !config.tools_disabled.iter().any(|k| k == &t.key);
+            json!({
+                "name": t.tool.name,
+                "exposed_name": t.exposed_name,
+                "description": t.tool.description,
+                "enabled": enabled,
+                "key": t.key,
+            })
+        })
+        .collect()
+}
+
+/// Config view of a server plus its live status and tools.
+fn server_json(state: &AppState, config: &Config, server: &McpServerConfig) -> Value {
+    let mut view = server_view(server);
+    view["status"] = live_status(state, config, server);
+    view["tools"] = Value::Array(live_tools(state, config, server));
+    view
+}
+
+fn mcp_json(state: &AppState, config: &Config) -> Value {
+    let servers: Vec<Value> = config
+        .gateway
+        .mcp
+        .servers
+        .iter()
+        .map(|s| server_json(state, config, s))
+        .collect();
     json!({
         "enabled": config.gateway.mcp.enabled,
+        // False when this host keeps no live pool (statuses read "stopped").
+        "live": state.mcp.is_active(),
         "servers": servers,
     })
+}
+
+/// Drop `mcp:<server>:*` switches (the server is gone).
+fn forget_server_tools(config: &mut Config, server: &str) {
+    config
+        .tools_disabled
+        .retain(|k| crate::tools::parse_mcp_tool_key(k).is_none_or(|(s, _)| s != server));
+}
+
+/// Carry `mcp:<old>:*` switches over to a renamed server.
+fn rename_server_tools(config: &mut Config, old: &str, new: &str) {
+    for key in config.tools_disabled.iter_mut() {
+        if let Some((server, tool)) = crate::tools::parse_mcp_tool_key(key)
+            && server == old
+        {
+            *key = crate::tools::mcp_tool_key(new, tool);
+        }
+    }
+    config.tools_disabled.sort();
+    config.tools_disabled.dedup();
 }
 
 /// Body for creating or editing an MCP server. On edit, a `null` env or
@@ -424,7 +531,7 @@ pub async fn get_mcp(State(state): State<AppState>, headers: HeaderMap) -> Respo
         return r.into_response();
     }
     match load(&state) {
-        Ok(config) => Json(mcp_json(&config)).into_response(),
+        Ok(config) => Json(mcp_json(&state, &config)).into_response(),
         Err(r) => r.into_response(),
     }
 }
@@ -444,7 +551,7 @@ pub async fn set_mcp_enabled(
     })
     .await
     {
-        Ok(((), config)) => Json(mcp_json(&config)).into_response(),
+        Ok(((), config)) => Json(mcp_json(&state, &config)).into_response(),
         Err(r) => r.into_response(),
     }
 }
@@ -472,13 +579,20 @@ pub async fn create_mcp_server(
                 format!("An MCP server named '{}' already exists", server.name),
             ));
         }
-        let view = server_view(&server);
+        let name = server.name.clone();
         config.gateway.mcp.servers.push(server);
-        Ok(view)
+        Ok(name)
     })
     .await;
     match result {
-        Ok((view, _)) => (StatusCode::CREATED, Json(view)).into_response(),
+        Ok((name, config)) => match config.gateway.mcp.servers.iter().find(|s| s.name == name) {
+            Some(server) => (
+                StatusCode::CREATED,
+                Json(server_json(&state, &config, server)),
+            )
+                .into_response(),
+            None => StatusCode::CREATED.into_response(),
+        },
         Err(r) => r.into_response(),
     }
 }
@@ -509,13 +623,27 @@ pub async fn update_mcp_server(
                 format!("An MCP server named '{}' already exists", server.name),
             ));
         }
-        let view = server_view(&server);
+        let new_name = server.name.clone();
         servers[idx] = server;
-        Ok(view)
+        if new_name != name {
+            rename_server_tools(config, &name, &new_name);
+        }
+        Ok(new_name)
     })
     .await;
     match result {
-        Ok((view, _)) => Json(view).into_response(),
+        Ok((new_name, config)) => {
+            match config
+                .gateway
+                .mcp
+                .servers
+                .iter()
+                .find(|s| s.name == new_name)
+            {
+                Some(server) => Json(server_json(&state, &config, server)).into_response(),
+                None => StatusCode::OK.into_response(),
+            }
+        }
         Err(r) => r.into_response(),
     }
 }
@@ -538,11 +666,63 @@ pub async fn delete_mcp_server(
                 format!("Unknown MCP server '{name}'"),
             ));
         }
+        forget_server_tools(config, &name);
         Ok(())
     })
     .await;
     match result {
         Ok(((), _)) => Json(json!({ "deleted": name })).into_response(),
+        Err(r) => r.into_response(),
+    }
+}
+
+/// PUT /api/v1/mcp/servers/:name/tools/:tool — `{enabled}`. Writes
+/// `mcp:<server>:<tool>` to `tools_disabled`; a disabled tool is hidden from
+/// the model and refuses to run, while the server stays connected.
+pub async fn set_mcp_tool_enabled(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((server, tool)): Path<(String, String)>,
+    Json(body): Json<EnabledBody>,
+) -> Response {
+    if let Err(r) = require_master(&state, &headers) {
+        return r.into_response();
+    }
+    if tool.is_empty() || tool.len() > 256 || tool.chars().any(char::is_control) {
+        return error(StatusCode::BAD_REQUEST, "Invalid tool name").into_response();
+    }
+    let known: Vec<String> = state
+        .mcp
+        .tools(&server)
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    let key = crate::tools::mcp_tool_key(&server, &tool);
+    let result = mutate(&state, |config| {
+        if !config.gateway.mcp.servers.iter().any(|s| s.name == server) {
+            return Err(error(
+                StatusCode::NOT_FOUND,
+                format!("Unknown MCP server '{server}'"),
+            ));
+        }
+        let already_off = config.tools_disabled.iter().any(|k| k == &key);
+        // Switching a tool off needs a tool the server really offers;
+        // switching one back on is always allowed so stale entries can go.
+        if !body.enabled && !already_off && !known.iter().any(|t| t == &tool) {
+            return Err(error(
+                StatusCode::NOT_FOUND,
+                format!("MCP server '{server}' has no connected tool '{tool}'"),
+            ));
+        }
+        crate::tools::set_name_enabled(&mut config.tools_disabled, &key, body.enabled);
+        Ok(())
+    })
+    .await;
+    match result {
+        Ok(((), config)) => match config.gateway.mcp.servers.iter().find(|s| s.name == server) {
+            Some(s) => Json(server_json(&state, &config, s)).into_response(),
+            None => StatusCode::OK.into_response(),
+        },
         Err(r) => r.into_response(),
     }
 }
@@ -714,5 +894,7 @@ pub async fn set_active_agent(
     }
 }
 
+#[cfg(test)]
+mod live_tests;
 #[cfg(test)]
 mod tests;

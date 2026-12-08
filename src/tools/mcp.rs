@@ -45,6 +45,14 @@ impl Tool for McpToolAdapter {
         &self.tool.name
     }
 
+    fn policy_key(&self) -> Option<String> {
+        Some(super::mcp_tool_key(&self.server_name, &self.tool.name))
+    }
+
+    fn input_schema(&self) -> Option<Value> {
+        self.tool.input_schema.clone()
+    }
+
     fn description(&self) -> &str {
         // Return a static string — we can't return a reference to a local String.
         // The Tool trait's description() returns &str, so we store it in the tool.
@@ -52,17 +60,7 @@ impl Tool for McpToolAdapter {
     }
 
     fn execute(&self, args: &str) -> Result<String> {
-        // Parse arguments as JSON
-        let arguments: Value = if args.trim().is_empty() {
-            Value::Object(serde_json::Map::new())
-        } else {
-            serde_json::from_str(args).unwrap_or_else(|_| {
-                // If it's not valid JSON, treat it as a single "input" string
-                let mut map = serde_json::Map::new();
-                map.insert("input".to_string(), Value::String(args.to_string()));
-                Value::Object(map)
-            })
-        };
+        let arguments = parse_tool_arguments(args);
 
         // We need to block on the async call since Tool::execute is sync.
         // SAFETY: Use a dedicated single-threaded runtime to avoid deadlocking
@@ -93,8 +91,21 @@ impl Tool for McpToolAdapter {
     }
 }
 
+/// Turn a tool-call argument string into the MCP `arguments` object:
+/// JSON passes through, anything else becomes `{"input": <text>}`.
+pub(crate) fn parse_tool_arguments(args: &str) -> Value {
+    if args.trim().is_empty() {
+        return Value::Object(serde_json::Map::new());
+    }
+    serde_json::from_str(args).unwrap_or_else(|_| {
+        let mut map = serde_json::Map::new();
+        map.insert("input".to_string(), Value::String(args.to_string()));
+        Value::Object(map)
+    })
+}
+
 /// Format a CallToolResult into a human-readable string.
-fn format_call_result(result: &CallToolResult) -> String {
+pub(crate) fn format_call_result(result: &CallToolResult) -> String {
     let mut output = String::new();
 
     for content in &result.content {

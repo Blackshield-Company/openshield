@@ -382,6 +382,7 @@ mod tests {
             approvals: Arc::new(crate::api::approvals::ApprovalsState::new()),
             swarm: Arc::new(crate::api::swarm::SwarmState::new()),
             started: std::time::Instant::now(),
+            mcp: Default::default(),
         }
     }
 

@@ -8,10 +8,10 @@ use axum::http::{Request, header};
 use std::sync::Arc;
 use tower::ServiceExt;
 
-const MASTER: &str = "master-test-token";
-const PAIRED: &str = "paired-test-token";
+pub(super) const MASTER: &str = "master-test-token";
+pub(super) const PAIRED: &str = "paired-test-token";
 
-fn temp_dir(name: &str) -> std::path::PathBuf {
+pub(super) fn temp_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "openshield-toolbox-{name}-{}-{}",
         std::process::id(),
@@ -21,13 +21,17 @@ fn temp_dir(name: &str) -> std::path::PathBuf {
     dir
 }
 
-fn app(dir: &std::path::Path) -> axum::Router {
+pub(super) fn app(dir: &std::path::Path) -> axum::Router {
+    crate::api::build_router(state_for(dir))
+}
+
+pub(super) fn state_for(dir: &std::path::Path) -> AppState {
     let auth = AuthState::new(MASTER.to_string(), true);
     auth.store_pair_token(
         PAIRED.to_string(),
         chrono::Utc::now() + chrono::Duration::minutes(5),
     );
-    let state = AppState {
+    AppState {
         config: Arc::new(Config::default()),
         running_tasks: Arc::new(tokio::sync::RwLock::new(Vec::new())),
         config_dir: Some(dir.to_path_buf()),
@@ -35,11 +39,11 @@ fn app(dir: &std::path::Path) -> axum::Router {
         approvals: Arc::new(crate::api::approvals::ApprovalsState::new()),
         swarm: Arc::new(crate::api::swarm::SwarmState::new()),
         started: Instant::now(),
-    };
-    crate::api::build_router(state)
+        mcp: Default::default(),
+    }
 }
 
-async fn call(
+pub(super) async fn call(
     app: &axum::Router,
     method: &str,
     uri: &str,
@@ -73,7 +77,7 @@ async fn call(
     )
 }
 
-fn on_disk(dir: &std::path::Path) -> Config {
+pub(super) fn on_disk(dir: &std::path::Path) -> Config {
     Config::load_from_dir(dir).unwrap()
 }
 

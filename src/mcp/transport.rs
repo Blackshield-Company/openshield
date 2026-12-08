@@ -130,19 +130,35 @@ impl Transport for StdioTransport {
             .context("Failed to write to stdin")?;
         stdin.flush().await.context("Failed to flush stdin")?;
 
-        // Read response line
-        let mut response_line = String::new();
-        self.stdout_reader
-            .read_line(&mut response_line)
-            .await
-            .context("Failed to read response from stdout")?;
-
-        Ok(response_line.trim().to_string())
+        // Read until the response to THIS request. A long-lived connection
+        // sees server notifications (logging, list_changed), server-initiated
+        // requests and stray log lines on stdout; none of them is the answer.
+        loop {
+            let mut response_line = String::new();
+            let read = self
+                .stdout_reader
+                .read_line(&mut response_line)
+                .await
+                .context("Failed to read response from stdout")?;
+            if read == 0 {
+                anyhow::bail!("MCP server closed the connection (the process exited)");
+            }
+            let text = response_line.trim();
+            if text.is_empty() {
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(text) else {
+                continue;
+            };
+            let is_response = value.get("method").is_none() && value.get("id").is_some();
+            if is_response && value.get("id").and_then(Value::as_u64) == Some(request.id) {
+                return Ok(text.to_string());
+            }
+        }
     }
 
     async fn send_notification(&mut self, notification: &JsonRpcRequest) -> Result<()> {
-        let json =
-            serde_json::to_string(notification).context("Failed to serialize notification")?;
+        let json = notification_json(notification)?;
         let line = format!("{}\n", json);
 
         let stdin = self
@@ -242,7 +258,7 @@ impl Transport for SseTransport {
             .client
             .post(&self.url)
             .header("Content-Type", "application/json")
-            .json(notification);
+            .body(notification_json(notification)?);
 
         for (key, val) in &self.headers {
             builder = builder.header(key, val);
@@ -325,6 +341,20 @@ impl Transport for SseTransport {
         // SSE connections close when the client drops
         Ok(())
     }
+}
+
+/// Serialize a notification. JSON-RPC notifications carry no `id`; the
+/// request type stores 0 for them, so drop it from the wire form (a server
+/// would otherwise answer, and the stray reply would sit in the stream).
+fn notification_json(notification: &JsonRpcRequest) -> Result<String> {
+    let mut value =
+        serde_json::to_value(notification).context("Failed to serialize notification")?;
+    if notification.id == 0
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.remove("id");
+    }
+    serde_json::to_string(&value).context("Failed to serialize notification")
 }
 
 /// Helper to parse a raw JSON string into a transport message.

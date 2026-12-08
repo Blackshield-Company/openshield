@@ -35,6 +35,38 @@ pub trait Tool: Send + Sync {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
     fn execute(&self, args: &str) -> Result<String>;
+
+    /// Namespaced key the deny list matches in addition to `name()`:
+    /// `mcp:<server>:<tool>` for MCP tools, `plugin:<name>` for hook
+    /// plugins. Keeps a plugin or MCP tool from switching off a native tool
+    /// that happens to share its name.
+    fn policy_key(&self) -> Option<String> {
+        None
+    }
+
+    /// JSON schema of the tool's arguments, when the tool declares one
+    /// (MCP tools do). `None` uses the built-in per-name schemas.
+    fn input_schema(&self) -> Option<Value> {
+        None
+    }
+}
+
+/// Deny-list key of one tool on an MCP server (`tools_disabled` entry).
+pub fn mcp_tool_key(server: &str, tool: &str) -> String {
+    format!("mcp:{server}:{tool}")
+}
+
+/// Split an `mcp:<server>:<tool>` key. Server names never contain ':'.
+pub fn parse_mcp_tool_key(key: &str) -> Option<(&str, &str)> {
+    let rest = key.strip_prefix("mcp:")?;
+    let (server, tool) = rest.split_once(':')?;
+    (!server.is_empty() && !tool.is_empty()).then_some((server, tool))
+}
+
+/// Deny-list key of a hook plugin (the process-wide set; `plugins_disabled`
+/// itself holds bare plugin names).
+pub fn plugin_key(name: &str) -> String {
+    format!("plugin:{name}")
 }
 
 /// Async tool trait for tools that need async I/O (LSP, network, etc.)
@@ -76,13 +108,20 @@ static DISABLED_TOOLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Called after every config load so a toggle from the desktop app takes
 /// effect on the next turn without a restart.
 pub fn apply_tool_policy(config: &crate::config::Config) {
-    set_disabled_tools(
-        config
-            .tools_disabled
-            .iter()
-            .chain(config.plugins_disabled.iter())
-            .cloned(),
-    );
+    set_disabled_tools(disabled_set(config));
+}
+
+/// The deny list a config implies: `tools_disabled` as written (bare names
+/// and `mcp:<server>:<tool>` keys) plus `plugin:<name>` for every disabled
+/// plugin, so switching a plugin off never hides a built-in tool that
+/// shares its name.
+pub fn disabled_set(config: &crate::config::Config) -> Vec<String> {
+    config
+        .tools_disabled
+        .iter()
+        .cloned()
+        .chain(config.plugins_disabled.iter().map(|p| plugin_key(p)))
+        .collect()
 }
 
 /// Replace the disabled-tool set.
@@ -127,7 +166,22 @@ pub fn filter_disabled(tools: Vec<Arc<dyn Tool>>, disabled: &[String]) -> Vec<Ar
     }
     tools
         .into_iter()
-        .filter(|t| !disabled.iter().any(|d| d == t.name()))
+        .filter(|t| {
+            let key = t.policy_key();
+            !disabled
+                .iter()
+                .any(|d| d == t.name() || key.as_deref() == Some(d.as_str()))
+        })
+        .collect()
+}
+
+/// Names every built-in (native + capability) tool answers to; MCP tools
+/// that collide with one are exposed as `<server>__<tool>`.
+pub fn builtin_tool_names() -> Vec<String> {
+    get_native_tools()
+        .iter()
+        .chain(get_capability_tools().iter())
+        .map(|t| t.name().to_string())
         .collect()
 }
 
@@ -148,6 +202,9 @@ pub struct ToolCatalogEntry {
     pub name: String,
     pub description: String,
     pub source: ToolSource,
+    /// Namespaced deny-list key, when the tool has one (MCP, plugins).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 /// Every registered tool with its source, ignoring the disabled set.
@@ -161,6 +218,7 @@ pub fn tool_catalog() -> Vec<ToolCatalogEntry> {
                 name: t.name().to_string(),
                 description: t.description().to_string(),
                 source,
+                key: t.policy_key(),
             });
         }
     }
@@ -239,8 +297,12 @@ pub fn get_openai_tool_definitions() -> Vec<crate::providers::ToolDefinition> {
             let name = tool.name().to_string();
             let description = tool.description().to_string();
 
-            // Build a simple parameter schema based on the tool name
-            let parameters = match name.as_str() {
+            // MCP tools bring their own JSON schema; everything else gets a
+            // simple one based on the tool name.
+            let own_schema = tool.input_schema().filter(|s| s.get("type").is_some());
+            let parameters = match own_schema {
+                Some(schema) => schema,
+                None => match name.as_str() {
                 "terminal" => json!({
                     "type": "object",
                     "properties": {
@@ -840,6 +902,7 @@ pub fn get_openai_tool_definitions() -> Vec<crate::providers::ToolDefinition> {
                     },
                     "required": ["args"]
                 }),
+                },
             };
 
             ToolDefinition {
@@ -1795,6 +1858,81 @@ mod policy_tests {
         assert!(set_name_enabled(&mut list, "web", true));
         assert!(list.is_empty());
         assert!(!set_name_enabled(&mut list, "web", true));
+    }
+
+    struct KeyedTool(&'static str, &'static str);
+
+    impl Tool for KeyedTool {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            "keyed"
+        }
+        fn execute(&self, _args: &str) -> Result<String> {
+            Ok(String::new())
+        }
+        fn policy_key(&self) -> Option<String> {
+            Some(self.1.to_string())
+        }
+    }
+
+    #[test]
+    fn filter_disabled_matches_policy_key_as_well_as_name() {
+        let tools: Vec<Arc<dyn Tool>> = vec![
+            Arc::new(KeyedTool("read_file", "mcp:fs:read_file")),
+            Arc::new(KeyedTool("read_file2", "mcp:fs:read_file2")),
+            Arc::new(FakeTool("read_file")),
+        ];
+        let kept = filter_disabled(tools, &["mcp:fs:read_file".to_string()]);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].policy_key().as_deref(), Some("mcp:fs:read_file2"));
+        assert!(kept[1].policy_key().is_none(), "the native tool survives");
+    }
+
+    #[test]
+    fn disabled_plugin_never_hides_a_native_tool_with_the_same_name() {
+        let config = crate::config::Config {
+            tools_disabled: vec!["terminal".into(), "mcp:fs:read_file".into()],
+            plugins_disabled: vec!["deploy".into(), "fs".into()],
+            ..Default::default()
+        };
+        let set = disabled_set(&config);
+        assert!(set.contains(&"terminal".to_string()));
+        assert!(set.contains(&"mcp:fs:read_file".to_string()));
+        assert!(set.contains(&"plugin:deploy".to_string()));
+        assert!(set.contains(&"plugin:fs".to_string()));
+        assert!(
+            !set.contains(&"fs".to_string()),
+            "bare plugin name stays out"
+        );
+
+        let tools: Vec<Arc<dyn Tool>> = vec![
+            Arc::new(FakeTool("fs")),               // native
+            Arc::new(KeyedTool("fs", "plugin:fs")), // plugin of the same name
+            Arc::new(KeyedTool("deploy", "plugin:deploy")),
+        ];
+        let kept = filter_disabled(tools, &set);
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].policy_key().is_none());
+    }
+
+    #[test]
+    fn parse_mcp_tool_key_splits_server_and_tool() {
+        assert_eq!(mcp_tool_key("fs", "read_file"), "mcp:fs:read_file");
+        assert_eq!(
+            parse_mcp_tool_key("mcp:fs:read_file"),
+            Some(("fs", "read_file"))
+        );
+        // Tool names may contain ':'; server names never do.
+        assert_eq!(
+            parse_mcp_tool_key("mcp:fs:ns:tool"),
+            Some(("fs", "ns:tool"))
+        );
+        assert_eq!(parse_mcp_tool_key("terminal"), None);
+        assert_eq!(parse_mcp_tool_key("mcp:fs"), None);
+        assert_eq!(parse_mcp_tool_key("mcp::tool"), None);
+        assert_eq!(parse_mcp_tool_key("plugin:fs"), None);
     }
 
     #[test]

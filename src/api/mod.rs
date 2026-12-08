@@ -18,12 +18,13 @@
 //! | PUT    | /api/v1/tools/:name | `{enabled}` — switch a tool on/off (master token) |
 //! | GET    | /api/v1/plugins | Hook plugins on disk + enabled flag |
 //! | PUT    | /api/v1/plugins/:name | `{enabled}` — switch a plugin on/off (master token) |
-//! | GET    | /api/v1/mcp | MCP master switch + servers (env/header values redacted) |
+//! | GET    | /api/v1/mcp | MCP master switch + servers with live status (connected/error, tool count) and per-tool switches; env/header values redacted |
 //! | PUT    | /api/v1/mcp | `{enabled}` — MCP master switch (master token) |
 //! | POST   | /api/v1/mcp/servers | Add an MCP server (master token) |
 //! | PUT    | /api/v1/mcp/servers/:name | Edit an MCP server; `null` env/header values keep the saved value (master token) |
 //! | DELETE | /api/v1/mcp/servers/:name | Remove an MCP server (master token) |
 //! | POST   | /api/v1/mcp/servers/:name/test | Connect, handshake, list tools (master token) |
+//! | PUT    | /api/v1/mcp/servers/:name/tools/:tool | `{enabled}` — switch one MCP tool on/off (`tools_disabled` entry `mcp:<server>:<tool>`, master token) |
 //! | GET    | /api/v1/agents | Agent personas + the selected one |
 //! | PUT    | /api/v1/agents/active | `{id}` — select a persona; `null` = configured default (master token) |
 //! | GET    | /api/v1/diagnostics | All LSP diagnostics |
@@ -96,6 +97,9 @@ pub struct AppState {
     pub swarm: Arc<swarm::SwarmState>,
     /// Server start time, for real uptime reporting on /api/v1/health.
     pub started: std::time::Instant,
+    /// Live MCP connections ([`crate::mcp::pool::McpPool`]). Inactive until
+    /// [`AppState::start_background`] runs (`api::serve` does that).
+    pub mcp: crate::mcp::pool::McpPool,
 }
 
 impl AppState {
@@ -112,6 +116,69 @@ impl AppState {
         #[cfg(not(test))]
         crate::tools::apply_tool_policy(&config);
         Ok(config)
+    }
+
+    /// Path of the config.toml that `reload_config` reads.
+    pub fn config_path(&self) -> Option<std::path::PathBuf> {
+        match &self.config_dir {
+            Some(dir) => Some(dir.join("config.toml")),
+            None => dirs::config_dir().map(|d| d.join("openshield").join("config.toml")),
+        }
+    }
+
+    /// Bring the long-running parts in line with config.toml: tool/plugin
+    /// switches, the hook plugins on disk, and the live MCP pool.
+    pub async fn refresh_runtime(&self) {
+        let Ok(config) = self.reload_config() else {
+            return;
+        };
+        self.apply_runtime(&config).await;
+    }
+
+    /// [`AppState::refresh_runtime`] with an already loaded config.
+    pub async fn apply_runtime(&self, config: &crate::config::Config) {
+        #[cfg(not(test))]
+        {
+            crate::tools::apply_tool_policy(config);
+            crate::plugins::refresh_global_plugins();
+        }
+        self.mcp.sync(config).await;
+    }
+
+    /// Start what `serve` keeps alive: MCP connections, hook plugins, and
+    /// a watcher that picks up hand edits to config.toml and new plugin
+    /// scripts. The returned handle stops the watcher; dropping it does not.
+    pub async fn start_background(&self) -> tokio::task::JoinHandle<()> {
+        if let Ok(config) = self.reload_config() {
+            #[cfg(not(test))]
+            {
+                crate::tools::apply_tool_policy(&config);
+                crate::plugins::refresh_global_plugins();
+            }
+            self.mcp.start(&config).await;
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            let mut last = state.config_stamp();
+            let mut tick = tokio::time::interval(CONFIG_POLL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                #[cfg(not(test))]
+                crate::plugins::refresh_global_plugins();
+                let now = state.config_stamp();
+                if now != last {
+                    last = now;
+                    state.refresh_runtime().await;
+                }
+            }
+        })
+    }
+
+    /// (mtime, length) of config.toml; changes when it is edited.
+    fn config_stamp(&self) -> Option<(std::time::SystemTime, u64)> {
+        let meta = std::fs::metadata(self.config_path()?).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
     }
 
     /// Write config.toml back to where `reload_config` reads it from.
@@ -240,6 +307,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/mcp/servers/{name}/test",
             post(toolbox::test_mcp_server),
         )
+        .route(
+            "/api/v1/mcp/servers/{name}/tools/{tool}",
+            put(toolbox::set_mcp_tool_enabled),
+        )
         .route("/api/v1/agents", get(toolbox::list_agents))
         .route("/api/v1/agents/active", put(toolbox::set_active_agent))
         // Diagnostics
@@ -312,9 +383,16 @@ pub fn build_router(state: AppState) -> Router {
 
 /// Start the API server on the given address.
 pub async fn serve(state: AppState, addr: &str) -> anyhow::Result<()> {
-    let app = build_router(state);
+    let app = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("OpenShield API server listening on {}", addr);
-    axum::serve(listener, app).await?;
+    let watcher = state.start_background().await;
+    let result = axum::serve(listener, app).await;
+    watcher.abort();
+    state.mcp.shutdown().await;
+    result?;
     Ok(())
 }
+
+/// How often config.toml (and the hook dirs) are checked for edits.
+const CONFIG_POLL: std::time::Duration = std::time::Duration::from_secs(2);

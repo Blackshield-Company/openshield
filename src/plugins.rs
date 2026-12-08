@@ -29,6 +29,10 @@ impl crate::tools::Tool for PluginTool {
         &self.description
     }
 
+    fn policy_key(&self) -> Option<String> {
+        Some(crate::tools::plugin_key(&self.name))
+    }
+
     fn execute(&self, args: &str) -> Result<String> {
         let interpreter = self.interpreter.as_deref().ok_or_else(|| {
             anyhow::anyhow!("Plugin '{}' has no recognized interpreter", self.name)
@@ -184,11 +188,23 @@ impl PluginRegistry {
         set_plugin_enabled_on_disk(name, false)
     }
 
-    /// Register all loaded plugins as native tools.
+    /// Register all loaded plugins as native tools (name order, so the
+    /// tool list the model sees is stable). A plugin that shares a name
+    /// with a built-in tool is skipped: two tools can't share one name.
     pub fn register_as_tools(&self) {
-        let tools: Vec<std::sync::Arc<dyn crate::tools::Tool>> = self
+        crate::tools::register_plugin_tools(self.tools_to_register());
+    }
+
+    fn tools_to_register(&self) -> Vec<std::sync::Arc<dyn crate::tools::Tool>> {
+        let builtin = crate::tools::builtin_tool_names();
+        let mut loaded: Vec<&PluginTool> = self
             .plugins
             .values()
+            .filter(|p| !builtin.contains(&p.name))
+            .collect();
+        loaded.sort_by(|a, b| a.name.cmp(&b.name));
+        loaded
+            .into_iter()
             .map(|p| {
                 std::sync::Arc::new(PluginTool {
                     name: p.name.clone(),
@@ -197,8 +213,7 @@ impl PluginRegistry {
                     interpreter: p.interpreter.clone(),
                 }) as std::sync::Arc<dyn crate::tools::Tool>
             })
-            .collect();
-        crate::tools::register_plugin_tools(tools);
+            .collect()
     }
 
     /// Execute a plugin with the given arguments.
@@ -242,6 +257,20 @@ impl PluginRegistry {
     }
 }
 
+/// Rescan the hook directories and publish the plugins as tools. Called at
+/// `serve` start and whenever the hook dirs may have changed; the
+/// `plugins_disabled` switch is applied by the tool policy
+/// ([`crate::tools::apply_tool_policy`]), so a disabled plugin is loaded but
+/// never offered or run. Returns how many plugins were found.
+pub fn refresh_global_plugins() -> usize {
+    let mut registry = PluginRegistry::new();
+    if registry.load_from_disk().is_err() {
+        return 0;
+    }
+    registry.register_as_tools();
+    registry.list().len()
+}
+
 fn set_plugin_enabled_on_disk(name: &str, enabled: bool) -> Result<()> {
     let name = name.trim();
     if name.is_empty() {
@@ -277,5 +306,82 @@ pub fn list_plugins_cli() {
             }
         }
         Err(e) => eprintln!("❌ Failed to load plugins: {}", e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plugin(name: &str) -> PluginTool {
+        PluginTool {
+            name: name.to_string(),
+            description: format!("plugin {name}"),
+            path: PathBuf::from(format!("/nonexistent/{name}.sh")),
+            interpreter: Some("bash".to_string()),
+        }
+    }
+
+    fn registry(names: &[&str]) -> PluginRegistry {
+        let mut registry = PluginRegistry::new();
+        for name in names {
+            registry.plugins.insert(name.to_string(), plugin(name));
+        }
+        registry
+    }
+
+    #[test]
+    fn registration_is_name_ordered_and_skips_builtin_names() {
+        let tools = registry(&["zeta", "alpha", "terminal", "mid"]).tools_to_register();
+        let names: Vec<&str> = tools.iter().map(|t| t.name()).collect();
+        assert_eq!(
+            names,
+            vec!["alpha", "mid", "zeta"],
+            "terminal is a built-in tool"
+        );
+    }
+
+    #[test]
+    fn registered_plugins_carry_a_plugin_policy_key() {
+        let tools = registry(&["alpha"]).tools_to_register();
+        assert_eq!(tools[0].policy_key().as_deref(), Some("plugin:alpha"));
+    }
+
+    #[test]
+    fn disabled_plugins_are_hidden_by_the_runtime_policy() {
+        let tools = registry(&["alpha", "beta"]).tools_to_register();
+        let config = crate::config::Config {
+            plugins_disabled: vec!["beta".to_string()],
+            ..Default::default()
+        };
+        let kept = crate::tools::filter_disabled(tools, &crate::tools::disabled_set(&config));
+        let names: Vec<&str> = kept.iter().map(|t| t.name()).collect();
+        assert_eq!(names, vec!["alpha"]);
+    }
+
+    #[test]
+    fn registered_plugin_runs_its_script_with_args_on_stdin() {
+        let dir = std::env::temp_dir().join(format!("openshield-plugin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("shout.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/bash\n# desc: shout it\nread -r a\necho \"got:$a\"\n",
+        )
+        .unwrap();
+        let mut registry = PluginRegistry::new();
+        registry.plugins.insert(
+            "shout".into(),
+            PluginTool {
+                name: "shout".into(),
+                description: "shout it".into(),
+                path: script,
+                interpreter: Some("bash".into()),
+            },
+        );
+        let tools = registry.tools_to_register();
+        let out = tools[0].execute("hello").unwrap();
+        assert_eq!(out.trim(), "got:hello");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

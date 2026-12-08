@@ -3,6 +3,12 @@
 //! Provides stdio + SSE transport, JSON-RPC 2.0 framing, tool discovery,
 //! and tool execution. Integrates with OpenShield's tool system.
 
+pub mod pool;
+
+/// Scriptable stdio MCP server (python3) used by pool and API tests.
+#[cfg(test)]
+pub const FAKE_SERVER_SCRIPT: &str = include_str!("fake_server_for_tests.py");
+
 pub mod protocol;
 pub mod transport;
 
@@ -24,6 +30,8 @@ pub struct McpConnection {
     server_capabilities: Option<ServerCapabilities>,
     tools: RwLock<Vec<McpTool>>,
     connected: bool,
+    /// True once the last request got a well-formed reply.
+    rpc_ok: bool,
 }
 
 impl McpConnection {
@@ -48,6 +56,7 @@ impl McpConnection {
             server_capabilities: None,
             tools: RwLock::new(Vec::new()),
             connected: false,
+            rpc_ok: false,
         };
 
         // Initialize handshake
@@ -92,8 +101,19 @@ impl McpConnection {
         Ok(())
     }
 
-    /// Send a JSON-RPC request and wait for the matching response.
+    /// Send a JSON-RPC request and wait for the matching response. A
+    /// transport or framing failure marks the connection dead so a pool
+    /// reconnects; a JSON-RPC error reply does not.
     async fn send_request(&mut self, request: &JsonRpcRequest) -> Result<JsonRpcResponse> {
+        let result = self.send_request_inner(request).await;
+        if result.is_err() && !self.rpc_ok {
+            self.connected = false;
+        }
+        result
+    }
+
+    async fn send_request_inner(&mut self, request: &JsonRpcRequest) -> Result<JsonRpcResponse> {
+        self.rpc_ok = false;
         let raw = self.transport.send_request(request).await?;
 
         // Some stdio servers echo the request before the response; skip it
@@ -108,7 +128,10 @@ impl McpConnection {
             .with_context(|| format!("Failed to parse MCP response: {}", raw))?;
 
         match msg {
-            TransportMessage::Response(resp) => Ok(resp),
+            TransportMessage::Response(resp) => {
+                self.rpc_ok = true;
+                Ok(resp)
+            }
             TransportMessage::Notification(n) => {
                 warn!("Received unexpected notification: {:?}", n);
                 anyhow::bail!("Expected response, got notification: {}", n.method)
@@ -189,6 +212,27 @@ impl McpConnection {
     /// Get cached tools (without re-discovering).
     pub async fn get_tools(&self) -> Vec<McpTool> {
         self.tools.read().await.clone()
+    }
+
+    /// Liveness check. Any well-formed reply (even "method not found")
+    /// proves the server is alive; a transport failure is an error.
+    pub async fn ping(&mut self) -> Result<()> {
+        if !self.connected {
+            anyhow::bail!("MCP connection not initialized");
+        }
+        let request = JsonRpcRequest::new("ping", None);
+        self.send_request(&request).await.map(|_| ())
+    }
+
+    /// False once a transport failure or timeout has been seen.
+    pub fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    /// Mark the connection unusable (e.g. a request timed out mid-flight,
+    /// leaving the stream out of step).
+    pub fn mark_broken(&mut self) {
+        self.connected = false;
     }
 
     /// Check if the server supports tools.

@@ -372,6 +372,7 @@ mod tests {
             approvals: Arc::new(super::super::approvals::ApprovalsState::new()),
             swarm: Arc::new(SwarmState::new()),
             started: std::time::Instant::now(),
+            mcp: Default::default(),
         }
     }
 
