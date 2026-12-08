@@ -194,7 +194,17 @@ fn draw_top_status_bar(
         format!("{}[OK]{}", ansi_fg(green), ansi_reset())
     };
 
-    let left = format!("{} {} | {}", model_part, ctx_part, progress);
+    let mcp_part = match app.mcp_badge() {
+        Some((text, all_up)) => format!(
+            " | {}{}{}",
+            ansi_fg(if all_up { green } else { gold }),
+            text,
+            ansi_reset()
+        ),
+        None => String::new(),
+    };
+
+    let left = format!("{} {} | {}{}", model_part, ctx_part, progress, mcp_part);
     let right = format!("{} | 🛡 v{}", status, env!("CARGO_PKG_VERSION"));
 
     let left_width = visible_width(&left);

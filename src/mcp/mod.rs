@@ -2,8 +2,13 @@
 //!
 //! Provides stdio + SSE transport, JSON-RPC 2.0 framing, tool discovery,
 //! and tool execution. Integrates with OpenShield's tool system.
+//!
+//! [pool::McpPool] is the one way OpenShield keeps servers connected: the
+//! TUI and `openshield serve` both run on it. [view] turns its status into
+//! text for the TUI.
 
 pub mod pool;
+pub mod view;
 
 /// Scriptable stdio MCP server (python3) used by pool and API tests.
 #[cfg(test)]
@@ -14,9 +19,7 @@ pub mod transport;
 
 use anyhow::{Context, Result};
 use serde_json::json;
-use std::collections::HashMap;
-use tokio::sync::RwLock;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use crate::gateway::McpServerConfig;
 
@@ -28,7 +31,6 @@ pub struct McpConnection {
     pub name: String,
     transport: transport::McpTransport,
     server_capabilities: Option<ServerCapabilities>,
-    tools: RwLock<Vec<McpTool>>,
     connected: bool,
     /// True once the last request got a well-formed reply.
     rpc_ok: bool,
@@ -54,7 +56,6 @@ impl McpConnection {
             name: config.name.clone(),
             transport,
             server_capabilities: None,
-            tools: RwLock::new(Vec::new()),
             connected: false,
             rpc_ok: false,
         };
@@ -162,9 +163,6 @@ impl McpConnection {
         )
         .context("Failed to parse tools/list result")?;
 
-        let mut tools = self.tools.write().await;
-        *tools = result.tools.clone();
-
         info!(
             "Discovered {} tools from MCP server '{}'",
             result.tools.len(),
@@ -209,11 +207,6 @@ impl McpConnection {
         Ok(result)
     }
 
-    /// Get cached tools (without re-discovering).
-    pub async fn get_tools(&self) -> Vec<McpTool> {
-        self.tools.read().await.clone()
-    }
-
     /// Liveness check. Any well-formed reply (even "method not found")
     /// proves the server is alive; a transport failure is an error.
     pub async fn ping(&mut self) -> Result<()> {
@@ -247,113 +240,5 @@ impl McpConnection {
     pub async fn close(&mut self) -> Result<()> {
         self.connected = false;
         self.transport.close().await
-    }
-}
-
-/// Manager for multiple MCP server connections.
-pub struct McpManager {
-    connections: RwLock<HashMap<String, McpConnection>>,
-}
-
-impl McpManager {
-    pub fn new() -> Self {
-        Self {
-            connections: RwLock::new(HashMap::new()),
-        }
-    }
-
-    /// Connect to all configured MCP servers.
-    pub async fn connect_all(&self, configs: &[McpServerConfig]) -> Result<()> {
-        for config in configs.iter().filter(|c| c.enabled) {
-            match McpConnection::connect(config).await {
-                Ok(mut conn) => {
-                    if conn.supports_tools()
-                        && let Err(e) = conn.discover_tools().await
-                    {
-                        warn!("Failed to discover tools for '{}': {}", config.name, e);
-                    }
-                    let mut connections = self.connections.write().await;
-                    connections.insert(config.name.clone(), conn);
-                }
-                Err(e) => {
-                    error!("Failed to connect to MCP server '{}': {}", config.name, e);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Get all tools from all connected servers.
-    pub async fn all_tools(&self) -> Vec<(String, McpTool)> {
-        let connections = self.connections.read().await;
-        let mut all = Vec::new();
-        for (server_name, conn) in connections.iter() {
-            let tools = conn.get_tools().await;
-            for tool in tools {
-                all.push((server_name.clone(), tool));
-            }
-        }
-        all
-    }
-
-    /// Call a tool by name. Tries all servers until one succeeds.
-    pub async fn call_tool(
-        &self,
-        tool_name: &str,
-        arguments: serde_json::Value,
-    ) -> Result<CallToolResult> {
-        let mut connections = self.connections.write().await;
-
-        for (server_name, conn) in connections.iter_mut() {
-            let tools = conn.get_tools().await;
-            if tools.iter().any(|t| t.name == tool_name) {
-                debug!("Calling tool '{}' on server '{}'", tool_name, server_name);
-                return conn.call_tool(tool_name, arguments).await;
-            }
-        }
-
-        anyhow::bail!("Tool '{}' not found in any connected MCP server", tool_name)
-    }
-
-    /// Check if a tool exists across all servers.
-    #[allow(dead_code)]
-    pub async fn has_tool(&self, tool_name: &str) -> bool {
-        let connections = self.connections.read().await;
-        for conn in connections.values() {
-            let tools = conn.get_tools().await;
-            if tools.iter().any(|t| t.name == tool_name) {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Disconnect all servers.
-    pub async fn disconnect_all(&self) -> Result<()> {
-        let mut connections = self.connections.write().await;
-        for (name, conn) in connections.iter_mut() {
-            if let Err(e) = conn.close().await {
-                warn!("Error closing MCP connection '{}': {}", name, e);
-            }
-        }
-        connections.clear();
-        Ok(())
-    }
-
-    /// Get connection status summary.
-    pub async fn status(&self) -> Vec<(String, bool, usize)> {
-        let connections = self.connections.read().await;
-        let mut status = Vec::new();
-        for (name, conn) in connections.iter() {
-            let tool_count = conn.get_tools().await.len();
-            status.push((name.clone(), conn.connected, tool_count));
-        }
-        status
-    }
-}
-
-impl Default for McpManager {
-    fn default() -> Self {
-        Self::new()
     }
 }

@@ -172,8 +172,15 @@ pub(crate) struct App {
     security_engine: crate::security::SecurityEngine,
     /// Autonomous mode — temporarily elevate risk tolerance for full-send coding.
     autonomous_mode: bool,
-    /// MCP manager for external tool servers.
-    mcp_manager: Option<std::sync::Arc<tokio::sync::Mutex<crate::mcp::McpManager>>>,
+    /// Live MCP connections: the same pool `openshield serve` runs on
+    /// (connects, health-checks, reconnects with backoff).
+    mcp_pool: crate::mcp::pool::McpPool,
+    /// Notices MCP state changes so the feed reports each once.
+    mcp_tracker: crate::mcp::view::StatusTracker,
+    /// Notices edits to config.toml (servers, master switch, tool switches).
+    mcp_config_watch: Option<crate::mcp::view::ConfigWatch>,
+    /// Last time the MCP pool was polled for the feed.
+    mcp_last_poll: Instant,
     /// Timestamp when tool approval popup was shown (for auto-close timeout).
     tool_approval_shown_at: Option<Instant>,
     /// Evolution engine for self-adaptive behavior.
@@ -570,7 +577,10 @@ impl App {
             profile_registry: crate::security::ProfileRegistry::new(),
             security_engine,
             autonomous_mode: false,
-            mcp_manager: None,
+            mcp_pool: crate::mcp::pool::McpPool::default(),
+            mcp_tracker: crate::mcp::view::StatusTracker::new(),
+            mcp_config_watch: None,
+            mcp_last_poll: Instant::now(),
             tool_approval_shown_at: None,
             evolution: crate::evolution::EvolutionEngine::new(&config).ok(),
             sidebar_tab: 0,
@@ -829,64 +839,75 @@ impl App {
         }
     }
 
-    /// Initialize MCP connections and register discovered tools.
+    /// Start the live MCP pool. Servers connect in the background; the feed
+    /// reports each one as it comes up (or fails and retries).
     async fn init_mcp(&mut self) {
-        let manager = crate::mcp::McpManager::new();
-        let arc_manager = std::sync::Arc::new(tokio::sync::Mutex::new(manager));
-
-        {
-            let mgr = arc_manager.lock().await;
-            // [gateway.mcp] enabled is the documented master switch
-            // (`openshield mcp status`); per-server `enabled` is honored
-            // inside connect_all.
-            let servers: &[crate::gateway::McpServerConfig] = if self.config.gateway.mcp.enabled {
-                &self.config.gateway.mcp.servers
-            } else {
-                &[]
-            };
-            if let Err(e) = mgr.connect_all(servers).await {
-                tracing::warn!("MCP connect_all error: {}", e);
-            }
-
-            // Discover and register MCP tools into the global tool cache
-            let mcp_tools = mgr.all_tools().await;
-            let mut adapted_tools: Vec<std::sync::Arc<dyn crate::tools::Tool>> = Vec::new();
-            for (server_name, tool) in mcp_tools {
-                adapted_tools.push(std::sync::Arc::new(crate::tools::mcp::McpToolAdapter::new(
-                    tool,
-                    server_name,
-                    std::sync::Arc::clone(&arc_manager),
-                )));
-            }
-            if !adapted_tools.is_empty() {
-                crate::tools::register_mcp_tools(adapted_tools);
-                self.add_system_message(format!(
-                    "🔧 Registered {} MCP tools globally",
-                    crate::tools::get_tools().len() - 9 // 9 native tools
-                ));
-            }
-
-            let status = mgr.status().await;
-            for (name, connected, tool_count) in status {
-                let status_str = if connected { "✅" } else { "❌" };
-                self.add_system_message(format!(
-                    "🔌 MCP server {} {} — {} tools discovered",
-                    name, status_str, tool_count
-                ));
-            }
+        self.mcp_pool.start(&self.config).await;
+        self.mcp_config_watch =
+            crate::mcp::view::ConfigWatch::default_dir().map(crate::mcp::view::ConfigWatch::new);
+        let starting = self
+            .config
+            .gateway
+            .mcp
+            .servers
+            .iter()
+            .filter(|s| self.config.gateway.mcp.enabled && s.enabled)
+            .count();
+        if starting > 0 {
+            self.add_system_message(format!(
+                "🔌 Connecting {starting} MCP server{} (type /mcp for status)",
+                if starting == 1 { "" } else { "s" }
+            ));
         }
-
-        self.mcp_manager = Some(arc_manager);
     }
 
-    /// Shutdown MCP connections.
-    async fn shutdown_mcp(&mut self) {
-        if let Some(manager) = self.mcp_manager.take() {
-            let mgr = manager.lock().await;
-            if let Err(e) = mgr.disconnect_all().await {
-                tracing::warn!("MCP disconnect error: {}", e);
-            }
+    /// Called every pass of the event loop (throttled): apply config edits
+    /// to the pool, then report servers that connected, failed or stopped.
+    async fn poll_mcp(&mut self) {
+        const EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+        if !self.mcp_pool.is_active() || self.mcp_last_poll.elapsed() < EVERY {
+            return;
         }
+        self.mcp_last_poll = Instant::now();
+
+        let reloaded = self.mcp_config_watch.as_mut().and_then(|w| w.poll());
+        if let Some(fresh) = reloaded {
+            // Only what the pool and tool switches depend on; the rest of
+            // the running session's config stays as it is.
+            self.config.gateway.mcp = fresh.gateway.mcp.clone();
+            self.config.tools_disabled = fresh.tools_disabled.clone();
+            self.config.plugins_disabled = fresh.plugins_disabled.clone();
+            crate::tools::apply_tool_policy(&fresh);
+            self.mcp_pool.sync(&fresh).await;
+        }
+
+        let rows = self.mcp_pool.statuses();
+        let notes = self.mcp_tracker.changes(&rows);
+        if !notes.is_empty() {
+            for note in notes {
+                self.add_system_message(note);
+            }
+            crate::tui::render::request_redraw();
+        }
+    }
+
+    /// Status-bar badge for MCP (`MCP 2/3`), and whether all are connected.
+    pub(crate) fn mcp_badge(&self) -> Option<(String, bool)> {
+        let rows = self.mcp_pool.statuses();
+        let text = crate::mcp::view::badge(&self.config, &rows)?;
+        Some((text, crate::mcp::view::all_connected(&self.config, &rows)))
+    }
+
+    /// `/mcp`: live status of every configured server.
+    fn show_mcp_status(&mut self) {
+        let rows = self.mcp_pool.statuses();
+        let report = crate::mcp::view::report(&self.config, &rows);
+        self.add_system_message(report);
+    }
+
+    /// Stop every MCP server before the TUI exits.
+    async fn shutdown_mcp(&mut self) {
+        self.mcp_pool.shutdown().await;
     }
 
     fn list_branches(&mut self) {
@@ -1748,9 +1769,8 @@ pub async fn run(config: Config) -> Result<()> {
 
     // Enable mouse capture by default
     app.mouse_state.enable();
-    if config.gateway.mcp.enabled && !config.gateway.mcp.servers.is_empty() {
-        app.init_mcp().await;
-    }
+    // Always started: servers added to config.toml later connect without a restart.
+    app.init_mcp().await;
 
     // Greeting only — no welcome banner in chat (shown on splash screen instead)
     if !config.agent.greeting.is_empty() {
@@ -1990,6 +2010,8 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
             // Advance spinner frame every tick for smooth animation
             app.spinner_frame = app.spinner_frame.wrapping_add(1);
         }
+
+        app.poll_mcp().await;
 
         // Poll swarm status and inject updates into chat
         if app.swarm_running {
@@ -3062,6 +3084,7 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
             Branch commands:\n\
             • /branch <name>    — Create new branch\n\
             • /branches         — List branches\n\
+            • /mcp              — Live MCP server status\n\
             • /switch <index>   — Switch to branch\n\
             \n\
             Evolution commands:\n\
@@ -3310,6 +3333,11 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
 
     if input == "/branches" {
         app.list_branches();
+        return Ok(());
+    }
+
+    if input == "/mcp" {
+        app.show_mcp_status();
         return Ok(());
     }
 

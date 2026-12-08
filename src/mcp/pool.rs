@@ -334,6 +334,19 @@ impl McpPool {
         self.shared(name).map(|s| s.status())
     }
 
+    /// Live status of every managed server, sorted by name.
+    pub fn statuses(&self) -> Vec<(String, ServerStatus)> {
+        let mut rows: Vec<(String, ServerStatus)> = match self.inner.entries.lock() {
+            Ok(entries) => entries
+                .iter()
+                .map(|(n, e)| (n.clone(), e.shared.status()))
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    }
+
     /// Tools reported by a connected server (empty unless connected).
     pub fn tools(&self, name: &str) -> Vec<McpTool> {
         match self.shared(name) {
@@ -1063,6 +1076,106 @@ mod tests {
         assert_eq!(json["state"], "connected");
         assert_eq!(json["tool_count"], 2);
         assert!(json["error"].is_null());
+        pool.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn statuses_lists_managed_servers_sorted() {
+        let fx = Fixture::new();
+        let pool = fast_pool();
+        assert!(pool.statuses().is_empty());
+        pool.start(&config(vec![
+            fx.server("zeta", true),
+            fx.server("alpha", true),
+            fx.server("off", false),
+        ]))
+        .await;
+        let names: Vec<String> = pool.statuses().into_iter().map(|(n, _)| n).collect();
+        assert_eq!(
+            names,
+            vec!["alpha", "zeta"],
+            "disabled servers are not managed"
+        );
+        pool.shutdown().await;
+        assert!(pool.statuses().is_empty());
+    }
+
+    /// What the TUI does, minus the terminal: start the pool, follow
+    /// config.toml edits through a ConfigWatch, and report status changes.
+    #[tokio::test]
+    async fn tui_flow_follows_config_edits_and_server_deaths() {
+        use crate::mcp::view::{ConfigWatch, StatusTracker, badge};
+        let fx = Fixture::new();
+        let cfg_dir = fx.path("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let mut cfg = config(vec![fx.server("a", true)]);
+        cfg.save_to_dir(&cfg_dir).unwrap();
+
+        let pool = fast_pool();
+        let mut watch = ConfigWatch::new(cfg_dir.clone());
+        let mut tracker = StatusTracker::new();
+        let mut notes: Vec<String> = Vec::new();
+        pool.start(&cfg).await;
+
+        // Collect notices until one matches, like the event loop would.
+        macro_rules! until_note {
+            ($needle:expr) => {
+                until_note!($needle, 1)
+            };
+            ($needle:expr, $count:expr) => {{
+                let deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    notes.extend(tracker.changes(&pool.statuses()));
+                    if notes.iter().filter(|n| n.contains($needle)).count() >= $count {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "no note with {:?}: {:?}",
+                        $needle,
+                        notes
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }};
+        }
+
+        until_note!("server a connected — 2 tools");
+        assert_eq!(badge(&cfg, &pool.statuses()).as_deref(), Some("MCP 1/1"));
+
+        // The server dies: the feed says so, the pool reconnects on its own.
+        std::fs::write(fx.path("die"), "x").unwrap();
+        until_note!("server a lost");
+        until_note!("server a connected", 2);
+
+        // Hand edit: add a second server and switch one tool of "a" off.
+        cfg.gateway.mcp.servers.push(fx.server("b", true));
+        cfg.tools_disabled = vec!["mcp:a:echo".to_string()];
+        cfg.save_to_dir(&cfg_dir).unwrap();
+        let fresh = watch.poll().expect("edit seen");
+        pool.sync(&fresh).await;
+        until_note!("server b connected");
+        assert_eq!(badge(&fresh, &pool.statuses()).as_deref(), Some("MCP 2/2"));
+
+        // Per-tool switch is honoured for the pool's tools.
+        let tools = pool.make_tools(tokio::runtime::Handle::current());
+        let kept = crate::tools::filter_disabled(tools, &crate::tools::disabled_set(&fresh));
+        let policy_keys: Vec<String> = kept.iter().filter_map(|t| t.policy_key()).collect();
+        assert!(
+            !policy_keys.contains(&"mcp:a:echo".to_string()),
+            "{policy_keys:?}"
+        );
+        assert!(policy_keys.contains(&"mcp:a:other".to_string()));
+        assert!(policy_keys.contains(&"mcp:b:echo".to_string()));
+
+        // Master switch off in the file: everything stops and is reported.
+        cfg.gateway.mcp.enabled = false;
+        cfg.save_to_dir(&cfg_dir).unwrap();
+        let fresh = watch.poll().expect("edit seen");
+        pool.sync(&fresh).await;
+        until_note!("server b stopped");
+        assert!(pool.statuses().is_empty());
+        assert_eq!(badge(&fresh, &pool.statuses()), None);
         pool.shutdown().await;
     }
 }
