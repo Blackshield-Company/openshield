@@ -17,11 +17,74 @@ pub fn merge_preserving(existing: &str, fresh: &str) -> Option<String> {
     let mut old: DocumentMut = existing.parse().ok()?;
     let new: DocumentMut = fresh.parse().ok()?;
     merge_table(old.as_table_mut(), new.as_table());
+    renumber_positions(old.as_table_mut());
     let merged = old.to_string();
 
     let want: toml::Value = toml::from_str(fresh).ok()?;
     let got: toml::Value = toml::from_str(&merged).ok()?;
     toml_eq(&want, &got).then_some(merged)
+}
+
+/// toml_edit prints tables sorted by position. Inserted tables have none, so
+/// give every table a unique position: existing tables keep their relative
+/// order, and a table without one lands right after the table before it in
+/// the tree (its parent or previous sibling), never between unrelated ones.
+fn renumber_positions(root: &mut Table) {
+    fn collect(table: &Table, out: &mut Vec<Option<usize>>) {
+        for (_, item) in table.iter() {
+            match item {
+                Item::Table(t) => {
+                    out.push(t.position());
+                    collect(t, out);
+                }
+                Item::ArrayOfTables(a) => {
+                    for t in a.iter() {
+                        out.push(t.position());
+                        collect(t, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn assign(table: &mut Table, ranks: &mut std::vec::IntoIter<usize>) {
+        for (_, item) in table.iter_mut() {
+            match item {
+                Item::Table(t) => {
+                    if let Some(r) = ranks.next() {
+                        t.set_position(r);
+                    }
+                    assign(t, ranks);
+                }
+                Item::ArrayOfTables(a) => {
+                    for t in a.iter_mut() {
+                        if let Some(r) = ranks.next() {
+                            t.set_position(r);
+                        }
+                        assign(t, ranks);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut found = Vec::new();
+    collect(root, &mut found);
+    let mut inherited = 0usize;
+    let mut keys: Vec<(usize, usize)> = Vec::with_capacity(found.len());
+    for (i, pos) in found.iter().enumerate() {
+        if let Some(p) = pos {
+            inherited = *p;
+        }
+        keys.push((inherited, i));
+    }
+    let mut order: Vec<usize> = (0..keys.len()).collect();
+    order.sort_by_key(|&i| keys[i]);
+    let mut rank = vec![0usize; keys.len()];
+    for (r, i) in order.into_iter().enumerate() {
+        rank[i] = r;
+    }
+    assign(root, &mut rank.into_iter());
 }
 
 fn merge_table(old: &mut Table, new: &Table) {
@@ -34,10 +97,18 @@ fn merge_table(old: &mut Table, new: &Table) {
         old.remove(&key);
     }
     for (key, new_item) in new.iter() {
+        // A value that became a table (e.g. `servers = []` gaining an
+        // entry) is replaced whole, with a clean header key.
+        let retyped = old
+            .get(key)
+            .is_some_and(|o| matches!(kinds(o, new_item), Kind::Other));
+        if retyped {
+            old.remove(key);
+        }
         match old.get_mut(key) {
             Some(old_item) => merge_item(old_item, new_item),
             None => {
-                old.insert(key, new_item.clone());
+                insert_clean(old, key, without_positions(new_item));
             }
         }
     }
@@ -100,17 +171,55 @@ fn merge_array_of_tables(old: &mut ArrayOfTables, new: &ArrayOfTables) {
                 && pool[i].as_ref().is_some_and(|t| name_of(t).is_none()))
             .then_some(i),
         };
-        let mut table = match pick.and_then(|p| pool[p].take()) {
+        let table = match pick.and_then(|p| pool[p].take()) {
             Some(mut existing) => {
                 merge_table(&mut existing, new_table);
                 existing
             }
-            None => new_table.clone(),
+            None => table_without_positions(new_table),
         };
-        // Cloned tables carry positions from another document; let the
-        // encoder place them after their neighbours.
-        table.set_implicit(false);
         old.push(table);
+    }
+}
+
+/// Copy of an item from the fresh document with every table position
+/// cleared. toml_edit prints tables sorted by position, and positions from
+/// another document would slot an inserted entry's nested tables between a
+/// neighbour's; a table without one is printed right after the table
+/// before it in the tree, i.e. next to its own parent.
+fn without_positions(item: &Item) -> Item {
+    match item {
+        Item::Table(t) => Item::Table(table_without_positions(t)),
+        Item::ArrayOfTables(a) => {
+            let mut out = ArrayOfTables::new();
+            for t in a.iter() {
+                out.push(table_without_positions(t));
+            }
+            Item::ArrayOfTables(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn table_without_positions(table: &Table) -> Table {
+    let mut out = Table::new();
+    *out.decor_mut() = table.decor().clone();
+    out.set_implicit(table.is_implicit());
+    out.set_dotted(table.is_dotted());
+    for (key, value) in table.iter() {
+        insert_clean(&mut out, key, without_positions(value));
+    }
+    out
+}
+
+/// Insert an item; keys of table headers must not carry the trailing space
+/// toml_edit gives a default key (it would print as `[[a.b ]]`).
+fn insert_clean(table: &mut Table, key: &str, item: Item) {
+    if matches!(item, Item::Table(_) | Item::ArrayOfTables(_)) {
+        let key = toml_edit::Key::new(key).with_leaf_decor(toml_edit::Decor::new("", ""));
+        table.insert_formatted(&key, item);
+    } else {
+        table.insert(key, item);
     }
 }
 
@@ -329,6 +438,101 @@ enabled = true
         assert!(out.contains("# my favourite"));
     }
 
+    /// The real thing: a full default config written by the app, annotated
+    /// by a user, then rewritten after a change.
+    #[test]
+    fn full_default_config_keeps_comments_after_a_change() {
+        let mut config = crate::config::Config {
+            user_name: "synth".into(),
+            ..Default::default()
+        };
+        let fresh = config.to_toml_for_disk().unwrap();
+        let annotated = format!("# my header\n{fresh}").replace(
+            "user_name = \"synth\"\n",
+            "user_name = \"synth\"   # trailing\n",
+        );
+        assert!(annotated.contains("# trailing"));
+
+        config.tools_disabled = vec!["terminal".into()];
+        config.gateway.mcp.enabled = true;
+        let next = config.to_toml_for_disk().unwrap();
+        let merged =
+            merge_preserving(&annotated, &next).expect("merge must succeed on a real config");
+        assert!(merged.contains("# my header"), "{merged}");
+        assert!(
+            merged.contains("user_name = \"synth\"   # trailing"),
+            "{merged}"
+        );
+        let back: crate::config::Config = toml::from_str(&merged).unwrap();
+        assert_eq!(back.tools_disabled, vec!["terminal".to_string()]);
+        assert!(back.gateway.mcp.enabled);
+    }
+
+    /// Servers carry nested tables (transport.stdio, .env); inserted ones
+    /// must land after their own header, not between a neighbour's tables.
+    #[test]
+    fn nested_tables_of_inserted_array_entries_stay_with_their_entry() {
+        use crate::gateway::{McpServerConfig, McpTransport};
+        use std::collections::HashMap;
+        let server = |name: &str, env: &[(&str, &str)]| McpServerConfig {
+            name: name.into(),
+            enabled: true,
+            transport: McpTransport::Stdio {
+                command: format!("run-{name}"),
+                args: vec![],
+                env: env
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect::<HashMap<_, _>>(),
+            },
+        };
+        let mut config = crate::config::Config::default();
+        config.gateway.mcp.enabled = true;
+        config.gateway.mcp.servers =
+            vec![server("one", &[("A", "1")]), server("two", &[("B", "2")])];
+        let mut disk = format!("# header\n{}", config.to_toml_for_disk().unwrap()).replace(
+            "[[gateway.mcp.servers]]\nname = \"two\"",
+            "# the second one\n[[gateway.mcp.servers]]\nname = \"two\"",
+        );
+        assert!(disk.contains("# the second one"));
+
+        // Add two, remove one, edit one — each step rewritten from the last.
+        let steps: Vec<Vec<McpServerConfig>> = vec![
+            vec![
+                server("one", &[("A", "1")]),
+                server("two", &[("B", "2")]),
+                server("three", &[]),
+            ],
+            vec![
+                server("one", &[("A", "1")]),
+                server("two", &[("B", "2")]),
+                server("three", &[]),
+                server("four", &[("C", "3"), ("D", "4")]),
+            ],
+            vec![
+                server("one", &[("A", "1")]),
+                server("three", &[]),
+                server("four", &[("C", "3"), ("D", "4")]),
+            ],
+            vec![
+                server("one", &[("A", "changed")]),
+                server("three", &[]),
+                server("four", &[("C", "3")]),
+            ],
+        ];
+        for servers in steps {
+            config.gateway.mcp.servers = servers;
+            let fresh = config.to_toml_for_disk().unwrap();
+            disk = merge_preserving(&disk, &fresh).expect("merge must stay semantically identical");
+            assert!(disk.starts_with("# header"), "{disk}");
+            let back: crate::config::Config = toml::from_str(&disk).unwrap();
+            assert_eq!(
+                back.gateway.mcp.servers.len(),
+                config.gateway.mcp.servers.len()
+            );
+        }
+    }
+
     #[test]
     fn unparseable_existing_file_returns_none() {
         assert!(merge_preserving("this is = = not toml", "a = 1").is_none());
@@ -338,5 +542,37 @@ enabled = true
     fn integer_and_float_compare_equal() {
         assert!(toml_eq(&toml::Value::Integer(5), &toml::Value::Float(5.0)));
         assert!(!toml_eq(&toml::Value::Integer(5), &toml::Value::Float(5.5)));
+    }
+
+    #[test]
+    fn first_server_added_to_a_config_without_any() {
+        use crate::gateway::{McpServerConfig, McpTransport};
+        use std::collections::HashMap;
+        let mut config = crate::config::Config::default();
+        config.gateway.mcp.enabled = true;
+        let disk = format!("# header\n{}", config.to_toml_for_disk().unwrap());
+        config.gateway.mcp.servers = vec![McpServerConfig {
+            name: "fake".into(),
+            enabled: true,
+            transport: McpTransport::Stdio {
+                command: "python3".into(),
+                args: vec!["x.py".into()],
+                env: HashMap::from([("A".to_string(), "1".to_string())]),
+            },
+        }];
+        let fresh = config.to_toml_for_disk().unwrap();
+        let out = merge_preserving(&disk, &fresh).expect("merges");
+        assert!(out.starts_with("# header"));
+        assert!(out.contains("[[gateway.mcp.servers]]"), "{out}");
+        let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("missing {s}"));
+        let server = at("[[gateway.mcp.servers]]");
+        let stdio = at("[gateway.mcp.servers.transport.stdio]");
+        let env = at("[gateway.mcp.servers.transport.stdio.env]");
+        let next = out[server..]
+            .match_indices("\n[")
+            .map(|(i, _)| server + i + 1)
+            .find(|i| !out[*i..].starts_with("[gateway.mcp.servers"))
+            .unwrap_or(out.len());
+        assert!(server < stdio && stdio < env && env < next, "{out}");
     }
 }

@@ -574,7 +574,13 @@ impl Config {
     pub fn to_toml_preserving(&self, path: &std::path::Path) -> Result<String> {
         let fresh = self.to_toml_for_disk()?;
         Ok(match std::fs::read_to_string(path) {
-            Ok(existing) => preserve::merge_preserving(&existing, &fresh).unwrap_or(fresh),
+            Ok(existing) => preserve::merge_preserving(&existing, &fresh).unwrap_or_else(|| {
+                tracing::warn!(
+                    "{}: could not merge into the existing file; rewriting it without comments",
+                    path.display()
+                );
+                fresh
+            }),
             Err(_) => fresh,
         })
     }
