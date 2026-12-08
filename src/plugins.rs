@@ -363,10 +363,21 @@ mod tests {
     fn registered_plugin_runs_its_script_with_args_on_stdin() {
         let dir = std::env::temp_dir().join(format!("openshield-plugin-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("shout.sh");
+        // Python, not bash: on Windows CI `bash` is the WSL launcher, which
+        // fails when no distribution is installed.
+        let python = ["python3", "python"]
+            .into_iter()
+            .find(|p| {
+                std::process::Command::new(p)
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            })
+            .expect("python3 or python is needed for this test");
+        let script = dir.join("shout.py");
         std::fs::write(
             &script,
-            "#!/bin/bash\n# desc: shout it\nread -r a\necho \"got:$a\"\n",
+            "# desc: shout it\nimport sys\na = sys.stdin.readline().strip()\nprint(\"got:\" + a)\n",
         )
         .unwrap();
         let mut registry = PluginRegistry::new();
@@ -376,7 +387,7 @@ mod tests {
                 name: "shout".into(),
                 description: "shout it".into(),
                 path: script,
-                interpreter: Some("bash".into()),
+                interpreter: Some(python.to_string()),
             },
         );
         let tools = registry.tools_to_register();
