@@ -328,6 +328,16 @@ pub fn get_openai_tool_definitions() -> Vec<crate::providers::ToolDefinition> {
                         "content": {
                             "type": "string",
                             "description": "Content to write (for write operation)"
+                        },
+                        "offset": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": "Zero-based first line for read/cat pagination"
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "Maximum lines to return for read/cat pagination (default 100)"
                         }
                     },
                     "required": ["operation", "path"]
@@ -1011,10 +1021,28 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
         "terminal" => get_str("command"),
         "fs" => {
             if let (Some(operation), Some(path)) = (get_str("operation"), get_str("path")) {
+                let offset = get_str("offset");
+                let limit = get_str("limit");
+                let operation = if operation == "read" && (offset.is_some() || limit.is_some()) {
+                    "cat".to_string()
+                } else {
+                    operation
+                };
                 let mut result = format!("{} {}", operation, path);
                 if let Some(content) = get_str("content") {
                     result.push(' ');
                     result.push_str(&content);
+                }
+                if let Some(offset) = offset {
+                    result.push(' ');
+                    result.push_str(&offset);
+                    if let Some(limit) = limit {
+                        result.push(' ');
+                        result.push_str(&limit);
+                    }
+                } else if let Some(limit) = limit {
+                    result.push_str(" 0 ");
+                    result.push_str(&limit);
                 }
                 Some(result)
             } else {
@@ -1513,6 +1541,8 @@ pub fn tool_output_indicates_failure(output: &str) -> bool {
         "String not found",
         "Failed to",
         "Tool execution failed",
+        "Command exited with status",
+        "Command terminated by signal",
         "Security denied",
         "Approval required",
         "Not a git repository",
@@ -1570,6 +1600,18 @@ mod normalize_tests {
     fn edit_plain_args_pass_through() {
         let args = "replace /tmp/demo.txt foo ||| bar";
         assert_eq!(normalize_tool_args("edit", args), args);
+    }
+
+    #[test]
+    fn fs_json_read_range_maps_to_cat() {
+        let args = r#"{"operation":"read","path":"/tmp/demo.txt","offset":90,"limit":140}"#;
+        assert_eq!(normalize_tool_args("fs", args), "cat /tmp/demo.txt 90 140");
+    }
+
+    #[test]
+    fn fs_json_cat_limit_defaults_offset_to_zero() {
+        let args = r#"{"operation":"cat","path":"/tmp/demo.txt","limit":25}"#;
+        assert_eq!(normalize_tool_args("fs", args), "cat /tmp/demo.txt 0 25");
     }
 
     #[test]

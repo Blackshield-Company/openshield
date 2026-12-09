@@ -80,9 +80,9 @@ will differ.
 
 | first request | before | after | reduction |
 | --- | ---: | ---: | ---: |
-| Complete JSON body | 18,304 bytes (~4,576 tokens) | 3,098 bytes (~775 tokens) | 83.1% |
-| System prompt content | 1,703 bytes | 395 bytes | 76.8% |
-| Tool schema JSON | 16,365 bytes | 2,511 bytes | 84.7% |
+| Complete JSON body | 18,304 bytes (~4,576 tokens) | 4,047 bytes (~1,012 tokens) | 77.9% |
+| System prompt content | 1,703 bytes | 1,118 bytes | 34.4% |
+| Tool schema JSON | 16,365 bytes | 2,730 bytes | 83.3% |
 
 Headless coding runs now use a concise static system prompt, honor
 `tools_enabled` when constructing model schemas, and do not inject global

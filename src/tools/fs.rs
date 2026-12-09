@@ -64,12 +64,11 @@ fn cmd_read(path_str: &str) -> Result<String> {
             .with_context(|| format!("Failed to read {}", path.display()))?;
         let truncated: String = content.chars().take(MAX_SIZE as usize).collect();
         return Ok(format!(
-            "{}\n\n[WARNING: File is {} ({} bytes). Truncated to first {} chars. Use `fs cat {} <offset> <limit>` for pagination.]",
-            truncated,
+            "[WARNING: File is {} ({} bytes). Showing a prefix. Use `fs cat {} 0 100` to paginate by line.]\n\n{}",
             format_size(metadata.len()),
             metadata.len(),
-            MAX_SIZE,
-            path_str
+            path_str,
+            truncated
         ));
     }
 
@@ -454,6 +453,26 @@ mod tests {
         assert!(result.contains("line 6"));
         assert!(result.contains("line 10"));
         assert!(!result.contains("line 5"));
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn test_fs_json_read_range() {
+        let dir = temp_dir();
+        let path = format!("{}/test_range.txt", dir);
+        fs::write(&path, "line 1\nline 2\nline 3\nline 4").unwrap();
+        let args = format!(
+            "{{\"operation\":\"read\",\"path\":\"{}\",\"offset\":1,\"limit\":2}}",
+            path
+        );
+
+        let result = crate::tools::execute_tool("fs", &args).unwrap().unwrap();
+
+        assert!(result.contains("line 2"));
+        assert!(result.contains("line 3"));
+        assert!(!result.contains("line 1"));
+        assert!(!result.contains("line 4"));
+        assert!(result.contains("lines 1-3 of 4"));
         cleanup(&dir);
     }
 

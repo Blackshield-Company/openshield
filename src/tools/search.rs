@@ -3,6 +3,8 @@ use anyhow::{Context, Result};
 use regex::RegexBuilder;
 use std::process::Command;
 
+const MAX_SEARCH_OUTPUT_BYTES: usize = 24 * 1024;
+
 pub struct SearchTool;
 
 impl Tool for SearchTool {
@@ -64,7 +66,9 @@ impl Tool for SearchTool {
         cmd.arg("--line-number")
             .arg("--with-filename")
             .arg("--color=never")
-            .arg("--max-count=50");
+            .arg("--max-count=50")
+            .arg("--max-columns=500")
+            .arg("--max-columns-preview");
 
         if ignore_case {
             cmd.arg("--ignore-case");
@@ -76,7 +80,7 @@ impl Tool for SearchTool {
 
         cmd.arg(&pattern).arg(path);
 
-        let output = match cmd.output() {
+        let output = match crate::process::output(&mut cmd, None) {
             Ok(o) => o,
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::NotFound {
@@ -102,6 +106,14 @@ impl Tool for SearchTool {
 
         if result.trim().is_empty() {
             result = format!("No matches found for '{}' in {}", pattern, path);
+        }
+        if result.len() > MAX_SEARCH_OUTPUT_BYTES {
+            result = format!(
+                "{}\n\n[Search output truncated to {} of {} bytes; narrow the path or pattern for more results]",
+                crate::utils::truncate_str(&result, MAX_SEARCH_OUTPUT_BYTES),
+                MAX_SEARCH_OUTPUT_BYTES,
+                result.len()
+            );
         }
 
         Ok(result)
@@ -131,13 +143,17 @@ impl Tool for GrepTool {
     }
 
     fn execute(&self, args: &str) -> Result<String> {
-        let parts: Vec<&str> = args.splitn(2, ' ').collect();
-        if parts.len() < 2 {
+        let Some((pattern, path)) = args.rsplit_once(' ') else {
+            return Ok("Usage: grep <pattern> <path>".to_string());
+        };
+        let pattern = pattern.trim();
+        let path = path.trim();
+        if pattern.is_empty() || path.is_empty() {
             return Ok("Usage: grep <pattern> <path>".to_string());
         }
-
-        let pattern = parts[0];
-        let path = parts[1];
+        if !std::path::Path::new(path).exists() {
+            anyhow::bail!("Search path does not exist: {}", path);
+        }
 
         let regex = RegexBuilder::new(pattern)
             .case_insensitive(true)
@@ -174,7 +190,14 @@ impl Tool for GrepTool {
         if results.is_empty() {
             Ok(format!("No matches found for '{}' in {}", pattern, path))
         } else {
-            Ok(results.join("\n"))
+            let limited = results.len() == 100;
+            let mut output = results.join("\n");
+            if limited {
+                output.push_str(
+                    "\n[Match limit of 100 reached; additional matches were omitted. Narrow the path or pattern.]",
+                );
+            }
+            Ok(output)
         }
     }
 }
@@ -216,6 +239,27 @@ mod tests {
 
         assert!(result.contains("Hello world"));
         cleanup(&dir);
+    }
+
+    #[test]
+    fn test_grep_tool_preserves_multi_word_pattern() {
+        let dir = temp_dir();
+        fs::write(format!("{}/test.txt", dir), "class Pow:\nclass Other:\n").unwrap();
+
+        let tool = GrepTool;
+        let result = tool.execute(&format!("class Pow {}", dir)).unwrap();
+
+        assert!(result.contains("class Pow"));
+        assert!(!result.contains("class Other"));
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn test_grep_tool_reports_missing_path() {
+        let tool = GrepTool;
+        let result = tool.execute("class Pow /path/that/does/not/exist");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("does not exist"));
     }
 
     #[test]
