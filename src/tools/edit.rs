@@ -26,8 +26,8 @@ fn backup_root() -> Result<PathBuf> {
     if let Some(root) = TEST_BACKUP_ROOT.with(|root| root.borrow().clone()) {
         return Ok(root);
     }
-    dirs::data_dir()
-        .map(|dir| dir.join("openshield").join("edit-backups").join("v1"))
+    crate::paths::data_dir()
+        .map(|dir| dir.join("edit-backups").join("v1"))
         .context("No OpenShield data directory is available for edit backups")
 }
 

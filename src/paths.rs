@@ -241,6 +241,8 @@ fn data_entry_names(dir: &Path) -> Vec<String> {
         "openshield.log".to_string(),
         "cronjobs".to_string(),
         "memories".to_string(),
+        "edit-backups".to_string(),
+        "inbox".to_string(),
     ];
     let Ok(entries) = std::fs::read_dir(dir) else {
         return names;
