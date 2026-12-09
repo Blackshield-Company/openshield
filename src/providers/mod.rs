@@ -1596,6 +1596,11 @@ impl Provider {
         Ok((rx, metrics))
     }
 
+    /// Open a realtime stream and treat it as stalled only after
+    /// `stall_timeout` of INACTIVITY: the timer restarts whenever a non-empty
+    /// content, reasoning or tool-call chunk arrives. Keep-alive frames and empty
+    /// deltas do not restart it, so a slow but live reasoning stream is never cut
+    /// while a silent connection still is. `None` disables the watchdog.
     pub async fn chat_stream_realtime_with_stall_timeout(
         &self,
         request: ChatRequest,
@@ -1603,6 +1608,53 @@ impl Provider {
     ) -> Result<(
         tokio::sync::mpsc::UnboundedReceiver<StreamChunk>,
         StreamMetrics,
+    )> {
+        let (mut raw_rx, metrics, producer) = self.chat_stream_realtime_unwatched(request).await?;
+        let Some(timeout) = stall_timeout else {
+            return Ok((raw_rx, metrics));
+        };
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<StreamChunk>();
+        tokio::spawn(async move {
+            let mut last_progress = tokio::time::Instant::now();
+            loop {
+                let remaining = timeout.saturating_sub(tokio::time::Instant::now() - last_progress);
+                let next = match tokio::time::timeout(remaining, raw_rx.recv()).await {
+                    Ok(next) => next,
+                    Err(_) => {
+                        if let Some(handle) = &producer {
+                            handle.abort();
+                        }
+                        let _ = tx.send(StreamChunk::Stalled(StreamStall { timeout }));
+                        return;
+                    }
+                };
+                let Some(chunk) = next else { return };
+                let progress = match &chunk {
+                    StreamChunk::Content(text) | StreamChunk::Reasoning(text) => !text.is_empty(),
+                    StreamChunk::ToolCall { .. } => true,
+                    _ => false,
+                };
+                if progress {
+                    last_progress = tokio::time::Instant::now();
+                }
+                if tx.send(chunk).is_err() {
+                    if let Some(handle) = &producer {
+                        handle.abort();
+                    }
+                    return;
+                }
+            }
+        });
+        Ok((rx, metrics))
+    }
+
+    async fn chat_stream_realtime_unwatched(
+        &self,
+        request: ChatRequest,
+    ) -> Result<(
+        tokio::sync::mpsc::UnboundedReceiver<StreamChunk>,
+        StreamMetrics,
+        Option<tokio::task::JoinHandle<()>>,
     )> {
         let _start_time = Instant::now();
         let messages_json = serde_json::to_string(&request.messages)
@@ -1630,6 +1682,7 @@ impl Provider {
                     tokens_generated: 0,
                     cached: true,
                 },
+                None,
             ));
         }
 
@@ -1705,7 +1758,7 @@ impl Provider {
 
         let model = request.model.clone();
         // Spawn the streaming work in a background task so the caller can start receiving immediately
-        tokio::spawn(async move {
+        let producer = tokio::spawn(async move {
             let mut stream = response.bytes_stream();
             let mut first_token_time: Option<Instant> = None;
             // Raw bytes, split on '\n' before decoding: a multi-byte UTF-8
@@ -1725,28 +1778,8 @@ impl Provider {
             // Accumulate tool call fragments across SSE chunks, keyed by index
             let mut pending_tool_calls: HashMap<u32, AccumulatedToolCall> = HashMap::new();
 
-            let stream_deadline = stall_timeout.map(|timeout| std::time::Instant::now() + timeout);
             loop {
-                let next = if let Some(deadline) = stream_deadline {
-                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                    if remaining.is_zero() {
-                        let _ = tx.send(StreamChunk::Stalled(StreamStall {
-                            timeout: stall_timeout.unwrap_or_default(),
-                        }));
-                        return;
-                    }
-                    match tokio::time::timeout(remaining, stream.next()).await {
-                        Ok(next) => next,
-                        Err(_) => {
-                            let _ = tx.send(StreamChunk::Stalled(StreamStall {
-                                timeout: stall_timeout.unwrap_or_default(),
-                            }));
-                            return;
-                        }
-                    }
-                } else {
-                    stream.next().await
-                };
+                let next = stream.next().await;
                 match next {
                     Some(Ok(c)) => buffer.extend_from_slice(&c),
                     Some(Err(e)) => {
@@ -2141,6 +2174,7 @@ impl Provider {
                 tokens_generated: 0,
                 cached: false,
             },
+            Some(producer),
         ))
     }
 
@@ -2315,12 +2349,88 @@ mod tests {
         (content, reasoning, tools, finishes)
     }
 
+    fn spawn_gapped_server(parts: Vec<Vec<u8>>, gap_ms: u64) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 65536];
+                let _ = stream.read(&mut buf);
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(head.as_bytes());
+                for part in &parts {
+                    let _ = stream.write_all(part);
+                    let _ = stream.flush();
+                    std::thread::sleep(std::time::Duration::from_millis(gap_ms));
+                }
+            }
+        });
+        format!("http://{}/v1", addr)
+    }
+
+    async fn drain_stall_stream(base: String, timeout: std::time::Duration) -> (String, bool) {
+        let provider = Provider::new_without_cache(
+            "test".to_string(),
+            base,
+            "test-key".to_string(),
+            ProviderKind::OpenAiCompatible,
+            HashMap::new(),
+        );
+        let (mut rx, _) = provider
+            .chat_stream_realtime_with_stall_timeout(test_request(), Some(timeout))
+            .await
+            .expect("stream starts");
+        let mut content = String::new();
+        let mut stalled = false;
+        while let Some(chunk) = rx.recv().await {
+            match chunk {
+                StreamChunk::Content(text) => content.push_str(&text),
+                StreamChunk::Stalled(_) => {
+                    stalled = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        (content, stalled)
+    }
+
+    #[tokio::test]
+    async fn live_stream_longer_than_the_stall_timeout_is_not_cut() {
+        // Total duration (about 700 ms) exceeds the 400 ms timeout, but a chunk
+        // arrives every 200 ms, so the inactivity timer keeps restarting.
+        let base = spawn_gapped_server(
+            sse(&[
+                r#"{"choices":[{"index":0,"delta":{"content":"a"}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"content":"b"}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"content":"c"}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"content":"d"},"finish_reason":"stop"}]}"#,
+            ]),
+            200,
+        );
+        let (content, stalled) =
+            drain_stall_stream(base, std::time::Duration::from_millis(400)).await;
+        assert!(!stalled, "a steadily progressing stream must not be cut");
+        assert_eq!(content, "abcd");
+    }
+
+    #[tokio::test]
+    async fn keepalives_without_content_do_not_reset_the_stall_timer() {
+        let mut parts = sse(&[r#"{"choices":[{"index":0,"delta":{"content":"x"}}]}"#]);
+        for _ in 0..14 {
+            parts.push(b": keep-alive\n\n".to_vec());
+        }
+        let base = spawn_gapped_server(parts, 100);
+        let (content, stalled) =
+            drain_stall_stream(base, std::time::Duration::from_millis(400)).await;
+        assert!(stalled, "a silent stream must be reported as stalled");
+        assert_eq!(content, "x");
+    }
+
     #[tokio::test]
     async fn typed_stall_is_not_content_or_a_successful_finish() {
-        let base = spawn_raw_server(
-            "text/event-stream",
-            sse(&[r#"{"choices":[{"index":0,"delta":{"content":"partial"}}]}"#]),
-        );
+        let base = spawn_gapped_server(vec![b": keep-alive\n\n".to_vec(); 20], 100);
         let provider = Provider::new_without_cache(
             "test".to_string(),
             base,
@@ -2331,7 +2441,7 @@ mod tests {
         let (mut rx, _) = provider
             .chat_stream_realtime_with_stall_timeout(
                 test_request(),
-                Some(std::time::Duration::ZERO),
+                Some(std::time::Duration::from_millis(300)),
             )
             .await
             .expect("stream starts");

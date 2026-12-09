@@ -131,7 +131,7 @@ edit-error improvements are preventive rather than a measured call reduction.
 
 ## Headless stalled-stream retries
 
-A provider response that reaches the stream deadline is a typed stall, not
+A provider response that goes silent for the stall timeout is a typed stall, not
 assistant text. Headless mode retries only that chat request, with identical
 messages and tool schemas. It makes three attempts total by default: two retries
 with exponential delays of 2 and 4 seconds, up to 250 ms of jitter, an 8-second
@@ -145,9 +145,11 @@ headless_stream_stall_timeout_secs = 120
 ```
 
 `headless_stream_stall_retries = 0` allows one attempt with no retry.
-`headless_stream_stall_timeout_secs = 0` disables the provider stream deadline;
-the run's `--timeout` still applies. The deadline preserves the existing provider
-behavior and is not reset by keepalive chunks. The CLI override is
+`headless_stream_stall_timeout_secs = 0` disables the stall watchdog; the run's
+`--timeout` still applies. The timeout measures inactivity: it restarts whenever a
+non-empty content, reasoning or tool-call chunk arrives, and keep-alive frames or
+empty deltas do not restart it, so a slow but live stream is not cut. The CLI
+override is
 `openshield headless --stream-stall-retries N`.
 
 Output, reasoning, and tool-call chunks from a stalled attempt are discarded.
