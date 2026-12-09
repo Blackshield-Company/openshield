@@ -79,6 +79,85 @@ fn undo_last_edit_from(store: &BackupStore) -> Result<String> {
     Ok(format!("Undo successful: restored {}", original.display()))
 }
 
+fn normalized_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+fn replacement_miss(path: &str, content: &str, old: &str, kind: &str) -> String {
+    let mut message = format!(
+        "{kind} not found in {path}. Exact text, whitespace, and newlines are required; no edit was made."
+    );
+    let old_lines = normalized_lines(old);
+    let content_lines = normalized_lines(content);
+    let raw_lines: Vec<&str> = content.lines().collect();
+    let mut candidate = None;
+    let mut whitespace_only = false;
+    if !old_lines.is_empty() && old_lines.iter().any(|line| !line.is_empty()) {
+        for start in 0..=content_lines.len().saturating_sub(old_lines.len()) {
+            if content_lines.get(start..start + old_lines.len()) == Some(old_lines.as_slice()) {
+                candidate = Some(start);
+                whitespace_only = true;
+                break;
+            }
+        }
+        if candidate.is_none()
+            && let Some(token) = old
+                .split_whitespace()
+                .filter(|token| token.len() >= 3)
+                .max_by_key(|token| token.len())
+        {
+            candidate = raw_lines.iter().position(|line| line.contains(token));
+        }
+    }
+    if let Some(start) = candidate {
+        let context_start = start.saturating_sub(1);
+        let context_end = (start + old_lines.len().max(1) + 1).min(raw_lines.len());
+        if whitespace_only {
+            message.push_str(" The numbered lines differ only in whitespace:");
+        } else {
+            message.push_str(" Closest numbered context:");
+        }
+        for (index, line) in raw_lines
+            .iter()
+            .enumerate()
+            .take(context_end)
+            .skip(context_start)
+        {
+            message.push_str(&format!("\n{:6} | {}", index + 1, line));
+        }
+        message.push_str(&format!(
+            "\nRetry with exact old_string; inspect with: fs cat {path} {context_start} {}",
+            context_end - context_start
+        ));
+    } else {
+        message.push_str(&format!(
+            " Inspect a narrow numbered range with: fs cat {path} 0 {}",
+            super::fs::DEFAULT_READ_LIMIT
+        ));
+    }
+    message
+}
+
+fn replacement_match_error(path: &str, content: &str, old: &str, kind: &str) -> Option<String> {
+    if old.is_empty() {
+        return Some("old_string must not be empty; no edit was made.".to_string());
+    }
+    let mut matches = content.match_indices(old);
+    let Some((first, _)) = matches.next() else {
+        return Some(replacement_miss(path, content, old, kind));
+    };
+    let count = 1 + matches.count();
+    if count > 1 {
+        let line = content[..first].lines().count() + 1;
+        return Some(format!(
+            "{kind} matched {count} locations in {path} (first at line {line}); include more surrounding context so old_string is unique. No edit was made."
+        ));
+    }
+    None
+}
+
 pub struct EditTool;
 
 impl Tool for EditTool {
@@ -87,11 +166,13 @@ impl Tool for EditTool {
     }
 
     fn description(&self) -> &str {
-        "Multi-file editing: read, write, replace, patch, diff, rewrite, lines. \
-         Usage: edit <read|write|replace|patch|diff|rewrite|lines> <path> [args]"
+        "Edit files with exact replacements or patches. Use fs for numbered file reads."
     }
 
     fn execute(&self, args: &str) -> Result<String> {
+        if args.trim_start().starts_with('{') {
+            return Ok("Invalid edit arguments: provide operation and file; write requires new_string, while replace/patch require old_string and new_string. Use fs for reads.".to_string());
+        }
         let parts: Vec<&str> = args.splitn(2, ' ').collect();
         if parts.len() < 2 {
             return Ok(self.usage());
@@ -114,18 +195,20 @@ impl Tool for EditTool {
 }
 
 impl EditTool {
-    fn read_file(&self, path: &str) -> Result<String> {
-        let content =
-            fs::read_to_string(path).with_context(|| format!("Failed to read {}", path))?;
-
-        // Add line numbers for easier reference
-        let numbered: Vec<String> = content
-            .lines()
-            .enumerate()
-            .map(|(i, line)| format!("{:4}| {}", i + 1, line))
-            .collect();
-
-        Ok(numbered.join("\n"))
+    fn read_file(&self, args: &str) -> Result<String> {
+        let tokens: Vec<&str> = args.split_whitespace().collect();
+        let Some(path) = tokens.first() else {
+            return Ok("Usage: edit read <path> [offset] [limit]".to_string());
+        };
+        let offset = tokens
+            .get(1)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let limit = tokens
+            .get(2)
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(super::fs::DEFAULT_READ_LIMIT);
+        super::fs::read_file_window(path, offset, limit)
     }
 
     fn write_file(&self, args: &str) -> Result<String> {
@@ -178,11 +261,8 @@ impl EditTool {
         let content =
             fs::read_to_string(path).with_context(|| format!("Failed to read {}", path))?;
 
-        if !content.contains(old_str) {
-            return Ok(format!(
-                "String not found in {}. Use 'edit read' to see exact content.",
-                path
-            ));
+        if let Some(error) = replacement_match_error(path, &content, old_str, "String") {
+            return Ok(error);
         }
 
         backup_before_edit(Path::new(path))?;
@@ -217,11 +297,8 @@ impl EditTool {
         let content =
             fs::read_to_string(path).with_context(|| format!("Failed to read {}", path))?;
 
-        if !content.contains(old_lines) {
-            return Ok(format!(
-                "Patch context not found in {}. Content may have changed.",
-                path
-            ));
+        if let Some(error) = replacement_match_error(path, &content, old_lines, "Patch context") {
+            return Ok(error);
         }
 
         backup_before_edit(Path::new(path))?;
@@ -446,7 +523,7 @@ impl EditTool {
 
     fn usage(&self) -> String {
         "Edit tool usage:\n\
-         edit read <path>                              - Read file with line numbers\n\
+         edit read <path> [offset] [limit]             - Legacy numbered read; prefer fs\n\
          edit write <path> <content>                   - Write file (creates dirs)\n\
          edit replace <path> <old> ||| <new>           - Replace first occurrence\n\
          edit patch <path> <old> ||| <new>             - Multi-line patch\n\
@@ -504,6 +581,42 @@ mod tests {
         assert!(result.contains("line1"));
         assert!(result.contains("line2"));
         assert!(result.contains("line3"));
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn replace_miss_returns_numbered_whitespace_context_without_editing() {
+        let dir = temp_dir();
+        let path = format!("{}/test_replace_context.txt", dir);
+        let original = "fn main() {\n    println!(\"x\");\n}";
+        fs::write(&path, original).unwrap();
+        let old = "fn main() {\n  println!(\"x\");\n}";
+
+        let result = EditTool
+            .execute(&format!("replace {path} {old} ||| fn main() {{}}\n"))
+            .unwrap();
+        assert!(result.contains("differ only in whitespace"), "{result}");
+        assert!(result.contains("2 |     println!"), "{result}");
+        assert!(result.contains("fs cat"), "{result}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(snapshot_files(&Path::new(&dir).join("state")).is_empty());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn ambiguous_replace_requires_unique_context_without_editing() {
+        let dir = temp_dir();
+        let path = format!("{}/test_ambiguous_replace.txt", dir);
+        let original = "let value = 1;\nlet value = 1;";
+        fs::write(&path, original).unwrap();
+
+        let result = EditTool
+            .execute(&format!("replace {path} let value = 1; ||| let value = 2;"))
+            .unwrap();
+        assert!(result.contains("matched 2 locations"), "{result}");
+        assert!(result.contains("unique"), "{result}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(snapshot_files(&Path::new(&dir).join("state")).is_empty());
         cleanup(&dir);
     }
 

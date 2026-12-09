@@ -80,9 +80,9 @@ will differ.
 
 | first request | before | after | reduction |
 | --- | ---: | ---: | ---: |
-| Complete JSON body | 18,304 bytes (~4,576 tokens) | 4,047 bytes (~1,012 tokens) | 77.9% |
-| System prompt content | 1,703 bytes | 1,118 bytes | 34.4% |
-| Tool schema JSON | 16,365 bytes | 2,730 bytes | 83.3% |
+| Complete JSON body | 18,304 bytes (~4,576 tokens) | 4,390 bytes (~1,098 tokens) | 76.0% |
+| System prompt content | 1,703 bytes | 1,352 bytes | 20.6% |
+| Tool schema JSON | 16,365 bytes | 2,838 bytes | 82.7% |
 
 Headless coding runs now use a concise static system prompt, honor
 `tools_enabled` when constructing model schemas, and do not inject global
@@ -96,7 +96,38 @@ not re-executed for an after measurement.
 
 Model-bound tool output remains capped. Command, test, and search results keep
 both the beginning and end when truncated so final diagnostics survive, while
-file-oriented results retain their prefix.
+file-oriented results retain their prefix. The offline request-size regression
+also checks that the complete first request remains below 6,000 bytes.
+
+## Tool-call efficiency
+
+The saved full-v2 transcripts showed that broad searches, prefix-truncated
+whole-file reads, pagination, guessed paths, and malformed Git arguments caused
+avoidable recovery calls. In the six highest-ratio tasks reviewed, OpenShield
+made 346 calls versus OpenCode's 130; 157 were searches and 80 were filesystem
+calls. Later OpenShield tool-call arguments were often absent from those old
+transcripts, so duplicate outputs are evidence of waste but not proof of an
+identical call. Headless now records call arguments on every tool round.
+
+`fs read` and `fs cat` use the same numbered 250-line default window (1,000-line
+maximum), with an inclusive displayed range and the next offset in the header.
+Small files are returned whole with line numbers. Legacy `edit read` uses the
+same window, while the model-facing edit schema directs reads to `fs`. Search
+schemas expose path, file type, and case options; structured multi-word queries
+no longer depend on guessing that the last word is a path. Missing paths and
+ripgrep failures are errors rather than successful empty results. Edit misses
+return bounded numbered context and ambiguous replacements are refused. Git
+flags and quoted paths are separate process arguments, with shell operators
+rejected in favor of `terminal`.
+
+The headless prompt asks for relative paths, batched independent investigation,
+targeted ranges, reuse of unchanged results, and one targeted post-edit test.
+These changes have not been benchmarked. Mechanical replay examples only: a
+250-line file now needs one default read instead of three 100-line reads, and
+one saved SymPy run had two redundant 32,828-byte copies of a whole-file result
+whose prefix omitted the target line. Four saved Git argument failures produced
+6,646 bytes of usage output. No saved full-v2 edit failures were found, so the
+edit-error improvements are preventive rather than a measured call reduction.
 
 ## Headless stalled-stream retries
 

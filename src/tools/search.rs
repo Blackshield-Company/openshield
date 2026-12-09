@@ -13,54 +13,73 @@ impl Tool for SearchTool {
     }
 
     fn description(&self) -> &str {
-        "Search codebase with ripgrep. Usage: search <pattern> [path] [--ext rust]"
+        "Regex search with line numbers. Narrow by relative path and file type."
     }
 
     fn execute(&self, args: &str) -> Result<String> {
         let parts: Vec<&str> = args.split_whitespace().collect();
         if parts.is_empty() {
-            return Ok("Usage: search <pattern> [path] [--ext <ext>]".to_string());
+            return Ok(
+                "Usage: search [--path <path>] [--ext <type>] [--ignore-case] -- <pattern>"
+                    .to_string(),
+            );
         }
 
         let mut pattern_parts: Vec<&str> = Vec::new();
-        let mut path = ".";
+        let mut path: Option<&str> = None;
         let mut ext: Option<&str> = None;
         let mut ignore_case = false;
-        let mut skip_next = false;
-
-        for (i, part) in parts.iter().enumerate() {
-            if skip_next {
-                skip_next = false;
-                continue;
-            }
-            match *part {
+        let mut explicit_pattern = false;
+        let mut index = 0;
+        while index < parts.len() {
+            match parts[index] {
                 "--ext" | "-e" => {
-                    if i + 1 < parts.len() {
-                        ext = Some(parts[i + 1]);
-                    }
-                    skip_next = true;
+                    index += 1;
+                    let Some(value) = parts.get(index) else {
+                        return Ok("Missing file type after --ext.".to_string());
+                    };
+                    ext = Some(value);
                 }
-                "--ignore-case" | "-i" => {
-                    ignore_case = true;
+                "--path" => {
+                    index += 1;
+                    let Some(value) = parts.get(index) else {
+                        return Ok("Missing search path after --path.".to_string());
+                    };
+                    path = Some(value);
                 }
-                _ => {
-                    if !part.starts_with('-') {
-                        pattern_parts.push(part);
-                    }
+                "--ignore-case" | "-i" => ignore_case = true,
+                "--" => {
+                    pattern_parts.extend_from_slice(&parts[index + 1..]);
+                    explicit_pattern = true;
+                    break;
                 }
+                option if option.starts_with('-') => {
+                    return Ok(format!(
+                        "Unknown search option {option}; put -- before a pattern that starts with '-'."
+                    ));
+                }
+                part => pattern_parts.push(part),
             }
+            index += 1;
         }
 
         if pattern_parts.is_empty() {
-            return Ok("Usage: search <pattern> [path] [--ext <ext>]".to_string());
+            return Ok(
+                "Usage: search [--path <path>] [--ext <type>] [--ignore-case] -- <pattern>"
+                    .to_string(),
+            );
         }
-
-        if pattern_parts.len() >= 2 {
-            path = pattern_parts
-                .pop()
-                .expect("pattern_parts has at least 2 elements");
+        if !explicit_pattern && path.is_none() && pattern_parts.len() >= 2 {
+            path = pattern_parts.pop();
         }
         let pattern = pattern_parts.join(" ");
+        let path = path.unwrap_or(".");
+        if !std::path::Path::new(path).exists() {
+            anyhow::bail!(
+                "Search path does not exist: {}. Use an existing path relative to the current directory, or omit path for '.'.",
+                path
+            );
+        }
 
         let mut cmd = Command::new("rg");
         cmd.arg("--line-number")
@@ -73,11 +92,9 @@ impl Tool for SearchTool {
         if ignore_case {
             cmd.arg("--ignore-case");
         }
-
         if let Some(e) = ext {
             cmd.arg("--type").arg(e);
         }
-
         cmd.arg(&pattern).arg(path);
 
         let output = match crate::process::output(&mut cmd, None) {
@@ -86,38 +103,58 @@ impl Tool for SearchTool {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     return self.fallback_to_grep(&pattern, path);
                 }
-                return Err(anyhow::anyhow!(
-                    "Failed to run ripgrep: {}. Try using grep instead.",
-                    e
-                ));
+                return Err(anyhow::anyhow!("Failed to run ripgrep: {}", e));
             }
         };
-
-        let mut result = String::new();
-        if !output.stdout.is_empty() {
-            result.push_str(&String::from_utf8_lossy(&output.stdout));
-        }
-        if !output.stderr.is_empty() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if !stderr.contains("No files were searched") {
-                result.push_str(&format!("\n[stderr]: {}", stderr));
-            }
-        }
-
-        if result.trim().is_empty() {
-            result = format!("No matches found for '{}' in {}", pattern, path);
-        }
-        if result.len() > MAX_SEARCH_OUTPUT_BYTES {
-            result = format!(
-                "{}\n\n[Search output truncated to {} of {} bytes; narrow the path or pattern for more results]",
-                crate::utils::truncate_str(&result, MAX_SEARCH_OUTPUT_BYTES),
-                MAX_SEARCH_OUTPUT_BYTES,
-                result.len()
-            );
-        }
-
-        Ok(result)
+        format_search_result(
+            &pattern,
+            path,
+            output.status.code(),
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+        )
     }
+}
+
+fn format_search_result(
+    pattern: &str,
+    path: &str,
+    status: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> Result<String> {
+    match status {
+        Some(0) => {}
+        Some(1) => return Ok(format!("No matches found for '{pattern}' in {path}")),
+        Some(code) => anyhow::bail!("Search failed with exit code {code}: {}", stderr.trim()),
+        None => anyhow::bail!("Search process terminated without an exit code"),
+    }
+    let mut result = stdout.to_string();
+    if !stderr.is_empty() && !stderr.contains("No files were searched") {
+        result.push_str(&format!("\n[stderr]: {stderr}"));
+    }
+    if result.trim().is_empty() {
+        result = format!("No matches found for '{pattern}' in {path}");
+    }
+    if result.len() > MAX_SEARCH_OUTPUT_BYTES {
+        let head_bytes = MAX_SEARCH_OUTPUT_BYTES / 2;
+        let tail_bytes = MAX_SEARCH_OUTPUT_BYTES - head_bytes;
+        let head = crate::utils::truncate_str(&result, head_bytes);
+        let mut tail_start = result.len().saturating_sub(tail_bytes);
+        while !result.is_char_boundary(tail_start) {
+            tail_start += 1;
+        }
+        let tail = &result[tail_start..];
+        result = format!(
+            "{}\n\n[Search output truncated: {} bytes total, showing first {} and last {} bytes; narrow the path or pattern]\n\n{}",
+            head,
+            result.len(),
+            head.len(),
+            tail.len(),
+            tail
+        );
+    }
+    Ok(result)
 }
 
 impl SearchTool {
@@ -211,18 +248,39 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let count = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = format!(
-            "/tmp/openshield_search_test_{}_{}",
+        let dir = std::env::temp_dir().join(format!(
+            "openshield_search_test_{}_{}",
             std::process::id(),
             count
-        );
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        dir.to_string_lossy().into_owned()
     }
 
     fn cleanup(dir: &str) {
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn search_status_distinguishes_no_matches_from_failure() {
+        let no_matches = format_search_result("needle", ".", Some(1), "", "").unwrap();
+        assert!(no_matches.contains("No matches found"));
+        let error = format_search_result("needle", "missing", Some(2), "", "bad path");
+        assert!(error.is_err());
+        assert!(error.unwrap_err().to_string().contains("bad path"));
+    }
+
+    #[test]
+    fn search_truncation_preserves_beginning_and_final_diagnostic() {
+        let stdout = format!(
+            "BEGIN-MATCH\n{}\nFINAL-DIAGNOSTIC",
+            "x".repeat(MAX_SEARCH_OUTPUT_BYTES)
+        );
+        let result = format_search_result("x", ".", Some(0), &stdout, "").unwrap();
+        assert!(result.contains("BEGIN-MATCH"));
+        assert!(result.contains("FINAL-DIAGNOSTIC"));
+        assert!(result.contains("showing first"));
     }
 
     #[test]

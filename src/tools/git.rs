@@ -4,14 +4,60 @@ use std::process::Command;
 
 pub struct GitTool;
 
+fn split_git_args(input: &str) -> std::result::Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut started = false;
+    for ch in input.chars() {
+        if let Some(delimiter) = quote {
+            if ch == delimiter {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+            started = true;
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                started = true;
+            }
+            '&' | '|' | ';' => {
+                return Err(
+                    "Shell operators are not supported by git; use terminal for compound commands."
+                        .to_string(),
+                );
+            }
+            ch if ch.is_whitespace() => {
+                if started {
+                    args.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            _ => {
+                current.push(ch);
+                started = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("Unclosed quote in git arguments.".to_string());
+    }
+    if started {
+        args.push(current);
+    }
+    Ok(args)
+}
+
 impl Tool for GitTool {
     fn name(&self) -> &str {
         "git"
     }
 
     fn description(&self) -> &str {
-        "Git operations: status, diff, log, branch, checkout, commit. \
-         Prefix with '--repo <path>' to run against a repository outside the current directory."
+        "Git status, diff, log, branch, checkout, and commit. Arguments are parsed without a shell."
     }
 
     fn execute(&self, args: &str) -> Result<String> {
@@ -52,9 +98,10 @@ impl Tool for GitTool {
             "diff" => {
                 let mut command = Self::git_cmd(&work_dir);
                 command.arg("diff");
-                if !rest.is_empty() {
-                    command.arg(rest);
-                }
+                match split_git_args(rest) {
+                    Ok(args) => command.args(args),
+                    Err(error) => return Ok(error),
+                };
                 command
             }
             "diff-staged" => {
@@ -68,9 +115,19 @@ impl Tool for GitTool {
                 command
             }
             "log" => {
-                let limit = rest.parse::<usize>().unwrap_or(10);
+                let args = match split_git_args(rest) {
+                    Ok(args) => args,
+                    Err(error) => return Ok(error),
+                };
                 let mut command = Self::git_cmd(&work_dir);
-                command.args(["log", &format!("--max-count={}", limit), "--oneline"]);
+                command.args(["log", "--oneline"]);
+                if args.is_empty() {
+                    command.arg("--max-count=10");
+                } else if args.len() == 1 && args[0].parse::<usize>().is_ok() {
+                    command.arg(format!("--max-count={}", args[0]));
+                } else {
+                    command.args(args);
+                }
                 command
             }
             "branch" => {
@@ -98,8 +155,12 @@ impl Tool for GitTool {
                 if rest.is_empty() {
                     return Ok("Usage: git add <path>".to_string());
                 }
+                let args = match split_git_args(rest) {
+                    Ok(args) => args,
+                    Err(error) => return Ok(error),
+                };
                 let mut command = Self::git_cmd(&work_dir);
-                command.args(["add", rest]);
+                command.arg("add").args(args);
                 command
             }
             "show" => {
@@ -262,7 +323,11 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let count = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = format!("/tmp/openshield_git_test_{}_{}", std::process::id(), count);
+        let dir = std::env::temp_dir().join(format!(
+            "openshield_git_test_{}_{}",
+            std::process::id(),
+            count
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         Command::new("git")
@@ -280,7 +345,7 @@ mod tests {
             .current_dir(&dir)
             .output()
             .unwrap();
-        dir
+        dir.to_string_lossy().into_owned()
     }
 
     fn cleanup(dir: &str) {
@@ -301,8 +366,9 @@ mod tests {
         );
 
         // Non-repo path reports cleanly with the path included
+        let missing = std::env::temp_dir().join("openshield_definitely_not_a_repo_xyz");
         let bad = tool
-            .execute("--repo /tmp/openshield_definitely_not_a_repo_xyz status")
+            .execute(&format!("--repo {} status", missing.display()))
             .unwrap();
         assert!(
             bad.starts_with("Not a git repository"),
@@ -355,6 +421,21 @@ mod tests {
         let result = tool.execute(&format!("branch {}", dir)).unwrap();
         assert!(result.lines().any(|l| l.starts_with("* ")) || result.is_empty());
         cleanup(&dir);
+    }
+
+    #[test]
+    fn git_arguments_split_flags_paths_and_quotes_without_a_shell() {
+        assert_eq!(
+            split_git_args("--stat -- src/one.rs \"src/two words.rs\"").unwrap(),
+            vec!["--stat", "--", "src/one.rs", "src/two words.rs"]
+        );
+        let error = split_git_args("--stat && git diff").unwrap_err();
+        assert!(error.contains("use terminal"));
+        assert_eq!(
+            split_git_args(r"src\windows.rs").unwrap(),
+            vec![r"src\windows.rs"]
+        );
+        assert!(split_git_args("'unclosed").is_err());
     }
 
     #[test]
