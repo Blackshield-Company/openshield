@@ -25,7 +25,7 @@ pub enum TransportMessage {
 
 /// Unified transport enum — avoids dyn compatibility issues with async traits.
 pub enum McpTransport {
-    Stdio(StdioTransport),
+    Stdio(Box<StdioTransport>),
     Sse(SseTransport),
 }
 

@@ -46,7 +46,9 @@ impl McpConnection {
         let transport = match &config.transport {
             crate::gateway::McpTransport::Stdio { command, args, env } => {
                 debug!("Spawning stdio MCP server: {} {:?}", command, args);
-                transport::McpTransport::Stdio(StdioTransport::new(command, args, env).await?)
+                transport::McpTransport::Stdio(Box::new(
+                    StdioTransport::new(command, args, env).await?,
+                ))
             }
             crate::gateway::McpTransport::Sse { url, headers } => {
                 debug!("Connecting to SSE MCP server: {}", url);
