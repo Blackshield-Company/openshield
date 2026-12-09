@@ -98,6 +98,37 @@ Model-bound tool output remains capped. Command, test, and search results keep
 both the beginning and end when truncated so final diagnostics survive, while
 file-oriented results retain their prefix.
 
+## Headless stalled-stream retries
+
+A provider response that reaches the stream deadline is a typed stall, not
+assistant text. Headless mode retries only that chat request, with identical
+messages and tool schemas. It makes three attempts total by default: two retries
+with exponential delays of 2 and 4 seconds, up to 250 ms of jitter, an 8-second
+delay cap, and the remaining `--timeout` budget as a further cap. It never starts
+another attempt after the run deadline.
+
+```toml
+[autonomy]
+headless_stream_stall_retries = 2
+headless_stream_stall_timeout_secs = 120
+```
+
+`headless_stream_stall_retries = 0` allows one attempt with no retry.
+`headless_stream_stall_timeout_secs = 0` disables the provider stream deadline;
+the run's `--timeout` still applies. The deadline preserves the existing provider
+behavior and is not reset by keepalive chunks. The CLI override is
+`openshield headless --stream-stall-retries N`.
+
+Output, reasoning, and tool-call chunks from a stalled attempt are discarded.
+Tool calls from that attempt have not executed yet, so they are discarded too.
+Tool calls and results from earlier successful responses remain in the retried
+request and are not executed again. If all attempts stall, headless emits an
+`error` event and a `complete` event with the failure summary, then exits
+nonzero. Heatrun treats that nonzero exit as a harness failure even though the
+complete event is present. Run-deadline expiry is also a failure rather than a
+successful completion. Interactive chat and TUI streams retain their legacy
+timeout display and do not retry automatically.
+
 ## Suite format
 
 ```text

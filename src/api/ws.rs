@@ -231,6 +231,8 @@ pub(crate) async fn run_harness_turn(
             secondary_models: Vec::new(),
             process_owner: None,
             headless_mode: false,
+            stream_stall_timeout: None,
+            stream_retry_base_delay: None,
         };
         let mut engine = crate::harness::HarnessEngine::new_with_history_and_security(
             harness_config,
@@ -537,6 +539,9 @@ async fn handle_agent_ws(mut socket: WebSocket, state: AppState) {
                     max_turns,
                     model: None,
                     output_file: None,
+                    stream_stall_retries: None,
+                    stream_stall_timeout: None,
+                    stream_retry_base_delay: None,
                 };
 
                 let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();

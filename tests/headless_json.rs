@@ -43,7 +43,22 @@ async fn run_headless_capture(
     messages: Vec<serde_json::Value>,
     tool_timeout_secs: u64,
 ) -> (String, String, Vec<String>) {
-    let mock = MockProvider::start_messages(messages).await;
+    let scripts = messages
+        .into_iter()
+        .map(common::MockScript::Message)
+        .collect();
+    let (status, stdout, stderr, requests) =
+        run_headless_scripted_capture(extra, scripts, tool_timeout_secs).await;
+    assert!(status.success(), "headless failed: {stderr}");
+    (stdout, stderr, requests)
+}
+
+async fn run_headless_scripted_capture(
+    extra: &[&str],
+    scripts: Vec<common::MockScript>,
+    tool_timeout_secs: u64,
+) -> (std::process::ExitStatus, String, String, Vec<String>) {
+    let mock = MockProvider::start_scripted(scripts).await;
     let home = common::scratch_dir("headless-json");
     let dir = config_dir(&home);
     std::fs::create_dir_all(&dir).unwrap();
@@ -74,6 +89,7 @@ async fn run_headless_capture(
         ..Config::default()
     };
     config.autonomy.tool_timeout_secs = tool_timeout_secs;
+    config.autonomy.headless_stream_stall_timeout_secs = 1;
     let config = toml::to_string_pretty(&config).unwrap();
     std::fs::write(dir.join("config.toml"), config).unwrap();
 
@@ -100,13 +116,9 @@ async fn run_headless_capture(
     })
     .await
     .unwrap();
-    assert!(
-        out.status.success(),
-        "headless failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
     let requests = mock.requests.lock().unwrap().clone();
     (
+        out.status,
         String::from_utf8_lossy(&out.stdout).to_string(),
         String::from_utf8_lossy(&out.stderr).to_string(),
         requests,
@@ -264,4 +276,91 @@ async fn final_stop_after_tools_does_not_start_an_extra_turn() {
         .find(|event| event["type"] == "complete")
         .unwrap();
     assert_eq!(complete["total_turns"], 1);
+}
+
+fn stalled_partial(content: &str) -> common::MockScript {
+    common::MockScript::Stall(format!(
+        "data: {}\n\n",
+        serde_json::json!({
+            "choices": [{"index": 0, "delta": {"content": content}}]
+        })
+    ))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_stream_retries_same_request_and_discards_partial_output() {
+    let scripts = vec![
+        stalled_partial("partial output that must be discarded"),
+        common::MockScript::Message(
+            serde_json::json!({"role": "assistant", "content": "Recovered. TASK_COMPLETE"}),
+        ),
+    ];
+    let (status, stdout, stderr, requests) =
+        run_headless_scripted_capture(&["--yolo"], scripts, 60).await;
+    assert!(status.success(), "{stderr}");
+    assert_ndjson(&stdout);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    assert!(!stdout.contains("partial output"), "{stdout}");
+    assert!(!stdout.contains("Stream timed out"), "{stdout}");
+    assert!(stdout.contains("Recovered. TASK_COMPLETE"), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stall_after_tool_execution_does_not_execute_tool_twice() {
+    let scripts = vec![
+        common::MockScript::Message(serde_json::json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "call-write",
+                "type": "function",
+                "function": {
+                    "name": "fs",
+                    "arguments": "{\"operation\":\"write\",\"path\":\"retry-marker.txt\",\"content\":\"once\"}"
+                }
+            }]
+        })),
+        stalled_partial("discarded follow-up"),
+        common::MockScript::Message(
+            serde_json::json!({"role": "assistant", "content": "Finished after retry"}),
+        ),
+    ];
+    let (status, stdout, stderr, requests) =
+        run_headless_scripted_capture(&["--yolo"], scripts, 60).await;
+    assert!(status.success(), "{stderr}");
+    assert_ndjson(&stdout);
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1], requests[2]);
+    assert_eq!(stdout.matches("\"type\":\"tool_result\"").count(), 1);
+    assert_eq!(stdout.matches("\"name\":\"fs\"").count(), 2);
+    assert!(!stdout.contains("discarded follow-up"), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exhausted_stall_retries_emit_error_complete_and_fail() {
+    let scripts = vec![
+        stalled_partial("first"),
+        stalled_partial("second"),
+        stalled_partial("third"),
+    ];
+    let (status, stdout, _, requests) =
+        run_headless_scripted_capture(&["--yolo", "--stream-stall-retries", "2"], scripts, 60)
+            .await;
+    assert!(!status.success());
+    assert_ndjson(&stdout);
+    assert_eq!(requests.len(), 3);
+    let events: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(events.iter().any(|event| {
+        event["type"] == "error" && event["message"].as_str().unwrap().contains("stalled")
+    }));
+    let complete = events
+        .iter()
+        .find(|event| event["type"] == "complete")
+        .unwrap();
+    assert!(complete["summary"].as_str().unwrap().contains("stalled"));
+    assert!(!stdout.contains("Stream timed out"), "{stdout}");
 }

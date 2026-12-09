@@ -964,6 +964,9 @@ pub async fn start_agent_task(
             max_turns,
             model: Some(model.clone()),
             output_file: None,
+            stream_stall_retries: None,
+            stream_stall_timeout: None,
+            stream_retry_base_delay: None,
         };
 
         let security = match crate::security::SecurityEngine::new(

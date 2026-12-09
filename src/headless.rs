@@ -103,6 +103,9 @@ pub struct HeadlessConfig {
     pub max_turns: usize,
     pub model: Option<String>,
     pub output_file: Option<String>,
+    pub stream_stall_retries: Option<u32>,
+    pub stream_stall_timeout: Option<Duration>,
+    pub stream_retry_base_delay: Option<Duration>,
 }
 
 impl Default for HeadlessConfig {
@@ -116,6 +119,9 @@ impl Default for HeadlessConfig {
             max_turns: 50,
             model: None,
             output_file: None,
+            stream_stall_retries: None,
+            stream_stall_timeout: None,
+            stream_retry_base_delay: None,
         }
     }
 }
@@ -201,7 +207,10 @@ async fn run_headless_inner(
             .context("failed to build local runtime for headless harness")?;
 
         let result = rt.block_on(async {
-            let app_config = crate::config::Config::load_or_default().unwrap_or_default();
+            let mut app_config = crate::config::Config::load_or_default().unwrap_or_default();
+            if let Some(retries) = config_blocking.stream_stall_retries {
+                app_config.autonomy.headless_stream_stall_retries = retries;
+            }
             let harness_config = HarnessConfig {
                 primary_model: model_for_blocking.clone(),
                 max_tool_loops: config_blocking.max_turns,
@@ -212,6 +221,8 @@ async fn run_headless_inner(
                 secondary_models: Vec::new(),
                 process_owner: Some(process_owner),
                 headless_mode: true,
+                stream_stall_timeout: config_blocking.stream_stall_timeout,
+                stream_retry_base_delay: config_blocking.stream_retry_base_delay,
             };
 
             let memory =
@@ -244,6 +255,7 @@ async fn run_headless_inner(
                     );
                     summary.push_str(&msg);
                     summary.push('\n');
+                    fatal_error = Some(msg);
                     break;
                 }
 
@@ -252,9 +264,15 @@ async fn run_headless_inner(
 
                 let remaining = Duration::from_secs(config_blocking.timeout_secs)
                     .saturating_sub(start.elapsed());
+                let deadline = tokio::time::Instant::now() + remaining;
                 let (turn_result, turn_timed_out) = match tokio::time::timeout(
                     remaining,
-                    engine.run_turn_streaming(&user_message, h_tx, true),
+                    engine.run_turn_streaming_with_deadline(
+                        &user_message,
+                        h_tx,
+                        true,
+                        Some(deadline),
+                    ),
                 )
                 .await
                 {
@@ -344,6 +362,7 @@ async fn run_headless_inner(
                     );
                     summary.push_str(&msg);
                     summary.push('\n');
+                    fatal_error = Some(msg);
                     crate::process::kill_owner(process_owner);
                     break;
                 }
@@ -668,7 +687,9 @@ async fn run_headless_inner(
 /// 4xx client errors) abort the run immediately.
 fn is_fatal_turn_error(e: &anyhow::Error) -> bool {
     let msg = format!("{:#}", e);
-    crate::providers::is_context_overflow_error(&msg)
+    e.downcast_ref::<crate::harness::engine::StalledStreamError>()
+        .is_some()
+        || crate::providers::is_context_overflow_error(&msg)
         || msg.contains("API key for provider")
         || msg.contains("No providers configured")
         || msg.contains("not configured in any provider")
@@ -753,6 +774,14 @@ mod tests {
             "API error 429 Too Many Requests"
         )));
         assert!(!is_fatal_turn_error(&anyhow::anyhow!("connection reset")));
+        assert!(is_fatal_turn_error(
+            &crate::harness::engine::StalledStreamError {
+                attempts: 3,
+                timeout: std::time::Duration::from_secs(120),
+                deadline_exhausted: false,
+            }
+            .into()
+        ));
     }
 
     use super::*;
