@@ -1,14 +1,31 @@
 use super::Tool;
+use crate::config::EditConfig;
 use anyhow::{Context, Result};
+use chrono::{DateTime, NaiveDateTime, Utc};
 use regex::Regex;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 
 type BackupPair = (PathBuf, PathBuf);
 type BackupStore = Arc<Mutex<Option<BackupPair>>>;
 
 static LAST_BACKUP: std::sync::OnceLock<BackupStore> = std::sync::OnceLock::new();
+static EDIT_CONFIG: std::sync::OnceLock<Mutex<EditConfig>> = std::sync::OnceLock::new();
+static PRE_BACKUP_PRUNE: Once = Once::new();
+
+fn edit_config_cell() -> &'static Mutex<EditConfig> {
+    EDIT_CONFIG.get_or_init(|| Mutex::new(EditConfig::default()))
+}
+
+pub(crate) fn set_edit_config(config: &EditConfig) {
+    *edit_config_cell().lock().unwrap() = config.clone();
+}
+
+fn current_edit_config() -> EditConfig {
+    edit_config_cell().lock().unwrap().clone()
+}
 
 #[cfg(test)]
 thread_local! {
@@ -31,11 +48,259 @@ fn backup_root() -> Result<PathBuf> {
         .context("No OpenShield data directory is available for edit backups")
 }
 
-fn backup_before_edit(path: &Path) -> Result<PathBuf> {
-    backup_before_edit_in(path, &backup_root()?, &get_backup_store())
+#[derive(Debug)]
+struct Snapshot {
+    key: String,
+    path: PathBuf,
+    created: DateTime<Utc>,
+    size: u64,
+    pending: bool,
 }
 
+fn valid_key(name: &str) -> bool {
+    name.len() == 64 && name.chars().all(|ch| matches!(ch, '0'..='9' | 'a'..='f'))
+}
+
+fn snapshot_timestamp(name: &str) -> Option<DateTime<Utc>> {
+    let stem = name.strip_suffix(".snapshot")?;
+    let (timestamp, id) = stem.split_once('-')?;
+    if id.len() != 36 || uuid::Uuid::parse_str(id).is_err() {
+        return None;
+    }
+    NaiveDateTime::parse_from_str(timestamp, "%Y%m%dT%H%M%S%.9fZ")
+        .ok()
+        .map(|value| value.and_utc())
+}
+
+fn compare_snapshots(left: &Snapshot, right: &Snapshot) -> std::cmp::Ordering {
+    left.created
+        .cmp(&right.created)
+        .then_with(|| left.key.cmp(&right.key))
+        .then_with(|| left.path.file_name().cmp(&right.path.file_name()))
+}
+
+fn snapshot_inventory(
+    root: &Path,
+    pending: Option<&BackupPair>,
+) -> Result<(BTreeSet<String>, Vec<Snapshot>)> {
+    let mut keys = BTreeSet::new();
+    let mut snapshots = Vec::new();
+    let metadata = match fs::symlink_metadata(root) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((keys, snapshots));
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("Failed to inspect backup root {}", root.display()));
+        }
+    };
+    if !metadata.is_dir() {
+        anyhow::bail!("Backup root is not a directory: {}", root.display());
+    }
+    for entry in fs::read_dir(root)
+        .with_context(|| format!("Failed to scan backup root {}", root.display()))?
+    {
+        let entry = entry?;
+        let Some(key) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !valid_key(&key) || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        keys.insert(key.clone());
+        let directory = root.join(&key);
+        for child in fs::read_dir(&directory)
+            .with_context(|| format!("Failed to scan backup directory {}", directory.display()))?
+        {
+            let child = child?;
+            if !child.file_type()?.is_file() {
+                continue;
+            }
+            let name = child.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(created) = snapshot_timestamp(name) else {
+                continue;
+            };
+            let path = child.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if !metadata.is_file() {
+                continue;
+            }
+            let is_pending = pending.is_some_and(|(_, backup)| backup == &path);
+            snapshots.push(Snapshot {
+                key: key.clone(),
+                path,
+                created,
+                size: metadata.len(),
+                pending: is_pending,
+            });
+        }
+    }
+    snapshots.sort_by(compare_snapshots);
+    Ok((keys, snapshots))
+}
+
+fn remove_snapshot(snapshot: &Snapshot) -> Result<bool> {
+    let metadata = match fs::symlink_metadata(&snapshot.path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Ok(false);
+    }
+    fs::remove_file(&snapshot.path)
+        .with_context(|| format!("Failed to prune snapshot {}", snapshot.path.display()))?;
+    Ok(true)
+}
+
+fn prune_snapshots(
+    root: &Path,
+    config: &EditConfig,
+    now: &DateTime<Utc>,
+    pending: Option<&BackupPair>,
+) -> Result<()> {
+    if config.undo_retention_days == 0
+        && config.undo_max_snapshots_per_file == 0
+        && config.undo_max_total_bytes == 0
+    {
+        return Ok(());
+    }
+    let cutoff = (config.undo_retention_days > 0)
+        .then(|| i64::try_from(config.undo_retention_days).ok())
+        .flatten()
+        .filter(|days| *days <= i64::MAX / 86_400)
+        .map(chrono::Duration::days)
+        .and_then(|duration| now.checked_sub_signed(duration));
+    let (keys, snapshots) = snapshot_inventory(root, pending)?;
+    let mut recent = Vec::new();
+    for snapshot in snapshots {
+        let expired = cutoff.is_some_and(|cutoff| snapshot.created < cutoff);
+        if expired && !snapshot.pending && remove_snapshot(&snapshot)? {
+            continue;
+        }
+        recent.push(snapshot);
+    }
+
+    let mut counted = Vec::new();
+    if config.undo_max_snapshots_per_file > 0 {
+        let mut by_key: BTreeMap<String, Vec<Snapshot>> = BTreeMap::new();
+        for snapshot in recent {
+            by_key
+                .entry(snapshot.key.clone())
+                .or_default()
+                .push(snapshot);
+        }
+        for (_, group) in by_key {
+            let keep: HashSet<PathBuf> = group
+                .iter()
+                .rev()
+                .take(config.undo_max_snapshots_per_file)
+                .map(|snapshot| snapshot.path.clone())
+                .collect();
+            for snapshot in group {
+                if !keep.contains(&snapshot.path)
+                    && !snapshot.pending
+                    && remove_snapshot(&snapshot)?
+                {
+                    continue;
+                }
+                counted.push(snapshot);
+            }
+        }
+        counted.sort_by(compare_snapshots);
+    } else {
+        counted = recent;
+    }
+
+    if config.undo_max_total_bytes > 0 {
+        let mut newest: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for snapshot in &counted {
+            newest.insert(snapshot.key.clone(), snapshot.path.clone());
+        }
+        let recent_newest: HashSet<PathBuf> = counted
+            .iter()
+            .filter(|snapshot| {
+                newest.get(&snapshot.key) == Some(&snapshot.path)
+                    && cutoff.is_some_and(|cutoff| snapshot.created >= cutoff)
+            })
+            .map(|snapshot| snapshot.path.clone())
+            .collect();
+        let mut total = counted
+            .iter()
+            .fold(0u64, |total, snapshot| total.saturating_add(snapshot.size));
+        for snapshot in &counted {
+            if total <= config.undo_max_total_bytes {
+                break;
+            }
+            if snapshot.pending || recent_newest.contains(&snapshot.path) {
+                continue;
+            }
+            if remove_snapshot(snapshot)? {
+                total = total.saturating_sub(snapshot.size);
+            }
+        }
+    }
+
+    for key in keys {
+        let directory = root.join(key);
+        if let Err(error) = fs::remove_dir(&directory)
+            && error.kind() != std::io::ErrorKind::NotFound
+            && error.kind() != std::io::ErrorKind::DirectoryNotEmpty
+        {
+            tracing::debug!(
+                "Failed to remove empty backup directory {}: {}",
+                directory.display(),
+                error
+            );
+        }
+    }
+    Ok(())
+}
+
+fn backup_before_edit(path: &Path) -> Result<PathBuf> {
+    backup_before_edit_with_pruner(
+        path,
+        &backup_root()?,
+        &get_backup_store(),
+        &current_edit_config(),
+        &PRE_BACKUP_PRUNE,
+        &Utc::now(),
+        prune_snapshots,
+    )
+}
+
+#[cfg(test)]
 fn backup_before_edit_in(path: &Path, root: &Path, store: &BackupStore) -> Result<PathBuf> {
+    backup_before_edit_with_pruner(
+        path,
+        root,
+        store,
+        &EditConfig::default(),
+        &Once::new(),
+        &Utc::now(),
+        prune_snapshots,
+    )
+}
+
+fn backup_before_edit_with_pruner(
+    path: &Path,
+    root: &Path,
+    store: &BackupStore,
+    config: &EditConfig,
+    first_prune: &Once,
+    now: &DateTime<Utc>,
+    pruner: impl Fn(&Path, &EditConfig, &DateTime<Utc>, Option<&BackupPair>) -> Result<()>,
+) -> Result<PathBuf> {
+    let mut guard = store.lock().unwrap();
+    first_prune.call_once(|| {
+        if let Err(error) = pruner(root, config, now, guard.as_ref()) {
+            tracing::warn!("Edit backup pruning failed: {error:#}");
+        }
+    });
     let original = fs::canonicalize(path)
         .with_context(|| format!("Failed to resolve {} for backup", path.display()))?;
     let key = blake3::hash(original.as_os_str().as_encoded_bytes())
@@ -49,7 +314,7 @@ fn backup_before_edit_in(path: &Path, root: &Path, store: &BackupStore) -> Resul
         )
     })?;
     let id = uuid::Uuid::new_v4();
-    let timestamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.9fZ");
+    let timestamp = Utc::now().format("%Y%m%dT%H%M%S%.9fZ");
     let backup_path = directory.join(format!("{timestamp}-{id}.snapshot"));
     let temporary_path = directory.join(format!(".{id}.tmp"));
     fs::copy(&original, &temporary_path)
@@ -59,7 +324,10 @@ fn backup_before_edit_in(path: &Path, root: &Path, store: &BackupStore) -> Resul
         return Err(error)
             .with_context(|| format!("Failed to finalize edit backup {}", backup_path.display()));
     }
-    *store.lock().unwrap() = Some((original, backup_path.clone()));
+    *guard = Some((original, backup_path.clone()));
+    if let Err(error) = pruner(root, config, now, guard.as_ref()) {
+        tracing::warn!("Edit backup pruning failed: {error:#}");
+    }
     Ok(backup_path)
 }
 
@@ -543,13 +811,17 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let count = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = format!("/tmp/openshield_edit_test_{}_{}", std::process::id(), count);
+        let dir = std::env::temp_dir().join(format!(
+            "openshield_edit_test_{}_{}",
+            std::process::id(),
+            count
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         TEST_BACKUP_ROOT.with(|root| {
-            *root.borrow_mut() = Some(PathBuf::from(&dir).join("state"));
+            *root.borrow_mut() = Some(dir.join("state"));
         });
-        dir
+        dir.to_string_lossy().into_owned()
     }
 
     fn cleanup(dir: &str) {
@@ -567,6 +839,28 @@ mod tests {
             .map(|entry| entry.into_path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "snapshot"))
             .collect()
+    }
+
+    fn at(seconds: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(seconds, 0).expect("valid test timestamp")
+    }
+
+    fn pruning_config(days: u64, count: usize, bytes: u64) -> EditConfig {
+        EditConfig {
+            undo_retention_days: days,
+            undo_max_snapshots_per_file: count,
+            undo_max_total_bytes: bytes,
+        }
+    }
+
+    fn write_snapshot(root: &Path, key: &str, created: DateTime<Utc>, size: usize) -> PathBuf {
+        let path = root.join(key).join(format!(
+            "{}-00000000-0000-4000-8000-000000000000.snapshot",
+            created.format("%Y%m%dT%H%M%S%.9fZ")
+        ));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, vec![b'x'; size]).unwrap();
+        path
     }
 
     #[test]
@@ -970,6 +1264,288 @@ mod tests {
 
         assert!(result.is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn pruning_removes_expired_snapshots_and_empty_key_directories() {
+        let dir = temp_dir();
+        let root = PathBuf::from(&dir).join("state");
+        let old_key = "a".repeat(64);
+        let recent_key = "b".repeat(64);
+        let now = at(2_000_000);
+        let old = write_snapshot(&root, &old_key, now - chrono::Duration::seconds(86_401), 1);
+        let boundary = write_snapshot(
+            &root,
+            &recent_key,
+            now - chrono::Duration::seconds(86_400),
+            1,
+        );
+        let recent = write_snapshot(&root, &recent_key, now - chrono::Duration::seconds(10), 1);
+
+        prune_snapshots(&root, &pruning_config(1, 0, 0), &now, None).unwrap();
+
+        assert!(!old.exists());
+        assert!(!root.join(&old_key).exists());
+        assert!(boundary.exists());
+        assert!(recent.exists());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn pruning_enforces_count_independently_for_each_file() {
+        let dir = temp_dir();
+        let root = PathBuf::from(&dir).join("state");
+        let first_key = "a".repeat(64);
+        let second_key = "b".repeat(64);
+        let first: Vec<_> = (1..=4)
+            .map(|seconds| write_snapshot(&root, &first_key, at(seconds), 1))
+            .collect();
+        let second: Vec<_> = (10..=12)
+            .map(|seconds| write_snapshot(&root, &second_key, at(seconds), 1))
+            .collect();
+
+        prune_snapshots(&root, &pruning_config(0, 2, 0), &at(100), None).unwrap();
+
+        assert!(!first[0].exists());
+        assert!(!first[1].exists());
+        assert!(first[2].exists());
+        assert!(first[3].exists());
+        assert!(!second[0].exists());
+        assert!(second[1].exists());
+        assert!(second[2].exists());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn pruning_enforces_total_size_globally_oldest_first() {
+        let dir = temp_dir();
+        let root = PathBuf::from(&dir).join("state");
+        let first_key = "a".repeat(64);
+        let second_key = "b".repeat(64);
+        let oldest = write_snapshot(&root, &first_key, at(1), 10);
+        let middle = write_snapshot(&root, &second_key, at(2), 10);
+        let newest = write_snapshot(&root, &first_key, at(3), 10);
+
+        prune_snapshots(&root, &pruning_config(0, 0, 20), &at(100), None).unwrap();
+
+        assert!(!oldest.exists());
+        assert!(middle.exists());
+        assert!(newest.exists());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn size_cap_protects_recent_newest_but_age_disabled_does_not() {
+        let dir = temp_dir();
+        let root = PathBuf::from(&dir).join("state");
+        let first_key = "a".repeat(64);
+        let second_key = "b".repeat(64);
+        let now = at(100_000);
+        let recent = write_snapshot(&root, &first_key, now - chrono::Duration::seconds(10), 30);
+        let expired = write_snapshot(
+            &root,
+            &second_key,
+            now - chrono::Duration::seconds(90_000),
+            10,
+        );
+
+        prune_snapshots(&root, &pruning_config(1, 0, 5), &now, None).unwrap();
+        assert!(recent.exists());
+        assert!(!expired.exists());
+
+        let unprotected = write_snapshot(&root, &second_key, now, 10);
+        prune_snapshots(&root, &pruning_config(0, 0, 5), &now, None).unwrap();
+        assert!(!unprotected.exists());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn pending_undo_is_protected_from_every_pruning_pass() {
+        let dir = temp_dir();
+        let root = PathBuf::from(&dir).join("state");
+        let key = "a".repeat(64);
+        let now = at(1_000_000);
+        let pending_path = write_snapshot(&root, &key, now - chrono::Duration::days(10), 20);
+        let older_recent = write_snapshot(&root, &key, now - chrono::Duration::seconds(20), 20);
+        let newest = write_snapshot(&root, &key, now - chrono::Duration::seconds(10), 20);
+        let pending = (PathBuf::from("source"), pending_path.clone());
+
+        prune_snapshots(&root, &pruning_config(1, 1, 1), &now, Some(&pending)).unwrap();
+
+        assert!(pending_path.exists());
+        assert!(newest.exists());
+        assert!(!older_recent.exists());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn zero_disables_each_pruning_limit() {
+        let dir = temp_dir();
+        let root = PathBuf::from(&dir).join("state");
+        let key = "a".repeat(64);
+        let snapshots: Vec<_> = (1..=3)
+            .map(|seconds| write_snapshot(&root, &key, at(seconds), 100))
+            .collect();
+
+        prune_snapshots(&root, &pruning_config(0, 0, 0), &at(100_000), None).unwrap();
+
+        assert!(snapshots.iter().all(|path| path.exists()));
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn pruning_ignores_unknown_files_and_directories() {
+        let dir = temp_dir();
+        let root = PathBuf::from(&dir).join("state");
+        let key = "a".repeat(64);
+        fs::create_dir_all(root.join(&key)).unwrap();
+        let root_file = root.join("notes.txt");
+        let unknown_dir_file = write_snapshot(&root, "not-a-key", at(1), 100);
+        let malformed = root.join(&key).join("garbage.snapshot");
+        let temporary = root.join(&key).join(".in-progress.tmp");
+        let nested = write_snapshot(&root.join(&key), "nested", at(2), 100);
+        let managed = write_snapshot(&root, &key, at(3), 100);
+        fs::write(&root_file, "keep").unwrap();
+        fs::write(&malformed, "keep").unwrap();
+        fs::write(&temporary, "keep").unwrap();
+
+        prune_snapshots(&root, &pruning_config(0, 0, 1), &at(100), None).unwrap();
+
+        assert!(!managed.exists());
+        assert_eq!(fs::read_to_string(&root_file).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(&malformed).unwrap(), "keep");
+        assert_eq!(fs::read_to_string(&temporary).unwrap(), "keep");
+        assert!(unknown_dir_file.exists());
+        assert!(nested.exists());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn pruning_errors_never_fail_backup_or_undo() {
+        let dir = temp_dir();
+        let root = PathBuf::from(&dir).join("state");
+        let path = PathBuf::from(&dir).join("main.rs");
+        fs::write(&path, "original").unwrap();
+        let store = Arc::new(Mutex::new(None));
+
+        let backup = backup_before_edit_with_pruner(
+            &path,
+            &root,
+            &store,
+            &EditConfig::default(),
+            &Once::new(),
+            &at(100),
+            |_, _, _, _| Err(anyhow::anyhow!("injected pruning failure")),
+        )
+        .unwrap();
+        assert!(backup.exists());
+        fs::write(&path, "modified").unwrap();
+        undo_last_edit_from(&store).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn post_backup_pruning_keeps_new_pending_snapshot() {
+        let dir = temp_dir();
+        let root = PathBuf::from(&dir).join("state");
+        let path = PathBuf::from(&dir).join("main.rs");
+        fs::write(&path, "first").unwrap();
+        let store = Arc::new(Mutex::new(None));
+        let config = pruning_config(0, 1, 0);
+        let first_prune = Once::new();
+
+        let first = backup_before_edit_with_pruner(
+            &path,
+            &root,
+            &store,
+            &config,
+            &first_prune,
+            &at(100),
+            prune_snapshots,
+        )
+        .unwrap();
+        fs::write(&path, "second").unwrap();
+        let second = backup_before_edit_with_pruner(
+            &path,
+            &root,
+            &store,
+            &config,
+            &first_prune,
+            &at(100),
+            prune_snapshots,
+        )
+        .unwrap();
+
+        assert!(!first.exists());
+        assert!(second.exists());
+        assert_eq!(snapshot_files(&root), vec![second]);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn pruning_runs_once_before_first_and_after_each_backup() {
+        let dir = temp_dir();
+        let root = PathBuf::from(&dir).join("state");
+        let path = PathBuf::from(&dir).join("main.rs");
+        fs::write(&path, "first").unwrap();
+        let store = Arc::new(Mutex::new(None));
+        let first_prune = Once::new();
+        let calls = std::cell::Cell::new(0);
+        let pruner = |_: &Path, _: &EditConfig, _: &DateTime<Utc>, _: Option<&BackupPair>| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+
+        backup_before_edit_with_pruner(
+            &path,
+            &root,
+            &store,
+            &EditConfig::default(),
+            &first_prune,
+            &at(100),
+            &pruner,
+        )
+        .unwrap();
+        fs::write(&path, "second").unwrap();
+        backup_before_edit_with_pruner(
+            &path,
+            &root,
+            &store,
+            &EditConfig::default(),
+            &first_prune,
+            &at(100),
+            &pruner,
+        )
+        .unwrap();
+
+        assert_eq!(calls.get(), 3);
+        cleanup(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pruning_does_not_follow_symlinks_outside_backup_root() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir();
+        let root = PathBuf::from(&dir).join("state");
+        let outside = PathBuf::from(&dir).join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("keep.snapshot");
+        fs::write(&outside_file, "keep").unwrap();
+        let linked_key = "b".repeat(64);
+        symlink(&outside, root.join(&linked_key)).unwrap();
+        let linked_snapshot = write_snapshot(&root, &"a".repeat(64), at(1), 10);
+        fs::remove_file(&linked_snapshot).unwrap();
+        symlink(&outside_file, &linked_snapshot).unwrap();
+
+        prune_snapshots(&root, &pruning_config(0, 0, 1), &at(100), None).unwrap();
+
+        assert_eq!(fs::read_to_string(&outside_file).unwrap(), "keep");
+        assert!(fs::symlink_metadata(&linked_snapshot).is_ok());
         cleanup(&dir);
     }
 }

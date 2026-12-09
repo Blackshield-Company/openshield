@@ -146,6 +146,11 @@ sprite = "none"
 # NO_MOTION=1 or REDUCE_MOTION=1 does the same; /motion on|off toggles it.
 reduced_motion = false
 
+[edit]
+undo_retention_days = 14
+undo_max_snapshots_per_file = 20
+undo_max_total_bytes = 536870912
+
 [providers.openai]
 base_url = "https://api.openai.com/v1"
 api_key = "${OPENAI_API_KEY}"
@@ -173,6 +178,37 @@ Linux and macOS follow the XDG Base Directory spec. A relative `XDG_*_HOME` is i
 The desktop token defaults to `~/.config/openshield/desktop.token` (resolved against the config dir at runtime). `memory.db` and `sessions/` live in the data dir; the response cache lives in the cache dir.
 
 On macOS, files previously under `~/Library/Application Support/openshield` and `~/Library/Caches/openshield` are moved on first launch. The old path is left as a symlink (or a `MOVED_TO_XDG.txt` note if the symlink cannot be created).
+
+### Edit undo snapshot pruning
+
+Overwriting an existing file creates a one-step undo snapshot under OpenShield's
+data directory. Snapshots are pruned opportunistically once before the process's
+first backup and after every successful backup write. Pruning is metadata-only,
+best-effort, and never makes an edit fail.
+
+- `undo_retention_days` (default 14) removes snapshots strictly older than the
+  retention cutoff, using the creation timestamp in the filename. A snapshot
+  exactly at the cutoff is retained. Zero disables age pruning and the age-based
+  newest-snapshot protection below.
+- `undo_max_snapshots_per_file` (default 20) keeps the newest N snapshots for
+  each canonical source path. Zero disables count pruning. If pending undo is
+  older than those N, it survives in addition to them, so this is a soft cap.
+- `undo_max_total_bytes` (default 536870912, or 512 MiB) removes managed
+  snapshots globally oldest first until their total fits. Zero disables size
+  pruning. The newest snapshot of a file is protected from the size pass when
+  it is within the enabled age window. Protected snapshots can keep the total
+  above the cap.
+
+The in-memory pending-undo snapshot is always protected from age, count, and
+size pruning, regardless of its age or size. This protection is process-local;
+another process cannot see it. With age retention disabled, there is no age
+window and therefore no newest-within-age protection during the size pass.
+
+Only regular files with valid snapshot names immediately inside valid path-hash
+key directories are managed. Unknown files, nested directories, temporary
+files, and symlinks are ignored and do not count toward the size cap. Pruning
+never follows links outside the backup root and removes only empty recognized
+key directories, never the root itself.
 
 ## Development
 

@@ -105,6 +105,24 @@ pub struct FilesystemConfig {
     pub working_directory: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct EditConfig {
+    pub undo_retention_days: u64,
+    pub undo_max_snapshots_per_file: usize,
+    pub undo_max_total_bytes: u64,
+}
+
+impl Default for EditConfig {
+    fn default() -> Self {
+        Self {
+            undo_retention_days: 14,
+            undo_max_snapshots_per_file: 20,
+            undo_max_total_bytes: 512 * 1024 * 1024,
+        }
+    }
+}
+
 /// Autonomy settings — how long unattended work may run before the
 /// harness/TUI intervenes. All timeouts are seconds; 0 disables the limit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,6 +266,8 @@ pub struct Config {
     pub theme: String,
     #[serde(default)]
     pub filesystem: FilesystemConfig,
+    #[serde(default)]
+    pub edit: EditConfig,
     #[serde(default)]
     pub autonomy: AutonomyConfig,
     #[serde(default)]
@@ -1085,6 +1105,7 @@ impl Default for Config {
                 max_list_entries: 500,
                 working_directory: None,
             },
+            edit: EditConfig::default(),
             autonomy: AutonomyConfig::default(),
             swarm: crate::swarm::SwarmConfig::default(),
             context_compression: crate::memory::compression::ContextCompressionConfig::default(),
@@ -1304,6 +1325,7 @@ mod tests {
             user_name: "user".to_string(),
             theme: "blackshield".to_string(),
             filesystem: FilesystemConfig::default(),
+            edit: EditConfig::default(),
             autonomy: AutonomyConfig::default(),
             swarm: crate::swarm::SwarmConfig::default(),
             context_compression: crate::memory::compression::ContextCompressionConfig::default(),
@@ -1437,6 +1459,28 @@ mod tests {
         .expect("configured autonomy config");
         assert_eq!(configured.headless_stream_stall_retries, 0);
         assert_eq!(configured.headless_stream_stall_timeout_secs, 0);
+    }
+
+    #[test]
+    fn edit_pruning_defaults_partial_config_and_zeroes_load() {
+        let defaults: EditConfig = toml::from_str("").expect("default edit config");
+        assert_eq!(defaults.undo_retention_days, 14);
+        assert_eq!(defaults.undo_max_snapshots_per_file, 20);
+        assert_eq!(defaults.undo_max_total_bytes, 512 * 1024 * 1024);
+
+        let partial: EditConfig =
+            toml::from_str("undo_max_snapshots_per_file = 3").expect("partial edit config");
+        assert_eq!(partial.undo_retention_days, 14);
+        assert_eq!(partial.undo_max_snapshots_per_file, 3);
+        assert_eq!(partial.undo_max_total_bytes, 512 * 1024 * 1024);
+
+        let disabled: EditConfig = toml::from_str(
+            "undo_retention_days = 0\nundo_max_snapshots_per_file = 0\nundo_max_total_bytes = 0",
+        )
+        .expect("disabled pruning config");
+        assert_eq!(disabled.undo_retention_days, 0);
+        assert_eq!(disabled.undo_max_snapshots_per_file, 0);
+        assert_eq!(disabled.undo_max_total_bytes, 0);
     }
 
     #[test]
