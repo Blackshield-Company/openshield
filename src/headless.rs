@@ -175,7 +175,7 @@ async fn run_headless_inner(
     let model_for_blocking = model.clone();
 
     let handle = tokio::task::spawn_blocking(
-        move || -> Result<(String, usize, Option<String>, u64, u64, Option<f64>)> {
+        move || -> Result<(String, usize, Option<String>, u64, u64, Option<f64>, u64, u64)> {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -295,7 +295,9 @@ async fn run_headless_inner(
                 let response = match turn_result {
                     Ok(r) => {
                         consecutive_errors = 0;
-                        output_tokens += r.total_tokens;
+                        if crate::providers::session_token_usage().output_tokens == 0 {
+                            output_tokens += r.total_tokens;
+                        }
                         if r.total_cost_usd > 0.0 {
                             cost_usd += r.total_cost_usd;
                             saw_cost = true;
@@ -351,7 +353,13 @@ async fn run_headless_inner(
 
             let session = crate::providers::session_token_usage();
             let input_tokens = session.input_tokens;
-            let output_tokens = output_tokens.max(session.output_tokens);
+            let output_tokens = if session.output_tokens > 0 {
+                session.output_tokens
+            } else {
+                output_tokens
+            };
+            let reasoning_tokens = session.reasoning_tokens;
+            let cache_read_tokens = session.cache_read_tokens;
             let cost_usd = if session.cost_usd > 0.0 {
                 Some(session.cost_usd)
             } else if saw_cost {
@@ -366,16 +374,41 @@ async fn run_headless_inner(
                 input_tokens,
                 output_tokens,
                 cost_usd,
+                reasoning_tokens,
+                cache_read_tokens,
             ))
         })
         },
     );
 
-    let (mut summary, turn, input_tokens, output_tokens, cost_usd) = match handle.await {
-        Ok(Ok((summary, turn, None, input_tokens, output_tokens, cost_usd))) => {
-            (summary, turn, input_tokens, output_tokens, cost_usd)
-        }
-        Ok(Ok((_, turn, Some(err), _, _, _))) => {
+    let (
+        mut summary,
+        turn,
+        input_tokens,
+        output_tokens,
+        cost_usd,
+        reasoning_tokens,
+        cache_read_tokens,
+    ) = match handle.await {
+        Ok(Ok((
+            summary,
+            turn,
+            None,
+            input_tokens,
+            output_tokens,
+            cost_usd,
+            reasoning_tokens,
+            cache_read_tokens,
+        ))) => (
+            summary,
+            turn,
+            input_tokens,
+            output_tokens,
+            cost_usd,
+            reasoning_tokens,
+            cache_read_tokens,
+        ),
+        Ok(Ok((_, turn, Some(err), _, _, _, _, _))) => {
             emit(
                 &event_tx,
                 HeadlessEvent::Error {
@@ -490,8 +523,8 @@ async fn run_headless_inner(
             timestamp: now(),
             input_tokens,
             output_tokens,
-            reasoning_tokens: 0,
-            cache_read_tokens: 0,
+            reasoning_tokens,
+            cache_read_tokens,
             cost_usd,
         },
     );

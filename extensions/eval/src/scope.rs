@@ -59,6 +59,31 @@ pub fn collateral_files(changed: &[String], scope: &[String], hidden: &[String])
     out
 }
 
+pub fn is_stray_name(path: &str) -> bool {
+    let normalized = normalize_rel(path);
+    let name = normalized.rsplit('/').next().unwrap_or(&normalized);
+    name.ends_with(".openshield_backup")
+        || name.ends_with(".orig")
+        || name.ends_with(".rej")
+        || name.ends_with(".bak")
+}
+
+pub fn stray_files(changed: &[String], untracked: &[String]) -> Vec<String> {
+    let untracked: std::collections::BTreeSet<String> =
+        untracked.iter().map(|path| normalize_rel(path)).collect();
+    let mut out: Vec<String> = changed
+        .iter()
+        .filter(|path| {
+            let path = normalize_rel(path);
+            untracked.contains(&path) && is_stray_name(&path)
+        })
+        .map(|path| normalize_rel(path))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 pub fn walk_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     if !root.is_dir() {
         return Ok(Vec::new());
@@ -126,5 +151,39 @@ mod tests {
             collateral_files(&changed, &scope, &hidden),
             vec!["README.md".to_string()]
         );
+    }
+
+    #[test]
+    fn stray_backups_stay_collateral_and_need_untracked() {
+        let scope = vec!["src/app.txt".to_string()];
+        let hidden = Vec::new();
+        assert!(is_collateral("src/app.openshield_backup", &scope, &hidden));
+        assert!(is_stray_name("src/app.openshield_backup"));
+        assert!(is_stray_name("file.orig"));
+        assert!(is_stray_name("dir/file.rej"));
+        assert!(is_stray_name("notes.bak"));
+        assert!(!is_stray_name("file.backup"));
+        assert!(!is_stray_name("src/app.txt"));
+        let changed = vec![
+            "src/app.txt".into(),
+            "src/app.openshield_backup".into(),
+            "notes.bak".into(),
+            "tracked.orig".into(),
+            "extra.txt".into(),
+        ];
+        let untracked = vec![
+            "src/app.openshield_backup".into(),
+            "notes.bak".into(),
+            "extra.txt".into(),
+        ];
+        assert_eq!(
+            stray_files(&changed, &untracked),
+            vec![
+                "notes.bak".to_string(),
+                "src/app.openshield_backup".to_string(),
+            ]
+        );
+        assert!(is_collateral("src/app.openshield_backup", &scope, &hidden));
+        assert!(is_collateral("notes.bak", &scope, &hidden));
     }
 }

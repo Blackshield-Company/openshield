@@ -33,6 +33,8 @@ pub struct RunRecord {
     pub event_type_counts: BTreeMap<String, u64>,
     pub changed_files: Vec<String>,
     pub collateral_files: Vec<String>,
+    #[serde(default)]
+    pub stray_files: Vec<String>,
     pub regression_before: Option<bool>,
     pub regression_after: Option<bool>,
     pub broke_tests: bool,
@@ -67,6 +69,7 @@ impl RunRecord {
             event_type_counts: BTreeMap::new(),
             changed_files: Vec::new(),
             collateral_files: Vec::new(),
+            stray_files: Vec::new(),
             regression_before: None,
             regression_after: None,
             broke_tests: false,
@@ -147,8 +150,8 @@ pub fn render_summary(records: &[RunRecord]) -> String {
 
     let mut out = String::from("# Heatrun summary\n\n");
     out.push_str("## Harnesses\n\n");
-    out.push_str("| harness | runs | pass rate | median wall secs | input tokens | output tokens | tool calls | approvals | collateral runs | broke tests |\n");
-    out.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+    out.push_str("| harness | runs | pass rate | median wall secs | input tokens | output tokens | tool calls | approvals | collateral runs | broke tests | runs with stray files |\n");
+    out.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
     for harness in &harnesses {
         let rows: Vec<&RunRecord> = records.iter().filter(|r| &r.harness == harness).collect();
         let runs = rows.len();
@@ -163,8 +166,9 @@ pub fn render_summary(records: &[RunRecord]) -> String {
             .filter(|r| !r.collateral_files.is_empty())
             .count();
         let broke = rows.iter().filter(|r| r.broke_tests).count();
+        let stray = rows.iter().filter(|r| !r.stray_files.is_empty()).count();
         out.push_str(&format!(
-            "| {harness} | {runs} | {} | {:.1} | {input} | {output} | {tools} | {approvals} | {collateral} | {broke} |\n",
+            "| {harness} | {runs} | {} | {:.1} | {input} | {output} | {tools} | {approvals} | {collateral} | {broke} | {stray} |\n",
             pass_rate(passes, runs),
             median(&walls),
         ));
@@ -221,7 +225,7 @@ fn escape_cell(text: &str) -> String {
     text.replace('|', "\\|")
 }
 
-const CSV_HEADER: &str = "task_id,source,origin,harness,model,started_at,wall_secs,status,hidden_test_pass,input_tokens,output_tokens,reasoning_tokens,cache_read_tokens,cache_write_tokens,cost_usd,tool_calls,approvals_requested,turns,exit_code,timed_out,error,event_type_counts,changed_files,collateral_files,regression_before,regression_after,broke_tests,diff_lines_added,diff_lines_removed";
+const CSV_HEADER: &str = "task_id,source,origin,harness,model,started_at,wall_secs,status,hidden_test_pass,input_tokens,output_tokens,reasoning_tokens,cache_read_tokens,cache_write_tokens,cost_usd,tool_calls,approvals_requested,turns,exit_code,timed_out,error,event_type_counts,changed_files,collateral_files,stray_files,regression_before,regression_after,broke_tests,diff_lines_added,diff_lines_removed";
 
 pub fn records_to_csv(records: &[RunRecord]) -> String {
     let mut out = String::from(CSV_HEADER);
@@ -252,6 +256,7 @@ pub fn records_to_csv(records: &[RunRecord]) -> String {
             map_field(&record.event_type_counts),
             record.changed_files.join(";"),
             record.collateral_files.join(";"),
+            record.stray_files.join(";"),
             opt_bool(record.regression_before),
             opt_bool(record.regression_after),
             record.broke_tests.to_string(),
@@ -402,21 +407,29 @@ mod tests {
 
     #[test]
     fn summary_and_csv_flatten_lists() {
-        let records = vec![
+        let mut records = vec![
             rec("b", "opencode", "timeout", 9, false, false),
             rec("a", "openshield", "pass", 1, true, false),
             rec("a", "opencode", "fail", 3, false, true),
             rec("b", "openshield", "pass", 5, false, false),
         ];
+        records[1]
+            .stray_files
+            .push("src/app.openshield_backup".into());
         let md = render_summary(&records);
+        assert!(md.contains("runs with stray files"));
         assert!(md.contains("| openshield | 2 | 100.0% | 3.0 |"));
+        assert!(md.contains("| openshield | 2 | 100.0% | 3.0 | 20 | 8 | 4 | 2 | 1 | 0 | 1 |"));
         assert!(md.contains("| opencode | 2 | 0.0% | 6.0 |"));
+        assert!(md.contains("| opencode | 2 | 0.0% | 6.0 | 20 | 8 | 4 | 2 | 0 | 1 | 0 |"));
         assert!(md.contains("| a | fail | pass |"));
         assert!(md.contains("| b | timeout | pass |"));
         assert!(md.contains("a: origin-1"));
         let csv = records_to_csv(&records);
         assert!(csv.lines().next().unwrap().contains("changed_files"));
+        assert!(csv.lines().next().unwrap().contains("stray_files"));
         assert!(csv.contains("src/a.py;extra.txt"));
+        assert!(csv.contains("src/app.openshield_backup"));
         assert_eq!(csv.lines().count(), 5);
     }
 }
