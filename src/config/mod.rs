@@ -415,8 +415,7 @@ pub struct ModelConfig {
 fn expand_tilde_path(path: &std::path::Path) -> std::path::PathBuf {
     let s = path.to_string_lossy();
     if s == "~" || s.starts_with("~/") {
-        let expanded = shellexpand::tilde(&s).to_string();
-        std::path::PathBuf::from(expanded)
+        crate::paths::resolve_user_path(&s)
     } else {
         path.to_path_buf()
     }
@@ -497,7 +496,9 @@ impl Config {
             // If env_file is specified, load it
             if let Some(env_file) = &provider.env_file {
                 let env_path = if env_file.starts_with("/") || env_file.starts_with("~") {
-                    shellexpand::tilde(env_file).to_string()
+                    crate::paths::resolve_user_path(env_file)
+                        .to_string_lossy()
+                        .to_string()
                 } else {
                     let config_dir = crate::paths::config_dir()
                         .unwrap_or_else(|| PathBuf::from(".").join("openshield"));

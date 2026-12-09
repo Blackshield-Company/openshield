@@ -493,7 +493,7 @@ async fn check_channels() -> Vec<CheckResult> {
     let allow_path = if config.gateway.allowlist_path.trim().is_empty() {
         crate::gateway::allowlist::default_path()
     } else {
-        std::path::PathBuf::from(shellexpand::tilde(&config.gateway.allowlist_path).as_ref())
+        crate::paths::resolve_user_path(&config.gateway.allowlist_path)
     };
     if allow_path.exists() {
         #[cfg(unix)]

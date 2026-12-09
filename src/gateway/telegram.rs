@@ -399,9 +399,8 @@ async fn download_file(
     is_image: bool,
 ) -> Result<Option<crate::gateway::adapter::Attachment>> {
     let file = bot.get_file(file_id.to_owned().into()).await?;
-    let dir = dirs::data_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("openshield")
+    let dir = crate::paths::data_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from(".").join("openshield"))
         .join("inbox");
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(format!(

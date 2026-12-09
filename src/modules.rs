@@ -21,12 +21,15 @@ pub fn host_from_parts(config: &Config, config_dir: Option<std::path::PathBuf>) 
             ));
         }
     }
-    ModuleHost::new(
-        config.memory_db_path.clone(),
-        config.modules.clone(),
-        config_dir,
-    )
-    .with_model_cost_rates(rates)
+    let mut modules = config.modules.clone();
+    #[cfg(all(unix, not(target_os = "android")))]
+    if modules.guard.policy == std::path::Path::new("~/.config/openshield/guard.toml") {
+        modules.guard.policy = config_dir.as_deref().map_or_else(
+            || crate::paths::resolve_user_path("~/.config/openshield/guard.toml"),
+            |dir| dir.join("guard.toml"),
+        );
+    }
+    ModuleHost::new(config.memory_db_path.clone(), modules, config_dir).with_model_cost_rates(rates)
 }
 
 /// Module ids that have a compiled crate in this build.

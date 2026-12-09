@@ -17,9 +17,8 @@ use crate::gateway::platform::Platform;
 
 /// Default path: `$XDG_CONFIG_HOME/openshield/channels-allowlist.toml`.
 pub fn default_path() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("openshield")
+    crate::paths::config_dir()
+        .unwrap_or_else(|| PathBuf::from(".").join("openshield"))
         .join("channels-allowlist.toml")
 }
 
@@ -81,7 +80,7 @@ pub fn from_config(config: &crate::config::Config) -> Result<Allowlist> {
     let path = if config.gateway.allowlist_path.trim().is_empty() {
         default_path()
     } else {
-        PathBuf::from(shellexpand::tilde(&config.gateway.allowlist_path).as_ref())
+        crate::paths::resolve_user_path(&config.gateway.allowlist_path)
     };
     let mut seeded = BTreeMap::new();
     seed(

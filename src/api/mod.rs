@@ -122,7 +122,7 @@ impl AppState {
     pub fn config_path(&self) -> Option<std::path::PathBuf> {
         match &self.config_dir {
             Some(dir) => Some(dir.join("config.toml")),
-            None => dirs::config_dir().map(|d| d.join("openshield").join("config.toml")),
+            None => crate::paths::config_dir().map(|d| d.join("config.toml")),
         }
     }
 
