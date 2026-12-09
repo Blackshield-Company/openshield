@@ -16,6 +16,8 @@ use crate::config::ProviderKind;
 static TOTAL_TOKENS_SPENT: AtomicU64 = AtomicU64::new(0);
 static TOTAL_PROMPT_TOKENS: AtomicU64 = AtomicU64::new(0);
 static TOTAL_COMPLETION_TOKENS: AtomicU64 = AtomicU64::new(0);
+static TOTAL_REASONING_TOKENS: AtomicU64 = AtomicU64::new(0);
+static TOTAL_CACHED_TOKENS: AtomicU64 = AtomicU64::new(0);
 static TOTAL_ESTIMATED_COST_USD: AtomicU64 = AtomicU64::new(0);
 
 /// Per-request cost tracking info.
@@ -26,6 +28,10 @@ pub struct CostInfo {
     #[allow(dead_code)]
     pub completion_tokens: u32,
     pub total_tokens: u32,
+    /// Reasoning tokens reported by the provider, when present.
+    pub reasoning_tokens: u32,
+    /// Cached prompt tokens reported by the provider, when present.
+    pub cached_tokens: u32,
     /// Estimated cost in USD (input + output).
     pub estimated_cost_usd: f64,
 }
@@ -35,6 +41,8 @@ pub fn track_usage(cost: &CostInfo) {
     TOTAL_TOKENS_SPENT.fetch_add(cost.total_tokens as u64, Ordering::Relaxed);
     TOTAL_PROMPT_TOKENS.fetch_add(cost.prompt_tokens as u64, Ordering::Relaxed);
     TOTAL_COMPLETION_TOKENS.fetch_add(cost.completion_tokens as u64, Ordering::Relaxed);
+    TOTAL_REASONING_TOKENS.fetch_add(cost.reasoning_tokens as u64, Ordering::Relaxed);
+    TOTAL_CACHED_TOKENS.fetch_add(cost.cached_tokens as u64, Ordering::Relaxed);
     let cents = (cost.estimated_cost_usd * 1_000_000.0) as u64;
     TOTAL_ESTIMATED_COST_USD.fetch_add(cents, Ordering::Relaxed);
 }
@@ -43,6 +51,8 @@ pub fn track_usage(cost: &CostInfo) {
 pub struct SessionTokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub cache_read_tokens: u64,
     pub cost_usd: f64,
 }
 
@@ -51,6 +61,8 @@ pub fn session_token_usage() -> SessionTokenUsage {
     SessionTokenUsage {
         input_tokens: TOTAL_PROMPT_TOKENS.load(Ordering::Relaxed),
         output_tokens: TOTAL_COMPLETION_TOKENS.load(Ordering::Relaxed),
+        reasoning_tokens: TOTAL_REASONING_TOKENS.load(Ordering::Relaxed),
+        cache_read_tokens: TOTAL_CACHED_TOKENS.load(Ordering::Relaxed),
         cost_usd: TOTAL_ESTIMATED_COST_USD.load(Ordering::Relaxed) as f64 / 1_000_000.0,
     }
 }
@@ -68,6 +80,8 @@ pub fn reset_session_usage() {
     TOTAL_TOKENS_SPENT.store(0, Ordering::Relaxed);
     TOTAL_PROMPT_TOKENS.store(0, Ordering::Relaxed);
     TOTAL_COMPLETION_TOKENS.store(0, Ordering::Relaxed);
+    TOTAL_REASONING_TOKENS.store(0, Ordering::Relaxed);
+    TOTAL_CACHED_TOKENS.store(0, Ordering::Relaxed);
     TOTAL_ESTIMATED_COST_USD.store(0, Ordering::Relaxed);
 }
 
@@ -90,6 +104,131 @@ fn estimate_cost(model: &str, prompt_tokens: u32, completion_tokens: u32) -> f64
     let prompt_cost = prompt_tokens as f64 / 1000.0 * input_per_1k;
     let completion_cost = completion_tokens as f64 / 1000.0 * output_per_1k;
     prompt_cost + completion_cost
+}
+
+struct StreamUsage {
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    total_tokens: u32,
+    reasoning_tokens: u32,
+    cached_tokens: u32,
+}
+
+fn json_u32(value: &serde_json::Value, key: &str) -> u32 {
+    value.get(key).and_then(|v| v.as_u64()).unwrap_or(0) as u32
+}
+
+fn nested_u32(value: &serde_json::Value, parent: &str, key: &str) -> u32 {
+    value
+        .get(parent)
+        .and_then(|d| d.get(key))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32
+}
+
+fn usage_object_tokens(usage: &serde_json::Value) -> StreamUsage {
+    StreamUsage {
+        prompt_tokens: json_u32(usage, "prompt_tokens").max(json_u32(usage, "input_tokens")),
+        completion_tokens: json_u32(usage, "completion_tokens")
+            .max(json_u32(usage, "output_tokens")),
+        total_tokens: json_u32(usage, "total_tokens"),
+        reasoning_tokens: nested_u32(usage, "completion_tokens_details", "reasoning_tokens")
+            .max(nested_u32(
+                usage,
+                "output_tokens_details",
+                "reasoning_tokens",
+            ))
+            .max(json_u32(usage, "reasoning_tokens")),
+        cached_tokens: nested_u32(usage, "prompt_tokens_details", "cached_tokens")
+            .max(nested_u32(usage, "input_tokens_details", "cached_tokens"))
+            .max(json_u32(usage, "cache_read_input_tokens"))
+            .max(json_u32(usage, "cached_tokens")),
+    }
+}
+
+fn usage_is_empty(usage: &StreamUsage) -> bool {
+    usage.prompt_tokens == 0
+        && usage.completion_tokens == 0
+        && usage.total_tokens == 0
+        && usage.reasoning_tokens == 0
+        && usage.cached_tokens == 0
+}
+
+fn object_usage(value: Option<&serde_json::Value>) -> Option<&serde_json::Value> {
+    value.filter(|v| v.is_object())
+}
+
+fn stream_usage_from_event(kind: &ProviderKind, event: &serde_json::Value) -> Option<StreamUsage> {
+    let ty = event.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    let usage = match kind {
+        ProviderKind::OpenAiCompatible | ProviderKind::XaiOauth => {
+            object_usage(event.get("usage"))?
+        }
+        ProviderKind::Anthropic => {
+            if ty == "message_start" {
+                let usage = object_usage(event.get("message").and_then(|m| m.get("usage")))?;
+                let mut parsed = usage_object_tokens(usage);
+                parsed.completion_tokens = 0;
+                parsed.reasoning_tokens = 0;
+                parsed.total_tokens = parsed.prompt_tokens;
+                return if usage_is_empty(&parsed) {
+                    None
+                } else {
+                    Some(parsed)
+                };
+            } else if ty == "message_delta" {
+                let usage = object_usage(event.get("usage"))?;
+                let mut parsed = usage_object_tokens(usage);
+                parsed.prompt_tokens = 0;
+                parsed.cached_tokens = 0;
+                parsed.total_tokens = parsed.completion_tokens;
+                return if usage_is_empty(&parsed) {
+                    None
+                } else {
+                    Some(parsed)
+                };
+            } else {
+                object_usage(event.get("usage"))?
+            }
+        }
+        ProviderKind::OpenAiCodex => {
+            if ty != "response.completed" {
+                return None;
+            }
+            object_usage(
+                event
+                    .get("response")
+                    .and_then(|r| r.get("usage"))
+                    .or_else(|| event.get("usage")),
+            )?
+        }
+        ProviderKind::Gemini => return None,
+    };
+    let parsed = usage_object_tokens(usage);
+    if usage_is_empty(&parsed) {
+        None
+    } else {
+        Some(parsed)
+    }
+}
+
+fn record_stream_usage(model: &str, kind: &ProviderKind, event: &serde_json::Value) {
+    let Some(usage) = stream_usage_from_event(kind, event) else {
+        return;
+    };
+    let total = if usage.total_tokens > 0 {
+        usage.total_tokens
+    } else {
+        usage.prompt_tokens.saturating_add(usage.completion_tokens)
+    };
+    track_usage(&CostInfo {
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        total_tokens: total,
+        reasoning_tokens: usage.reasoning_tokens,
+        cached_tokens: usage.cached_tokens,
+        estimated_cost_usd: estimate_cost(model, usage.prompt_tokens, usage.completion_tokens),
+    });
 }
 
 /// A chunk from a streaming response, tagged as reasoning or content.
@@ -727,6 +866,9 @@ impl Provider {
                 if let Some(ref effort) = request.reasoning_effort {
                     body["reasoning_effort"] = json!(effort);
                 }
+                if request.stream {
+                    body["stream_options"] = json!({"include_usage": true});
+                }
                 body
             }
             ProviderKind::Anthropic => {
@@ -1145,6 +1287,8 @@ impl Provider {
                 prompt_tokens: usage.prompt_tokens,
                 completion_tokens: usage.completion_tokens,
                 total_tokens: usage.total_tokens,
+                reasoning_tokens: 0,
+                cached_tokens: 0,
                 estimated_cost_usd: estimate_cost(
                     &request.model,
                     usage.prompt_tokens,
@@ -1313,6 +1457,7 @@ impl Provider {
                         continue;
                     }
                     if let Ok(event) = serde_json::from_str::<serde_json::Value>(data) {
+                        record_stream_usage(&request.model, &self.kind, &event);
                         let delta_content = match self.kind {
                             ProviderKind::OpenAiCompatible | ProviderKind::XaiOauth => {
                                 // Stream both content and reasoning_content (Kimi thinking)
@@ -1518,6 +1663,7 @@ impl Provider {
             anyhow::bail!("{}", format_api_error(status, &body_text));
         }
 
+        let model = request.model.clone();
         // Spawn the streaming work in a background task so the caller can start receiving immediately
         tokio::spawn(async move {
             let mut stream = response.bytes_stream();
@@ -1602,6 +1748,7 @@ impl Provider {
                             push_unparsed(&mut unparsed, data);
                             continue;
                         };
+                        record_stream_usage(&model, &kind, &event);
                         {
                             match kind {
                                 ProviderKind::OpenAiCompatible | ProviderKind::XaiOauth => {
@@ -2564,6 +2711,139 @@ mod tests {
         let body = provider.build_chat_body(&request);
         assert_eq!(body["model"], "gpt-4");
         assert!(!body["messages"].as_array().unwrap().is_empty());
+        assert!(body.get("stream_options").is_none());
+    }
+
+    #[test]
+    fn open_ai_compatible_stream_body_includes_stream_options() {
+        let provider = Provider::new(
+            "openai".to_string(),
+            "https://api.openai.com/v1".to_string(),
+            "key".to_string(),
+            ProviderKind::OpenAiCompatible,
+            HashMap::new(),
+        );
+        let request = ChatRequest::new(
+            "gpt-4o".to_string(),
+            vec![Message {
+                role: "user".to_string(),
+                content: "hi".to_string(),
+                images: None,
+                tool_call_id: None,
+                tool_calls: None,
+                reasoning_content: None,
+            }],
+            true,
+        );
+        let body = provider.build_chat_body(&request);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+
+        let xai = Provider::new(
+            "xai".to_string(),
+            "https://api.x.ai/v1".to_string(),
+            "key".to_string(),
+            ProviderKind::XaiOauth,
+            HashMap::new(),
+        );
+        assert_eq!(
+            xai.build_chat_body(&request)["stream_options"]["include_usage"],
+            true
+        );
+
+        let anthropic = Provider::new(
+            "anthropic".to_string(),
+            "https://api.anthropic.com/v1".to_string(),
+            "key".to_string(),
+            ProviderKind::Anthropic,
+            HashMap::new(),
+        );
+        assert!(
+            anthropic
+                .build_chat_body(&request)
+                .get("stream_options")
+                .is_none()
+        );
+        let codex = Provider::new(
+            "codex".to_string(),
+            "https://chatgpt.com/backend-api/codex".to_string(),
+            "key".to_string(),
+            ProviderKind::OpenAiCodex,
+            HashMap::new(),
+        );
+        assert!(
+            codex
+                .build_chat_body(&request)
+                .get("stream_options")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn stream_usage_reads_openai_anthropic_and_responses() {
+        let openai = serde_json::json!({
+            "usage": {
+                "prompt_tokens": 9,
+                "completion_tokens": 4,
+                "total_tokens": 13,
+                "completion_tokens_details": {"reasoning_tokens": 2},
+                "prompt_tokens_details": {"cached_tokens": 5}
+            }
+        });
+        let parsed = stream_usage_from_event(&ProviderKind::OpenAiCompatible, &openai).unwrap();
+        assert_eq!(parsed.prompt_tokens, 9);
+        assert_eq!(parsed.completion_tokens, 4);
+        assert_eq!(parsed.reasoning_tokens, 2);
+        assert_eq!(parsed.cached_tokens, 5);
+        assert!(
+            stream_usage_from_event(
+                &ProviderKind::OpenAiCompatible,
+                &serde_json::json!({"usage": null})
+            )
+            .is_none()
+        );
+
+        let start = serde_json::json!({
+            "type": "message_start",
+            "message": {"usage": {"input_tokens": 8, "output_tokens": 1, "cache_read_input_tokens": 3}}
+        });
+        let parsed = stream_usage_from_event(&ProviderKind::Anthropic, &start).unwrap();
+        assert_eq!(parsed.prompt_tokens, 8);
+        assert_eq!(parsed.completion_tokens, 0);
+        assert_eq!(parsed.cached_tokens, 3);
+
+        let delta = serde_json::json!({
+            "type": "message_delta",
+            "usage": {"output_tokens": 6}
+        });
+        let parsed = stream_usage_from_event(&ProviderKind::Anthropic, &delta).unwrap();
+        assert_eq!(parsed.prompt_tokens, 0);
+        assert_eq!(parsed.completion_tokens, 6);
+
+        let done = serde_json::json!({
+            "type": "response.completed",
+            "response": {
+                "usage": {
+                    "input_tokens": 7,
+                    "output_tokens": 2,
+                    "total_tokens": 9,
+                    "output_tokens_details": {"reasoning_tokens": 1},
+                    "input_tokens_details": {"cached_tokens": 4}
+                }
+            }
+        });
+        let parsed = stream_usage_from_event(&ProviderKind::OpenAiCodex, &done).unwrap();
+        assert_eq!(parsed.prompt_tokens, 7);
+        assert_eq!(parsed.completion_tokens, 2);
+        assert_eq!(parsed.reasoning_tokens, 1);
+        assert_eq!(parsed.cached_tokens, 4);
+        assert!(
+            stream_usage_from_event(
+                &ProviderKind::Gemini,
+                &serde_json::json!({"usageMetadata": {"totalTokenCount": 3}})
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -2733,5 +3013,46 @@ mod tests {
             serde_json::from_str(raw.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(body["model"], "grok-4.7");
         assert_eq!(body["reasoning_effort"], "xhigh");
+        assert_eq!(body["stream_options"]["include_usage"], true);
+    }
+
+    #[tokio::test]
+    async fn sse_usage_chunk_updates_session_counters() {
+        reset_session_usage();
+        let fixture = sse(&[
+            r#"{"id":"1","choices":[{"index":0,"delta":{"content":"Hi"}}]}"#,
+            r#"{"id":"1","choices":[],"usage":{"prompt_tokens":11,"completion_tokens":4,"total_tokens":15,"completion_tokens_details":{"reasoning_tokens":2},"prompt_tokens_details":{"cached_tokens":3}}}"#,
+            "[DONE]",
+        ]);
+        let base = spawn_raw_server("text/event-stream", fixture.clone());
+        let (content, _, _, _) = collect_realtime(base, ProviderKind::OpenAiCompatible).await;
+        assert_eq!(content, "Hi");
+        let usage = session_token_usage();
+        assert_eq!(usage.input_tokens, 11);
+        assert_eq!(usage.output_tokens, 4);
+        assert_eq!(usage.reasoning_tokens, 2);
+        assert_eq!(usage.cache_read_tokens, 3);
+        assert!(usage.cost_usd > 0.0);
+        let (total, _) = get_session_usage();
+        assert_eq!(total, 15);
+
+        reset_session_usage();
+        let base = spawn_raw_server("text/event-stream", fixture);
+        let p = Provider::new_without_cache(
+            "openai".to_string(),
+            base,
+            "test-key".to_string(),
+            ProviderKind::OpenAiCompatible,
+            HashMap::new(),
+        );
+        let mut req = test_request();
+        req.model = "gpt-4o".to_string();
+        let (chunks, _) = p.chat_stream(req).await.expect("chat_stream");
+        assert_eq!(chunks.join(""), "Hi");
+        let usage = session_token_usage();
+        assert_eq!(usage.input_tokens, 11);
+        assert_eq!(usage.output_tokens, 4);
+        assert_eq!(usage.reasoning_tokens, 2);
+        assert_eq!(usage.cache_read_tokens, 3);
     }
 }

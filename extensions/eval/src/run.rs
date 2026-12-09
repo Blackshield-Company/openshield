@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::harness::{Limits, build_harness};
 use crate::record::{RunRecord, broke_tests, derive_status, load_results, write_results_bundle};
-use crate::scope::{collateral_files, is_state_path, normalize_rel, walk_files};
+use crate::scope::{collateral_files, is_state_path, normalize_rel, stray_files, walk_files};
 use crate::suite::{Task, load_suite};
 
 const TEST_TIMEOUT_SECS: u64 = 600;
@@ -296,6 +296,7 @@ fn execute_pair(job: &Job, opts: &RunOptions) -> RunRecord {
             record.changed_files = diff.files.clone();
             record.collateral_files =
                 collateral_files(&diff.files, &task.scope, &task.hidden_paths());
+            record.stray_files = stray_files(&diff.files, &diff.untracked);
             record.diff_lines_added = diff.added;
             record.diff_lines_removed = diff.removed;
         }
@@ -353,11 +354,30 @@ fn execute_pair(job: &Job, opts: &RunOptions) -> RunRecord {
 
 struct DiffCapture {
     files: Vec<String>,
+    untracked: Vec<String>,
     added: u64,
     removed: u64,
 }
 
+fn list_untracked(repo: &Path) -> anyhow::Result<Vec<String>> {
+    let output = git(repo)
+        .args(["ls-files", "--others", "--exclude-standard"])
+        .output()?;
+    if !output.status.success() {
+        anyhow::bail!("git ls-files failed: {}", tail(&output.stderr));
+    }
+    let mut files: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(normalize_rel)
+        .filter(|path| !path.is_empty() && !is_state_path(path))
+        .collect();
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
 fn capture_diff(repo: &Path, base: &str, dest: &Path) -> anyhow::Result<DiffCapture> {
+    let untracked = list_untracked(repo)?;
     let add = git(repo).args(["add", "-A", "-N"]).output()?;
     if !add.status.success() {
         anyhow::bail!("git add -A -N failed: {}", tail(&add.stderr));
@@ -397,6 +417,7 @@ fn capture_diff(repo: &Path, base: &str, dest: &Path) -> anyhow::Result<DiffCapt
     std::fs::write(dest, &diff)?;
     Ok(DiffCapture {
         files,
+        untracked,
         added,
         removed,
     })
@@ -920,7 +941,7 @@ mod tests {
         let marker_s = marker.display().to_string();
         let args_s = args_log.display().to_string();
         let script = format!(
-            "#!/bin/sh\nprintf 'fixed\\n' > src/app.txt\nprintf 'noise\\n' > extra.txt\nprintf '%s\\n' '{{\"type\":\"tool_call\",\"name\":\"edit\",\"args\":\"src/app.txt\",\"turn\":1,\"timestamp\":\"t\"}}'\nprintf '%s\\n' '{{\"type\":\"approval_request\",\"tool\":\"edit\",\"turn\":1,\"timestamp\":\"t\"}}'\nprintf '%s\\n' '{{\"type\":\"complete\",\"summary\":\"done\",\"total_turns\":1,\"duration_secs\":1,\"timestamp\":\"t\",\"input_tokens\":12,\"output_tokens\":3,\"reasoning_tokens\":1,\"cache_read_tokens\":4,\"cost_usd\":0.02}}'\nprintf '%s\\n' \"$*\" > \"{args_s}\"\necho ran >> \"{marker_s}\"\n",
+            "#!/bin/sh\nprintf 'fixed\\n' > src/app.txt\nprintf 'noise\\n' > extra.txt\nprintf 'old\\n' > src/app.openshield_backup\nprintf '%s\\n' '{{\"type\":\"tool_call\",\"name\":\"edit\",\"args\":\"src/app.txt\",\"turn\":1,\"timestamp\":\"t\"}}'\nprintf '%s\\n' '{{\"type\":\"approval_request\",\"tool\":\"edit\",\"turn\":1,\"timestamp\":\"t\"}}'\nprintf '%s\\n' '{{\"type\":\"complete\",\"summary\":\"done\",\"total_turns\":1,\"duration_secs\":1,\"timestamp\":\"t\",\"input_tokens\":12,\"output_tokens\":3,\"reasoning_tokens\":1,\"cache_read_tokens\":4,\"cost_usd\":0.02}}'\nprintf '%s\\n' \"$*\" > \"{args_s}\"\necho ran >> \"{marker_s}\"\n",
         );
         let bin = root.join("fake-harness");
         write_script(&bin, &script);
@@ -956,7 +977,19 @@ mod tests {
         assert_eq!(record.approvals_requested, 1);
         assert_eq!(record.input_tokens, 12);
         assert_eq!(record.output_tokens, 3);
-        assert_eq!(record.collateral_files, vec!["extra.txt".to_string()]);
+        assert_eq!(
+            record.collateral_files,
+            vec![
+                "extra.txt".to_string(),
+                "src/app.openshield_backup".to_string(),
+            ]
+        );
+        assert_eq!(
+            record.stray_files,
+            vec!["src/app.openshield_backup".to_string()]
+        );
+        let summary = std::fs::read_to_string(out.join("summary.md")).unwrap();
+        assert!(summary.contains("runs with stray files"));
         assert!(record.changed_files.iter().any(|f| f == "src/app.txt"));
         assert!(record.diff_lines_added > 0);
         assert_eq!(record.regression_before, Some(true));
