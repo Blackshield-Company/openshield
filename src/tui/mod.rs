@@ -880,6 +880,7 @@ impl App {
             self.config.gateway.mcp = fresh.gateway.mcp.clone();
             self.config.tools_disabled = fresh.tools_disabled.clone();
             self.config.plugins_disabled = fresh.plugins_disabled.clone();
+            self.config.edit = fresh.edit.clone();
             crate::tools::apply_tool_policy(&fresh);
             self.mcp_pool.sync(&fresh).await;
         }

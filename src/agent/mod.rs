@@ -543,6 +543,7 @@ impl Agent {
             user_name: "user".to_string(),
             theme: "blackshield".to_string(),
             filesystem: crate::config::FilesystemConfig::default(),
+            edit: crate::config::EditConfig::default(),
             autonomy: crate::config::AutonomyConfig::default(),
             swarm: crate::swarm::SwarmConfig::default(),
             context_compression: crate::memory::compression::ContextCompressionConfig::default(),

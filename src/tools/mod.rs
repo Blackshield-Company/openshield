@@ -110,6 +110,7 @@ static DISABLED_TOOLS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// effect on the next turn without a restart.
 pub fn apply_tool_policy(config: &crate::config::Config) {
     set_disabled_tools(disabled_set(config));
+    edit::set_edit_config(&config.edit);
 }
 
 /// The deny list a config implies: `tools_disabled` as written (bare names
