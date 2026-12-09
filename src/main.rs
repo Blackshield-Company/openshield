@@ -232,6 +232,8 @@ enum Commands {
         /// Write output to file
         #[arg(short, long)]
         output: Option<String>,
+        #[arg(long)]
+        stream_stall_retries: Option<u32>,
     },
     /// Build a repo map of the codebase
     RepoMap {
@@ -1338,6 +1340,7 @@ async fn main() -> anyhow::Result<()> {
             max_turns,
             model,
             output,
+            stream_stall_retries,
         }) => {
             // `--json` promises NDJSON on stdout, so human-readable text goes
             // to stderr in that mode.
@@ -1359,6 +1362,9 @@ async fn main() -> anyhow::Result<()> {
                 timeout_secs: timeout,
                 model: model.clone(),
                 output_file: output,
+                stream_stall_retries,
+                stream_stall_timeout: None,
+                stream_retry_base_delay: None,
             };
             let provider = match crate::swarm::agent_runner::build_agent_provider(&cfg) {
                 Ok(p) => p,

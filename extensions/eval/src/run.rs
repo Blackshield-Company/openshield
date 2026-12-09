@@ -337,10 +337,7 @@ fn execute_pair(job: &Job, opts: &RunOptions) -> RunRecord {
                 .unwrap_or_else(|| "hidden test timed out".to_string()),
         );
     }
-    let saw_complete = record.event_type_counts.contains_key("complete")
-        || record.event_type_counts.contains_key("step_finish");
-    let harness_failed =
-        !step.timed_out && step.exit_code.is_some_and(|code| code != 0) && !saw_complete;
+    let harness_failed = !step.timed_out && step.exit_code.is_some_and(|code| code != 0);
     record.status = derive_status(
         false,
         step.timed_out,

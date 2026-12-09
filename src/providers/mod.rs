@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::cache::{ResponseCache, compute_cache_key};
 use crate::config::ProviderKind;
@@ -231,6 +231,11 @@ fn record_stream_usage(model: &str, kind: &ProviderKind, event: &serde_json::Val
     });
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamStall {
+    pub timeout: Duration,
+}
+
 /// A chunk from a streaming response, tagged as reasoning or content.
 #[derive(Debug, Clone)]
 pub enum StreamChunk {
@@ -246,6 +251,7 @@ pub enum StreamChunk {
     },
     /// Streaming is complete with a finish reason.
     Finish(String),
+    Stalled(StreamStall),
 }
 
 /// Text from an OpenAI-style `content` value: a plain string, or an array of
@@ -1564,6 +1570,40 @@ impl Provider {
         tokio::sync::mpsc::UnboundedReceiver<StreamChunk>,
         StreamMetrics,
     )> {
+        let (mut input, metrics) = self
+            .chat_stream_realtime_with_stall_timeout(request, Some(Duration::from_secs(120)))
+            .await?;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(chunk) = input.recv().await {
+                let stalled = matches!(chunk, StreamChunk::Stalled(_));
+                let chunk = match chunk {
+                    StreamChunk::Stalled(stall) => StreamChunk::Content(format!(
+                        "[⏱ Stream timed out after {}s of inactivity]",
+                        stall.timeout.as_secs()
+                    )),
+                    other => other,
+                };
+                if tx.send(chunk).is_err() {
+                    break;
+                }
+                if stalled {
+                    let _ = tx.send(StreamChunk::Finish("stop".to_string()));
+                    break;
+                }
+            }
+        });
+        Ok((rx, metrics))
+    }
+
+    pub async fn chat_stream_realtime_with_stall_timeout(
+        &self,
+        request: ChatRequest,
+        stall_timeout: Option<Duration>,
+    ) -> Result<(
+        tokio::sync::mpsc::UnboundedReceiver<StreamChunk>,
+        StreamMetrics,
+    )> {
         let _start_time = Instant::now();
         let messages_json = serde_json::to_string(&request.messages)
             .with_context(|| "Failed to serialize messages for cache key")?;
@@ -1685,40 +1725,45 @@ impl Provider {
             // Accumulate tool call fragments across SSE chunks, keyed by index
             let mut pending_tool_calls: HashMap<u32, AccumulatedToolCall> = HashMap::new();
 
-            // FIXED: Use a fixed deadline so empty keepalive chunks don't reset the timer
-            let stream_deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            let stream_deadline = stall_timeout.map(|timeout| std::time::Instant::now() + timeout);
             loop {
-                let remaining =
-                    stream_deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    let _ = tx.send(StreamChunk::Content(
-                        "[⏱ Stream timed out after 120s of inactivity]".to_string(),
-                    ));
-                    break;
-                }
-                match tokio::time::timeout(remaining, stream.next()).await {
-                    Ok(Some(Ok(c))) => buffer.extend_from_slice(&c),
-                    Ok(Some(Err(e))) => {
+                let next = if let Some(deadline) = stream_deadline {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        let _ = tx.send(StreamChunk::Stalled(StreamStall {
+                            timeout: stall_timeout.unwrap_or_default(),
+                        }));
+                        return;
+                    }
+                    match tokio::time::timeout(remaining, stream.next()).await {
+                        Ok(next) => next,
+                        Err(_) => {
+                            let _ = tx.send(StreamChunk::Stalled(StreamStall {
+                                timeout: stall_timeout.unwrap_or_default(),
+                            }));
+                            return;
+                        }
+                    }
+                } else {
+                    stream.next().await
+                };
+                match next {
+                    Some(Ok(c)) => buffer.extend_from_slice(&c),
+                    Some(Err(e)) => {
                         // CRITICAL FIX: Log chunk error and continue instead of killing the stream.
                         // Transient decode errors (malformed SSE boundaries, network hiccups)
                         // should not abort the entire response.
                         tracing::warn!("SSE chunk decode error (realtime): {}", e);
                         continue;
                     }
-                    Ok(None) => {
+                    None => {
                         // Stream ended normally. Terminate a final line that
                         // arrived without a trailing newline so it is still
                         // processed below instead of being dropped.
                         stream_done = true;
                         buffer.push(b'\n');
                     }
-                    Err(_) => {
-                        let _ = tx.send(StreamChunk::Content(
-                            "[⏱ Stream timed out after 120s of inactivity]".to_string(),
-                        ));
-                        break;
-                    }
-                };
+                }
 
                 // Process complete lines from buffer
                 while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
@@ -2264,9 +2309,37 @@ mod tests {
                     arguments,
                 } => tools.push((id, name, arguments)),
                 StreamChunk::Finish(f) => finishes.push(f),
+                StreamChunk::Stalled(_) => {}
             }
         }
         (content, reasoning, tools, finishes)
+    }
+
+    #[tokio::test]
+    async fn typed_stall_is_not_content_or_a_successful_finish() {
+        let base = spawn_raw_server(
+            "text/event-stream",
+            sse(&[r#"{"choices":[{"index":0,"delta":{"content":"partial"}}]}"#]),
+        );
+        let provider = Provider::new_without_cache(
+            "test".to_string(),
+            base,
+            "test-key".to_string(),
+            ProviderKind::OpenAiCompatible,
+            HashMap::new(),
+        );
+        let (mut rx, _) = provider
+            .chat_stream_realtime_with_stall_timeout(
+                test_request(),
+                Some(std::time::Duration::ZERO),
+            )
+            .await
+            .expect("stream starts");
+        assert!(matches!(
+            rx.recv().await,
+            Some(StreamChunk::Stalled(StreamStall { .. }))
+        ));
+        assert!(rx.recv().await.is_none());
     }
 
     #[tokio::test]

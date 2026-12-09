@@ -53,6 +53,11 @@ pub struct MockProvider {
     pub requests: Arc<Mutex<Vec<String>>>,
 }
 
+pub enum MockScript {
+    Message(serde_json::Value),
+    Stall(String),
+}
+
 impl MockProvider {
     pub async fn start(replies: Vec<String>) -> Self {
         let messages = replies
@@ -63,9 +68,13 @@ impl MockProvider {
     }
 
     pub async fn start_messages(messages: Vec<serde_json::Value>) -> Self {
+        Self::start_scripted(messages.into_iter().map(MockScript::Message).collect()).await
+    }
+
+    pub async fn start_scripted(scripts: Vec<MockScript>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let queue = Arc::new(Mutex::new(VecDeque::from(messages)));
+        let queue = Arc::new(Mutex::new(VecDeque::from(scripts)));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let (q, r) = (queue.clone(), requests.clone());
         tokio::spawn(async move {
@@ -104,35 +113,46 @@ impl MockProvider {
                     r.lock()
                         .unwrap()
                         .push(String::from_utf8_lossy(&buf[header_end..]).to_string());
-                    let message =
-                        q.lock().unwrap().pop_front().unwrap_or_else(
-                            || serde_json::json!({"role": "assistant", "content": ""}),
-                        );
-                    let finish_reason = if message.get("tool_calls").is_some() {
-                        "tool_calls"
-                    } else {
-                        "stop"
-                    };
-                    let body = serde_json::json!({
-                        "id": "mock-1",
-                        "object": "chat.completion",
-                        "created": 0,
-                        "model": "mock-model",
-                        "choices": [{
-                            "index": 0,
-                            "message": message,
-                            "finish_reason": finish_reason
-                        }],
-                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
-                    })
-                    .to_string();
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                    let _ = sock.shutdown().await;
+                    let script = q.lock().unwrap().pop_front().unwrap_or_else(|| {
+                        MockScript::Message(serde_json::json!({"role": "assistant", "content": ""}))
+                    });
+                    match script {
+                        MockScript::Message(message) => {
+                            let finish_reason = if message.get("tool_calls").is_some() {
+                                "tool_calls"
+                            } else {
+                                "stop"
+                            };
+                            let body = serde_json::json!({
+                                "id": "mock-1",
+                                "object": "chat.completion",
+                                "created": 0,
+                                "model": "mock-model",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": message,
+                                    "finish_reason": finish_reason
+                                }],
+                                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.shutdown().await;
+                        }
+                        MockScript::Stall(partial_sse) => {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{partial_sse}"
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.flush().await;
+                            while sock.read(&mut tmp).await.unwrap_or(0) > 0 {}
+                        }
+                    }
                 });
             }
         });

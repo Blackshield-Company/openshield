@@ -16,7 +16,7 @@
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -25,8 +25,7 @@ use crate::memory::{
     AuditRecord, MemoryStore, Message as MemoryMessage, ToolCall as MemoryToolCall,
 };
 use crate::providers::{
-    AccumulatedToolCall, ChatRequest, Message, Provider, StreamChunk, StreamMetrics,
-    ToolCallRequest,
+    ChatRequest, Message, Provider, StreamChunk, StreamMetrics, ToolCallRequest,
 };
 use crate::security::{SecurityDecision, SecurityEngine};
 use crate::skills::{SkillRegistry, format_skills_prompt};
@@ -58,6 +57,70 @@ pub type ApprovalGate = std::sync::Arc<
 
 const HEADLESS_CODING_PROMPT: &str = "You are OpenShield, a coding agent running non-interactively. Solve the user's request and verify it.\n\n## HEADLESS CODING RULES\n- Make the smallest change that fixes the described problem; do not redesign adjacent architecture or add unrequested improvements.\n- Preserve existing public types, function signatures, defaults, and caller compatibility unless an API change is explicitly requested. Never rewrite callers or tests merely to accommodate an unrequested API change.\n- Keep edits to relevant implementation and test files. Do not edit unrelated examples, documentation, or changelogs, and do not create scratch or stray files.\n- Do not commit unless the user explicitly asks.\n- Run the relevant tests, inspect the final changed-file list once for scope, then stop and finish with TASK_COMPLETE. Do not repeatedly rerun unchanged tests or continue broad research after verification.";
 
+#[derive(Debug)]
+pub(crate) struct StalledStreamError {
+    pub(crate) attempts: u32,
+    pub(crate) timeout: Duration,
+    pub(crate) deadline_exhausted: bool,
+}
+
+impl std::fmt::Display for StalledStreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.deadline_exhausted {
+            write!(
+                f,
+                "model stream stalled after {:?}; run deadline prevented another attempt ({} attempt(s) made)",
+                self.timeout, self.attempts
+            )
+        } else {
+            write!(
+                f,
+                "model stream stalled after {:?} on all {} attempt(s)",
+                self.timeout, self.attempts
+            )
+        }
+    }
+}
+
+impl std::error::Error for StalledStreamError {}
+
+struct CollectedStream {
+    content: String,
+    reasoning: String,
+    tool_calls: Vec<ToolCallRequest>,
+    finish_reason: Option<String>,
+    metrics: StreamMetrics,
+}
+
+fn stall_backoff(
+    retry: u32,
+    base: Duration,
+    jitter: Duration,
+    remaining: Option<Duration>,
+) -> Duration {
+    let exponent = retry.saturating_sub(1).min(31);
+    let multiplier = 1u128 << exponent;
+    let base_ms = base.as_millis().saturating_mul(multiplier);
+    let delay_ms = base_ms
+        .saturating_add(jitter.as_millis().min(250))
+        .min(Duration::from_secs(8).as_millis());
+    let delay = Duration::from_millis(delay_ms.min(u64::MAX as u128) as u64);
+    remaining.map_or(delay, |left| delay.min(left))
+}
+
+fn record_attempt_event(
+    buffered: bool,
+    tx: &mpsc::UnboundedSender<HarnessEvent>,
+    events: &mut Vec<HarnessEvent>,
+    event: HarnessEvent,
+) {
+    if buffered {
+        events.push(event);
+    } else {
+        let _ = tx.send(event);
+    }
+}
+
 /// Configuration for the harness engine.
 #[derive(Debug, Clone)]
 pub struct HarnessConfig {
@@ -77,6 +140,8 @@ pub struct HarnessConfig {
     pub secondary_models: Vec<String>,
     pub process_owner: Option<crate::process::ProcessOwner>,
     pub headless_mode: bool,
+    pub stream_stall_timeout: Option<Duration>,
+    pub stream_retry_base_delay: Option<Duration>,
 }
 
 impl Default for HarnessConfig {
@@ -91,6 +156,8 @@ impl Default for HarnessConfig {
             secondary_models: Vec::new(),
             process_owner: None,
             headless_mode: false,
+            stream_stall_timeout: None,
+            stream_retry_base_delay: None,
         }
     }
 }
@@ -435,6 +502,165 @@ impl HarnessEngine {
         })
     }
 
+    async fn collect_streaming_request(
+        &self,
+        request: ChatRequest,
+        tx: &mpsc::UnboundedSender<HarnessEvent>,
+        deadline: Option<tokio::time::Instant>,
+        emit_tool_calls: bool,
+    ) -> Result<CollectedStream> {
+        let max_attempts = if self.config.headless_mode {
+            self.app_config
+                .autonomy
+                .headless_stream_stall_retries
+                .saturating_add(1)
+                .max(1)
+        } else {
+            1
+        };
+        let stall_timeout = self.config.stream_stall_timeout.or_else(|| {
+            let secs = self.app_config.autonomy.headless_stream_stall_timeout_secs;
+            (secs > 0).then(|| Duration::from_secs(secs))
+        });
+        let base_delay = self
+            .config
+            .stream_retry_base_delay
+            .unwrap_or_else(|| Duration::from_secs(2));
+        let mut attempt = 1u32;
+        loop {
+            let (mut rx, metrics) = if self.config.headless_mode {
+                self.primary_provider
+                    .chat_stream_realtime_with_stall_timeout(request.clone(), stall_timeout)
+                    .await?
+            } else {
+                self.primary_provider
+                    .chat_stream_realtime(request.clone())
+                    .await?
+            };
+            let mut content = String::new();
+            let mut reasoning = String::new();
+            let mut tool_calls = Vec::new();
+            let mut finish_reason = None;
+            let mut pending_events = Vec::new();
+            let mut stalled = None;
+            while let Some(chunk) = rx.recv().await {
+                match chunk {
+                    StreamChunk::Reasoning(r) => {
+                        reasoning.push_str(&r);
+                        record_attempt_event(
+                            self.config.headless_mode,
+                            tx,
+                            &mut pending_events,
+                            HarnessEvent::ReasoningChunk(r),
+                        );
+                    }
+                    StreamChunk::Content(c) => {
+                        content.push_str(&c);
+                        record_attempt_event(
+                            self.config.headless_mode,
+                            tx,
+                            &mut pending_events,
+                            HarnessEvent::Chunk(c),
+                        );
+                    }
+                    StreamChunk::ToolCall {
+                        id,
+                        name,
+                        arguments,
+                    } => {
+                        if emit_tool_calls {
+                            record_attempt_event(
+                                self.config.headless_mode,
+                                tx,
+                                &mut pending_events,
+                                HarnessEvent::ToolCall {
+                                    id: id.clone(),
+                                    name: name.clone(),
+                                    arguments: arguments.clone(),
+                                },
+                            );
+                        }
+                        tool_calls.push(ToolCallRequest {
+                            id,
+                            r#type: "function".to_string(),
+                            function: crate::providers::ToolCallFunction { name, arguments },
+                        });
+                    }
+                    StreamChunk::Finish(fr) => {
+                        let terminal = matches!(
+                            fr.as_str(),
+                            "tool_calls"
+                                | "stop"
+                                | "end_turn"
+                                | "length"
+                                | "content_filter"
+                                | "error"
+                        );
+                        finish_reason = Some(fr);
+                        if terminal {
+                            break;
+                        }
+                    }
+                    StreamChunk::Stalled(stall) => {
+                        stalled = Some(stall);
+                        break;
+                    }
+                }
+            }
+            if let Some(stall) = stalled {
+                if attempt >= max_attempts {
+                    return Err(StalledStreamError {
+                        attempts: attempt,
+                        timeout: stall.timeout,
+                        deadline_exhausted: false,
+                    }
+                    .into());
+                }
+                let remaining =
+                    deadline.map(|end| end.saturating_duration_since(tokio::time::Instant::now()));
+                if remaining.is_some_and(|left| left.is_zero()) {
+                    return Err(StalledStreamError {
+                        attempts: attempt,
+                        timeout: stall.timeout,
+                        deadline_exhausted: true,
+                    }
+                    .into());
+                }
+                let jitter = if base_delay.is_zero() {
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis((Uuid::new_v4().as_u128() % 251) as u64)
+                };
+                let delay = stall_backoff(attempt, base_delay, jitter, remaining);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+                    return Err(StalledStreamError {
+                        attempts: attempt,
+                        timeout: stall.timeout,
+                        deadline_exhausted: true,
+                    }
+                    .into());
+                }
+                attempt += 1;
+                continue;
+            }
+            for event in pending_events {
+                let _ = tx.send(event);
+            }
+            let mut metrics = metrics;
+            metrics.tokens_generated = content.split_whitespace().count() as u32;
+            return Ok(CollectedStream {
+                content,
+                reasoning,
+                tool_calls,
+                finish_reason,
+                metrics,
+            });
+        }
+    }
+
     /// Run a single turn of the harness loop and emit streaming events via `tx`.
     /// The caller is responsible for applying the events to the UI/state.
     ///
@@ -445,6 +671,17 @@ impl HarnessEngine {
         user_message: &str,
         tx: mpsc::UnboundedSender<HarnessEvent>,
         persist: bool,
+    ) -> Result<HarnessResponse> {
+        self.run_turn_streaming_with_deadline(user_message, tx, persist, None)
+            .await
+    }
+
+    pub async fn run_turn_streaming_with_deadline(
+        &mut self,
+        user_message: &str,
+        tx: mpsc::UnboundedSender<HarnessEvent>,
+        persist: bool,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<HarnessResponse> {
         self.state.turn_count += 1;
         let _ = tx.send(HarnessEvent::Start);
@@ -470,80 +707,14 @@ impl HarnessEngine {
             reasoning_effort: self.reasoning_effort(),
         };
 
-        let (mut rx, mut primary_metrics) =
-            self.primary_provider.chat_stream_realtime(request).await?;
-        let mut primary_content = String::new();
-        let mut primary_reasoning = String::new();
-        let mut primary_tool_calls: Vec<ToolCallRequest> = Vec::new();
-        let mut primary_finish_reason: Option<String> = None;
-        let mut accumulated_tool_call: Option<AccumulatedToolCall> = None;
-
-        while let Some(chunk) = rx.recv().await {
-            match chunk {
-                StreamChunk::Reasoning(r) => {
-                    primary_reasoning.push_str(&r);
-                    let _ = tx.send(HarnessEvent::ReasoningChunk(r));
-                }
-                StreamChunk::Content(c) => {
-                    if primary_metrics.tokens_generated == 0 && !c.is_empty() {
-                        // first content chunk marker
-                    }
-                    primary_content.push_str(&c);
-                    let _ = tx.send(HarnessEvent::Chunk(c));
-                }
-                StreamChunk::ToolCall {
-                    id,
-                    name,
-                    arguments,
-                } => {
-                    let tool_call_id = id.clone();
-                    let tool_call_name = name.clone();
-                    let tool_call_args = arguments.clone();
-                    if let Some(prev) = accumulated_tool_call.take() {
-                        primary_tool_calls.push(ToolCallRequest {
-                            id: prev.id,
-                            r#type: "function".to_string(),
-                            function: crate::providers::ToolCallFunction {
-                                name: prev.name,
-                                arguments: prev.arguments,
-                            },
-                        });
-                    }
-                    accumulated_tool_call = Some(AccumulatedToolCall {
-                        id,
-                        name,
-                        arguments,
-                    });
-                    let _ = tx.send(HarnessEvent::ToolCall {
-                        id: tool_call_id,
-                        name: tool_call_name,
-                        arguments: tool_call_args,
-                    });
-                }
-                StreamChunk::Finish(fr) => {
-                    primary_finish_reason = Some(fr.clone());
-                    if fr == "tool_calls" {
-                        // Tool calls will be emitted when the stream ends normally.
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Flush any final accumulated tool call
-        if let Some(prev) = accumulated_tool_call.take() {
-            primary_tool_calls.push(ToolCallRequest {
-                id: prev.id,
-                r#type: "function".to_string(),
-                function: crate::providers::ToolCallFunction {
-                    name: prev.name,
-                    arguments: prev.arguments,
-                },
-            });
-        }
-
-        // Reconstruct the stream metrics if the provider didn't supply them
-        primary_metrics.tokens_generated = primary_content.split_whitespace().count() as u32;
+        let primary = self
+            .collect_streaming_request(request, &tx, deadline, true)
+            .await?;
+        let primary_content = primary.content;
+        let primary_reasoning = primary.reasoning;
+        let primary_tool_calls = primary.tool_calls;
+        let primary_finish_reason = primary.finish_reason;
+        let primary_metrics = primary.metrics;
 
         let mut primary_response = ModelResponse {
             model_name: self.config.primary_model.clone(),
@@ -637,66 +808,18 @@ impl HarnessEngine {
                         reasoning_effort: self.reasoning_effort(),
                     };
 
-                    let (mut follow_rx, _follow_metrics) = self
-                        .primary_provider
-                        .chat_stream_realtime(follow_up_request)
+                    let follow = self
+                        .collect_streaming_request(
+                            follow_up_request,
+                            &tx,
+                            deadline,
+                            self.config.headless_mode,
+                        )
                         .await?;
-                    let mut follow_content = String::new();
-                    let mut follow_reasoning = String::new();
-                    let mut follow_tool_calls: Vec<ToolCallRequest> = Vec::new();
-                    let mut follow_finish: Option<String> = None;
-                    let mut follow_acc: Option<AccumulatedToolCall> = None;
-
-                    while let Some(chunk) = follow_rx.recv().await {
-                        match chunk {
-                            StreamChunk::Reasoning(r) => {
-                                follow_reasoning.push_str(&r);
-                                let _ = tx.send(HarnessEvent::ReasoningChunk(r));
-                            }
-                            StreamChunk::Content(c) => {
-                                follow_content.push_str(&c);
-                                let _ = tx.send(HarnessEvent::Chunk(c));
-                            }
-                            StreamChunk::ToolCall {
-                                id,
-                                name,
-                                arguments,
-                            } => {
-                                if let Some(prev) = follow_acc.take() {
-                                    follow_tool_calls.push(ToolCallRequest {
-                                        id: prev.id,
-                                        r#type: "function".to_string(),
-                                        function: crate::providers::ToolCallFunction {
-                                            name: prev.name,
-                                            arguments: prev.arguments,
-                                        },
-                                    });
-                                }
-                                follow_acc = Some(AccumulatedToolCall {
-                                    id,
-                                    name,
-                                    arguments,
-                                });
-                            }
-                            StreamChunk::Finish(fr) => {
-                                follow_finish = Some(fr.clone());
-                                if fr == "tool_calls" {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some(prev) = follow_acc.take() {
-                        follow_tool_calls.push(ToolCallRequest {
-                            id: prev.id,
-                            r#type: "function".to_string(),
-                            function: crate::providers::ToolCallFunction {
-                                name: prev.name,
-                                arguments: prev.arguments,
-                            },
-                        });
-                    }
+                    let follow_content = follow.content;
+                    let follow_reasoning = follow.reasoning;
+                    let follow_tool_calls = follow.tool_calls;
+                    let follow_finish = follow.finish_reason;
 
                     if !follow_tool_calls.is_empty()
                         || !follow_content.trim().is_empty()
@@ -1371,6 +1494,40 @@ mod tests {
         assert!(!config.multi_model_enabled);
         assert_eq!(config.memory_context_limit, 5);
         assert!(config.skills_enabled);
+    }
+
+    #[test]
+    fn stall_backoff_is_exponential_capped_and_deadline_bounded() {
+        let base = Duration::from_secs(2);
+        assert_eq!(
+            stall_backoff(1, base, Duration::ZERO, None),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            stall_backoff(2, base, Duration::ZERO, None),
+            Duration::from_secs(4)
+        );
+        assert_eq!(
+            stall_backoff(3, base, Duration::ZERO, None),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            stall_backoff(u32::MAX, base, Duration::from_millis(250), None),
+            Duration::from_secs(8)
+        );
+        assert_eq!(
+            stall_backoff(
+                2,
+                base,
+                Duration::from_millis(200),
+                Some(Duration::from_millis(900))
+            ),
+            Duration::from_millis(900)
+        );
+        assert_eq!(
+            stall_backoff(1, base, Duration::ZERO, Some(Duration::ZERO)),
+            Duration::ZERO
+        );
     }
 
     #[test]

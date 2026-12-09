@@ -118,6 +118,8 @@ pub struct AutonomyConfig {
     /// Reset/error a model stream after this much INACTIVITY (no chunks).
     /// Steadily-streaming responses never trip this. 0 = never intervene.
     pub stream_stall_timeout_secs: u64,
+    pub headless_stream_stall_retries: u32,
+    pub headless_stream_stall_timeout_secs: u64,
     /// How long a tool approval prompt waits before timing out.
     /// With `enabled = true`, timeout approves; otherwise it skips.
     pub approval_timeout_secs: u64,
@@ -132,6 +134,8 @@ impl Default for AutonomyConfig {
             enabled: false,
             tool_timeout_secs: 600,
             stream_stall_timeout_secs: 900,
+            headless_stream_stall_retries: 2,
+            headless_stream_stall_timeout_secs: 120,
             approval_timeout_secs: 60,
             max_auto_continues: 5,
         }
@@ -1420,6 +1424,19 @@ mod tests {
             "openai_compatible"
         );
         assert_eq!(ProviderKind::Anthropic.to_string(), "anthropic");
+    }
+
+    #[test]
+    fn headless_stall_retry_defaults_and_explicit_values_load() {
+        let defaults: AutonomyConfig = toml::from_str("").expect("default autonomy config");
+        assert_eq!(defaults.headless_stream_stall_retries, 2);
+        assert_eq!(defaults.headless_stream_stall_timeout_secs, 120);
+        let configured: AutonomyConfig = toml::from_str(
+            "headless_stream_stall_retries = 0\nheadless_stream_stall_timeout_secs = 0",
+        )
+        .expect("configured autonomy config");
+        assert_eq!(configured.headless_stream_stall_retries, 0);
+        assert_eq!(configured.headless_stream_stall_timeout_secs, 0);
     }
 
     #[test]

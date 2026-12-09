@@ -4765,6 +4765,7 @@ async fn execute_tool_chain(
                             follow_finish = Some(fr);
                             break;
                         }
+                        StreamChunk::Stalled(_) => break,
                     }
                 }
 
@@ -5168,6 +5169,8 @@ async fn stream_model_response_task(
                 secondary_models: Vec::new(),
                 process_owner: None,
                 headless_mode: false,
+                stream_stall_timeout: None,
+                stream_retry_base_delay: None,
             };
             let memory = crate::memory::MemoryStore::new(&config_for_blocking.memory_db_path)?;
             let mut engine = crate::harness::HarnessEngine::new_with_history_and_security(
@@ -5764,6 +5767,9 @@ async fn handle_slash_result(
                             max_turns: 50,
                             model: None,
                             output_file: None,
+                            stream_stall_retries: None,
+                            stream_stall_timeout: None,
+                            stream_retry_base_delay: None,
                         };
                         let security = match crate::security::SecurityEngine::new(
                             crate::security::SecurityConfig::default(),

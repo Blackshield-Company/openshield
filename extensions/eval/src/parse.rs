@@ -59,7 +59,7 @@ pub fn parse_openshield_str(text: &str) -> Metrics {
         );
     }
     metrics.tool_calls = tool_call_events.max(tool_result_events);
-    if !saw_complete && let Some(err) = last_error {
+    if let Some(err) = last_error {
         metrics.error = Some(err);
     }
     metrics
@@ -313,6 +313,19 @@ not json
         assert_eq!(metrics.turns, Some(2));
         assert_eq!(metrics.event_type_counts.get("tool_call"), Some(&2));
         assert!(metrics.error.is_none());
+    }
+
+    #[test]
+    fn openshield_error_survives_a_failure_complete_event() {
+        let text = r#"
+{"type":"error","message":"model stream stalled on all 3 attempt(s)","turn":1,"timestamp":"t"}
+{"type":"complete","summary":"model stream stalled","total_turns":1,"duration_secs":1,"timestamp":"t"}
+"#;
+        let metrics = parse_openshield_str(text);
+        assert_eq!(
+            metrics.error.as_deref(),
+            Some("model stream stalled on all 3 attempt(s)")
+        );
     }
 
     #[test]
