@@ -1505,7 +1505,7 @@ mod tests {
             &EditConfig::default(),
             &first_prune,
             &at(100),
-            &pruner,
+            pruner,
         )
         .unwrap();
         fs::write(&path, "second").unwrap();
@@ -1516,7 +1516,7 @@ mod tests {
             &EditConfig::default(),
             &first_prune,
             &at(100),
-            &pruner,
+            pruner,
         )
         .unwrap();
 
