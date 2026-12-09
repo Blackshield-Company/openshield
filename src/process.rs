@@ -250,6 +250,7 @@ mod tests {
         assert_eq!(output.stderr, b"err");
     }
 
+    #[cfg(unix)]
     #[test]
     fn output_timeout_terminates_process_group() {
         let mut command = Command::new("sh");
