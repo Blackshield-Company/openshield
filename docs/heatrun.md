@@ -29,6 +29,8 @@ Every harness in a run gets the same rules:
   copied. `broke_tests` means it passed before and failed after.
 - Files outside `scope`, and not hidden paths or harness state dirs
   (`.opencode`, `.openshield`, `.heatrun*`), count as collateral.
+  Untracked `*.openshield_backup`, `*.orig`, `*.rej`, and `*.bak` files
+  are also listed as stray files. They are not excluded from collateral.
 - `--config-home` sets `XDG_CONFIG_HOME` to `<dir>/<harness>` so each
   harness gets an isolated config and the same model settings.
 

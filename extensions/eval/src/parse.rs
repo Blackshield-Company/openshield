@@ -46,9 +46,19 @@ pub fn parse_openshield_str(text: &str) -> Metrics {
     let mut metrics = Metrics::default();
     let mut last_error = None;
     let mut saw_complete = false;
+    let mut tool_call_events = 0u64;
+    let mut tool_result_events = 0u64;
     for event in json_events(text) {
-        ingest_openshield(&mut metrics, &event, &mut last_error, &mut saw_complete);
+        ingest_openshield(
+            &mut metrics,
+            &event,
+            &mut last_error,
+            &mut saw_complete,
+            &mut tool_call_events,
+            &mut tool_result_events,
+        );
     }
+    metrics.tool_calls = tool_call_events.max(tool_result_events);
     if !saw_complete && let Some(err) = last_error {
         metrics.error = Some(err);
     }
@@ -136,12 +146,17 @@ fn ingest_openshield(
     value: &Value,
     last_error: &mut Option<String>,
     saw_complete: &mut bool,
+    tool_call_events: &mut u64,
+    tool_result_events: &mut u64,
 ) {
     let ty = event_type(value).unwrap_or_default();
     bump(metrics, &ty);
     let lower = ty.to_ascii_lowercase();
     if lower == "tool_call" || lower == "tool_use" || lower.contains("tool_call") {
-        metrics.tool_calls += 1;
+        *tool_call_events += 1;
+    }
+    if lower == "tool_result" || lower.contains("tool_result") {
+        *tool_result_events += 1;
     }
     if is_permission(&lower) {
         metrics.approvals_requested += 1;
@@ -294,6 +309,30 @@ not json
         assert_eq!(metrics.turns, Some(2));
         assert_eq!(metrics.event_type_counts.get("tool_call"), Some(&2));
         assert!(metrics.error.is_none());
+    }
+
+    #[test]
+    fn openshield_tool_calls_are_max_of_calls_and_results() {
+        let only_results = r#"
+{"type":"tool_result","name":"edit","output":"ok","success":true,"turn":1,"timestamp":"t"}
+{"type":"tool_result","name":"edit","output":"ok","success":true,"turn":1,"timestamp":"t"}
+{"type":"complete","summary":"done","total_turns":1,"duration_secs":1,"timestamp":"t"}
+"#;
+        assert_eq!(parse_openshield_str(only_results).tool_calls, 2);
+
+        let results_win = r#"
+{"type":"tool_call","name":"bash","args":"ls","turn":1,"timestamp":"t"}
+{"type":"tool_result","name":"edit","output":"ok","success":true,"turn":1,"timestamp":"t"}
+{"type":"tool_result","name":"edit","output":"ok","success":true,"turn":2,"timestamp":"t"}
+"#;
+        assert_eq!(parse_openshield_str(results_win).tool_calls, 2);
+
+        let calls_win = r#"
+{"type":"tool_call","name":"edit","args":"a","turn":1,"timestamp":"t"}
+{"type":"tool_call","name":"bash","args":"ls","turn":2,"timestamp":"t"}
+{"type":"tool_result","name":"edit","output":"ok","success":true,"turn":1,"timestamp":"t"}
+"#;
+        assert_eq!(parse_openshield_str(calls_win).tool_calls, 2);
     }
 
     #[test]
