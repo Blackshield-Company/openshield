@@ -766,9 +766,10 @@ mod tests {
         let backup = backup_before_edit_in(&path, &state, &store).unwrap();
         fs::write(&path, "modified").unwrap();
         assert_eq!(fs::read_to_string(&backup).unwrap(), "original");
+        let resolved = fs::canonicalize(&path).unwrap();
         assert_eq!(
             undo_last_edit_from(&store).unwrap(),
-            format!("Undo successful: restored {}", path.display())
+            format!("Undo successful: restored {}", resolved.display())
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), "original");
         assert!(!backup.exists());
