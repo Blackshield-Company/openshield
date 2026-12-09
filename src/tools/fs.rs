@@ -464,10 +464,13 @@ mod tests {
         let dir = temp_dir();
         let path = format!("{}/test_range.txt", dir);
         fs::write(&path, "line 1\nline 2\nline 3\nline 4").unwrap();
-        let args = format!(
-            "{{\"operation\":\"read\",\"path\":\"{}\",\"offset\":1,\"limit\":2}}",
-            path
-        );
+        let args = serde_json::json!({
+            "operation": "read",
+            "path": path,
+            "offset": 1,
+            "limit": 2
+        })
+        .to_string();
 
         let result = crate::tools::execute_tool("fs", &args).unwrap().unwrap();
 
