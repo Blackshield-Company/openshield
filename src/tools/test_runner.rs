@@ -213,56 +213,70 @@ fn detect_markers_at(dir: &Path) -> Option<TestFramework> {
 }
 
 fn run_tests(path: &str, framework: &TestFramework) -> Result<String> {
-    let output = match framework {
-        TestFramework::Cargo => Command::new("cargo")
-            .args(["test", "--", "--nocapture"])
-            .current_dir(path)
-            .output(),
-        TestFramework::Jest => Command::new("npx")
-            .args(["jest", "--verbose", "--no-coverage"])
-            .current_dir(path)
-            .output(),
-        TestFramework::Pytest => Command::new("pytest")
-            .args(["-v"])
-            .current_dir(path)
-            .output(),
-        TestFramework::GoTest => Command::new("go")
-            .args(["test", "-v", "./..."])
-            .current_dir(path)
-            .output(),
+    let mut command = match framework {
+        TestFramework::Cargo => {
+            let mut command = Command::new("cargo");
+            command
+                .args(["test", "--", "--nocapture"])
+                .current_dir(path);
+            command
+        }
+        TestFramework::Jest => {
+            let mut command = Command::new("npx");
+            command
+                .args(["jest", "--verbose", "--no-coverage"])
+                .current_dir(path);
+            command
+        }
+        TestFramework::Pytest => {
+            let mut command = Command::new("pytest");
+            command.args(["-v"]).current_dir(path);
+            command
+        }
+        TestFramework::GoTest => {
+            let mut command = Command::new("go");
+            command.args(["test", "-v", "./..."]).current_dir(path);
+            command
+        }
         TestFramework::Unknown => {
             return Ok("No test framework detected. Looked for: Cargo.toml, package.json, pytest.ini, go.mod".to_string());
         }
     };
 
-    let output = output.with_context(|| "Failed to run tests")?;
+    let output =
+        crate::process::output(&mut command, None).with_context(|| "Failed to run tests")?;
     format_output(&output)
 }
 
 fn list_tests(path: &str, framework: &TestFramework) -> Result<String> {
-    let output = match framework {
-        TestFramework::Cargo => Command::new("cargo")
-            .args(["test", "--", "--list"])
-            .current_dir(path)
-            .output(),
-        TestFramework::Jest => Command::new("npx")
-            .args(["jest", "--listTests"])
-            .current_dir(path)
-            .output(),
-        TestFramework::Pytest => Command::new("pytest")
-            .args(["--collect-only"])
-            .current_dir(path)
-            .output(),
-        TestFramework::GoTest => Command::new("go")
-            .args(["test", "-list=.", "./..."])
-            .current_dir(path)
-            .output(),
+    let mut command = match framework {
+        TestFramework::Cargo => {
+            let mut command = Command::new("cargo");
+            command.args(["test", "--", "--list"]).current_dir(path);
+            command
+        }
+        TestFramework::Jest => {
+            let mut command = Command::new("npx");
+            command.args(["jest", "--listTests"]).current_dir(path);
+            command
+        }
+        TestFramework::Pytest => {
+            let mut command = Command::new("pytest");
+            command.args(["--collect-only"]).current_dir(path);
+            command
+        }
+        TestFramework::GoTest => {
+            let mut command = Command::new("go");
+            command.args(["test", "-list=.", "./..."]).current_dir(path);
+            command
+        }
         TestFramework::Unknown => {
             return Ok("No test framework detected.".to_string());
         }
     };
 
-    let output = output.with_context(|| "Failed to list tests")?;
+    let output =
+        crate::process::output(&mut command, None).with_context(|| "Failed to list tests")?;
     format_output(&output)
 }
 

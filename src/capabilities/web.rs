@@ -161,6 +161,7 @@ static CDP_SESSION: Mutex<Option<CdpSession>> = Mutex::new(None);
 struct CdpSession {
     ws: tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
     cmd_id: u64,
+    _child: crate::process::ManagedChild,
 }
 
 impl CdpSession {
@@ -190,7 +191,8 @@ fn get_cdp_session() -> Result<std::sync::MutexGuard<'static, Option<CdpSession>
     let mut guard = CDP_SESSION.lock().expect("CDP session mutex poisoned");
     if guard.is_none() {
         let port = 9222u16 + (std::process::id() % 100) as u16;
-        let _child = std::process::Command::new(chromium_path())
+        let mut command = std::process::Command::new(chromium_path());
+        command
             .args([
                 "--headless",
                 "--disable-gpu",
@@ -199,9 +201,8 @@ fn get_cdp_session() -> Result<std::sync::MutexGuard<'static, Option<CdpSession>
                 "about:blank",
             ])
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .context("Failed to start Chromium")?;
+            .stderr(std::process::Stdio::null());
+        let child = crate::process::spawn(&mut command).context("Failed to start Chromium")?;
 
         std::thread::sleep(std::time::Duration::from_millis(800));
         let json_url = format!("http://localhost:{}/json", port);
@@ -217,9 +218,23 @@ fn get_cdp_session() -> Result<std::sync::MutexGuard<'static, Option<CdpSession>
             .ok_or_else(|| anyhow::anyhow!("No debuggable page found"))?;
 
         let (ws, _) = connect(ws_url).context("CDP WebSocket connection failed")?;
-        *guard = Some(CdpSession { ws, cmd_id: 0 });
+        if let tungstenite::stream::MaybeTlsStream::Plain(stream) = ws.get_ref() {
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+            stream.set_write_timeout(Some(std::time::Duration::from_secs(30)))?;
+        }
+        *guard = Some(CdpSession {
+            ws,
+            cmd_id: 0,
+            _child: child,
+        });
     }
     Ok(guard)
+}
+
+pub(crate) fn close_browser_session() {
+    if let Ok(mut guard) = CDP_SESSION.try_lock() {
+        guard.take();
+    }
 }
 
 fn chromium_path() -> &'static str {

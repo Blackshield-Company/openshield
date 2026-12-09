@@ -75,11 +75,11 @@ impl Tool for CustomTool {
             }
         };
 
-        let output = Command::new("sh")
-            .arg("-c")
-            .arg(&cmd_str)
-            .output()
-            .map_err(|e| anyhow::anyhow!("Failed to execute custom tool '{}': {}", self.name, e))?;
+        let output = crate::process::output(
+            Command::new("sh").arg("-c").arg(&cmd_str),
+            Some(std::time::Duration::from_secs(30)),
+        )
+        .map_err(|e| anyhow::anyhow!("Failed to execute custom tool '{}': {}", self.name, e))?;
 
         let mut result = String::new();
         if !output.stdout.is_empty() {

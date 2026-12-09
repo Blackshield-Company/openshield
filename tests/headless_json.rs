@@ -17,18 +17,25 @@ fn config_dir(home: &std::path::Path) -> std::path::PathBuf {
 }
 
 async fn run_headless(extra: &[&str]) -> (String, String) {
-    let mock = MockProvider::start(vec![
-        "Done. TASK_COMPLETE".to_string(),
-        "TASK_COMPLETE".to_string(),
-        "TASK_COMPLETE".to_string(),
-    ])
-    .await;
-    let home = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "headless-json-{}-{}",
-        std::process::id(),
-        extra.join("")
-    ));
-    let _ = std::fs::remove_dir_all(&home);
+    run_headless_with_config(
+        extra,
+        vec![
+            serde_json::json!({"role": "assistant", "content": "Done. TASK_COMPLETE"}),
+            serde_json::json!({"role": "assistant", "content": "TASK_COMPLETE"}),
+            serde_json::json!({"role": "assistant", "content": "TASK_COMPLETE"}),
+        ],
+        60,
+    )
+    .await
+}
+
+async fn run_headless_with_config(
+    extra: &[&str],
+    messages: Vec<serde_json::Value>,
+    tool_timeout_secs: u64,
+) -> (String, String) {
+    let mock = MockProvider::start_messages(messages).await;
+    let home = common::scratch_dir("headless-json");
     let dir = config_dir(&home);
     std::fs::create_dir_all(&dir).unwrap();
     let work = home.join("work");
@@ -51,12 +58,13 @@ async fn run_headless(extra: &[&str]) -> (String, String) {
             env_file: None,
         },
     );
-    let config = Config {
+    let mut config = Config {
         providers,
         memory_db_path: home.join("memory.db"),
         default_model: "mock-model".to_string(),
         ..Config::default()
     };
+    config.autonomy.tool_timeout_secs = tool_timeout_secs;
     let config = toml::to_string_pretty(&config).unwrap();
     std::fs::write(dir.join("config.toml"), config).unwrap();
 
@@ -65,7 +73,9 @@ async fn run_headless(extra: &[&str]) -> (String, String) {
     args.push("say hello");
     let args: Vec<String> = args.into_iter().map(String::from).collect();
     let out = tokio::task::spawn_blocking(move || {
-        std::process::Command::new(env!("CARGO_BIN_EXE_openshield"))
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_openshield"));
+        command
             .args(&args)
             .current_dir(&work)
             .env("HOME", &home)
@@ -73,8 +83,11 @@ async fn run_headless(extra: &[&str]) -> (String, String) {
             .env("XDG_DATA_HOME", home.join(".local/share"))
             .env("XDG_CACHE_HOME", home.join(".cache"))
             .env_remove("KIMI_API_KEY")
-            .output()
-            .expect("run openshield")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .process_group(0);
+        let child = command.spawn().expect("run openshield");
+        wait_bounded(child, std::time::Duration::from_secs(15))
     })
     .await
     .unwrap();
@@ -89,6 +102,31 @@ async fn run_headless(extra: &[&str]) -> (String, String) {
     )
 }
 
+fn wait_bounded(
+    mut child: std::process::Child,
+    limit: std::time::Duration,
+) -> std::process::Output {
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(_status) = child.try_wait().expect("poll headless") {
+            return child.wait_with_output().expect("collect headless output");
+        }
+        if start.elapsed() >= limit {
+            let pid = child.id() as i32;
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+            let output = child.wait_with_output().expect("collect timed-out output");
+            panic!(
+                "headless did not exit within {limit:?}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 fn assert_ndjson(stdout: &str) {
     let mut events = 0;
     for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
@@ -99,7 +137,11 @@ fn assert_ndjson(stdout: &str) {
         events += 1;
     }
     assert!(stdout.contains("\"type\":\"start\""), "{stdout}");
-    assert!(stdout.contains("\"type\":\"complete\""), "{stdout}");
+    assert_eq!(
+        stdout.matches("\"type\":\"complete\"").count(),
+        1,
+        "{stdout}"
+    );
     assert!(events >= 2);
 }
 
@@ -115,9 +157,35 @@ async fn headless_json_stdout_is_pure_ndjson() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn headless_json_yolo_stdout_is_pure_ndjson() {
-    // --yolo also runs auto-test, auto-commit and the self-improvement
-    // report, which used to print its tables to stdout.
     let (stdout, _) = run_headless(&["--yolo"]).await;
     assert_ndjson(&stdout);
     assert!(!stdout.contains("Self-Improvement"), "{stdout}");
+    assert!(!stdout.contains("Auto-test result"), "{stdout}");
+    assert!(!stdout.contains("Auto-commit result"), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn timed_out_tool_does_not_delay_headless_completion() {
+    let messages = vec![
+        serde_json::json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "call-sleep",
+                "type": "function",
+                "function": {
+                    "name": "terminal",
+                    "arguments": "{\"command\":\"sleep 30\"}"
+                }
+            }]
+        }),
+        serde_json::json!({"role": "assistant", "content": "Done. TASK_COMPLETE"}),
+    ];
+    let (stdout, _) = run_headless_with_config(&["--yolo"], messages, 1).await;
+    assert_ndjson(&stdout);
+    assert!(
+        stdout.contains("Tool 'terminal' timed out after 1s"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Done. TASK_COMPLETE"), "{stdout}");
 }
