@@ -3243,6 +3243,7 @@ dependencies = [
  "dirs",
  "eventsource-stream",
  "futures",
+ "libc",
  "matrix-sdk",
  "mimalloc",
  "octocrab",

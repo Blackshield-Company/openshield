@@ -39,6 +39,7 @@ mod mcp_server;
 mod memory;
 mod modules;
 mod plugins;
+mod process;
 mod providers;
 mod repo_map;
 mod router;

@@ -14,10 +14,7 @@ impl Tool for TerminalTool {
     }
 
     fn execute(&self, args: &str) -> Result<String> {
-        let output = Command::new("sh")
-            .arg("-c")
-            .arg(args)
-            .output()
+        let output = crate::process::output(Command::new("sh").arg("-c").arg(args), None)
             .with_context(|| format!("Failed to execute: {}", args))?;
 
         let mut result = String::new();

@@ -72,6 +72,7 @@ pub struct HarnessConfig {
     pub primary_model: String,
     /// Secondary models for comparison.
     pub secondary_models: Vec<String>,
+    pub process_owner: Option<crate::process::ProcessOwner>,
 }
 
 impl Default for HarnessConfig {
@@ -84,6 +85,7 @@ impl Default for HarnessConfig {
             skills_enabled: true,
             primary_model: "k3".to_string(),
             secondary_models: Vec::new(),
+            process_owner: None,
         }
     }
 }
@@ -1172,8 +1174,13 @@ impl HarnessEngine {
         let normalized_args = normalize_tool_args(tool_name, args);
         let tool_timeout_secs = self.app_config.autonomy.tool_timeout_secs;
         let tool_name_owned = tool_name.clone();
-        let exec_handle =
-            tokio::task::spawn_blocking(move || execute_tool(&tool_name_owned, &normalized_args));
+        let process_owner = self.config.process_owner;
+        let exec_handle = tokio::task::spawn_blocking(move || match process_owner {
+            Some(owner) => crate::process::with_owner(owner, || {
+                execute_tool(&tool_name_owned, &normalized_args)
+            }),
+            None => execute_tool(&tool_name_owned, &normalized_args),
+        });
         let exec_result = if tool_timeout_secs == 0 {
             exec_handle
                 .await
@@ -1187,11 +1194,16 @@ impl HarnessEngine {
             {
                 Ok(join_result) => join_result
                     .unwrap_or_else(|e| Some(Err(anyhow::anyhow!("Tool task panicked: {}", e)))),
-                Err(_) => Some(Err(anyhow::anyhow!(
-                    "Tool '{}' timed out after {}s",
-                    tool_name,
-                    tool_timeout_secs
-                ))),
+                Err(_) => {
+                    if let Some(owner) = process_owner {
+                        crate::process::kill_owner(owner);
+                    }
+                    Some(Err(anyhow::anyhow!(
+                        "Tool '{}' timed out after {}s",
+                        tool_name,
+                        tool_timeout_secs
+                    )))
+                }
             }
         };
         let result = match exec_result {

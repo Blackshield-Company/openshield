@@ -55,9 +55,17 @@ pub struct MockProvider {
 
 impl MockProvider {
     pub async fn start(replies: Vec<String>) -> Self {
+        let messages = replies
+            .into_iter()
+            .map(|content| serde_json::json!({"role": "assistant", "content": content}))
+            .collect();
+        Self::start_messages(messages).await
+    }
+
+    pub async fn start_messages(messages: Vec<serde_json::Value>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let queue = Arc::new(Mutex::new(VecDeque::from(replies)));
+        let queue = Arc::new(Mutex::new(VecDeque::from(messages)));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let (q, r) = (queue.clone(), requests.clone());
         tokio::spawn(async move {
@@ -96,7 +104,15 @@ impl MockProvider {
                     r.lock()
                         .unwrap()
                         .push(String::from_utf8_lossy(&buf[header_end..]).to_string());
-                    let content = q.lock().unwrap().pop_front().unwrap_or_default();
+                    let message =
+                        q.lock().unwrap().pop_front().unwrap_or_else(
+                            || serde_json::json!({"role": "assistant", "content": ""}),
+                        );
+                    let finish_reason = if message.get("tool_calls").is_some() {
+                        "tool_calls"
+                    } else {
+                        "stop"
+                    };
                     let body = serde_json::json!({
                         "id": "mock-1",
                         "object": "chat.completion",
@@ -104,8 +120,8 @@ impl MockProvider {
                         "model": "mock-model",
                         "choices": [{
                             "index": 0,
-                            "message": {"role": "assistant", "content": content},
-                            "finish_reason": "stop"
+                            "message": message,
+                            "finish_reason": finish_reason
                         }],
                         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
                     })

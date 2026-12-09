@@ -43,73 +43,98 @@ impl Tool for GitTool {
         let cmd = parts[0];
         let rest = parts.get(1).unwrap_or(&"");
 
-        let output = match cmd {
-            "status" => Self::git_cmd(&work_dir)
-                .args(["status", "--short"])
-                .output(),
-            "diff" => {
-                let mut c = Self::git_cmd(&work_dir);
-                c.arg("diff");
-                if !rest.is_empty() {
-                    c.arg(rest);
-                }
-                c.output()
+        let mut command = match cmd {
+            "status" => {
+                let mut command = Self::git_cmd(&work_dir);
+                command.args(["status", "--short"]);
+                command
             }
-            "diff-staged" => Self::git_cmd(&work_dir).args(["diff", "--staged"]).output(),
-            "diff-cached" => Self::git_cmd(&work_dir).args(["diff", "--cached"]).output(),
+            "diff" => {
+                let mut command = Self::git_cmd(&work_dir);
+                command.arg("diff");
+                if !rest.is_empty() {
+                    command.arg(rest);
+                }
+                command
+            }
+            "diff-staged" => {
+                let mut command = Self::git_cmd(&work_dir);
+                command.args(["diff", "--staged"]);
+                command
+            }
+            "diff-cached" => {
+                let mut command = Self::git_cmd(&work_dir);
+                command.args(["diff", "--cached"]);
+                command
+            }
             "log" => {
                 let limit = rest.parse::<usize>().unwrap_or(10);
-                Self::git_cmd(&work_dir)
-                    .args(["log", &format!("--max-count={}", limit), "--oneline"])
-                    .output()
+                let mut command = Self::git_cmd(&work_dir);
+                command.args(["log", &format!("--max-count={}", limit), "--oneline"]);
+                command
             }
-            "branch" => Self::git_cmd(&work_dir).args(["branch", "-a"]).output(),
+            "branch" => {
+                let mut command = Self::git_cmd(&work_dir);
+                command.args(["branch", "-a"]);
+                command
+            }
             "checkout" => {
                 if rest.is_empty() {
                     return Ok("Usage: git checkout <branch>".to_string());
                 }
-                Self::git_cmd(&work_dir).args(["checkout", rest]).output()
+                let mut command = Self::git_cmd(&work_dir);
+                command.args(["checkout", rest]);
+                command
             }
             "commit" => {
                 if rest.is_empty() {
                     return Ok("Usage: git commit <message>".to_string());
                 }
-                Self::git_cmd(&work_dir)
-                    .args(["commit", "-m", rest])
-                    .output()
+                let mut command = Self::git_cmd(&work_dir);
+                command.args(["commit", "-m", rest]);
+                command
             }
             "add" => {
                 if rest.is_empty() {
                     return Ok("Usage: git add <path>".to_string());
                 }
-                Self::git_cmd(&work_dir).args(["add", rest]).output()
+                let mut command = Self::git_cmd(&work_dir);
+                command.args(["add", rest]);
+                command
             }
-            "show" => Self::git_cmd(&work_dir)
-                .args(["show", "--stat", rest])
-                .output(),
-            "stage-all" => Self::git_cmd(&work_dir).args(["add", "-A"]).output(),
+            "show" => {
+                let mut command = Self::git_cmd(&work_dir);
+                command.args(["show", "--stat", rest]);
+                command
+            }
+            "stage-all" => {
+                let mut command = Self::git_cmd(&work_dir);
+                command.args(["add", "-A"]);
+                command
+            }
             "push" => {
-                let mut c = Self::git_cmd(&work_dir);
-                c.arg("push");
+                let mut command = Self::git_cmd(&work_dir);
+                command.arg("push");
                 if !rest.is_empty() {
-                    c.args(rest.split_whitespace());
+                    command.args(rest.split_whitespace());
                 }
-                c.output()
+                command
             }
             "branch-create" => {
                 if rest.is_empty() {
                     return Ok("Usage: git branch-create <name>".to_string());
                 }
-                Self::git_cmd(&work_dir)
-                    .args(["checkout", "-b", rest])
-                    .output()
+                let mut command = Self::git_cmd(&work_dir);
+                command.args(["checkout", "-b", rest]);
+                command
             }
             _ => {
                 return Ok(format!("Unknown git command: {}\n{}", cmd, self.usage()));
             }
         };
 
-        let output = output.with_context(|| format!("Failed to run git {}", cmd))?;
+        let output = crate::process::output(&mut command, None)
+            .with_context(|| format!("Failed to run git {}", cmd))?;
 
         let mut result = String::new();
         if !output.stdout.is_empty() {
@@ -134,14 +159,19 @@ impl GitTool {
         c
     }
 
+    fn run(command: &mut Command) -> std::io::Result<std::process::Output> {
+        crate::process::output(command, None)
+    }
+
     /// Check whether the given directory is inside a git repository.
     pub fn in_repo_at(dir: &std::path::Path) -> bool {
-        Command::new("git")
-            .args(["rev-parse", "--git-dir"])
-            .current_dir(dir)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        Self::run(
+            Command::new("git")
+                .args(["rev-parse", "--git-dir"])
+                .current_dir(dir),
+        )
+        .map(|o| o.status.success())
+        .unwrap_or(false)
     }
 
     fn usage(&self) -> String {
@@ -164,9 +194,7 @@ impl GitTool {
 
     /// Check if we're inside a git repository.
     pub fn in_repo() -> bool {
-        Command::new("git")
-            .args(["rev-parse", "--git-dir"])
-            .output()
+        Self::run(Command::new("git").args(["rev-parse", "--git-dir"]))
             .map(|o| o.status.success())
             .unwrap_or(false)
     }
@@ -174,19 +202,15 @@ impl GitTool {
     /// Get the diff of unstaged changes.
     #[allow(dead_code)]
     pub fn get_unstaged_diff() -> Result<String> {
-        let output = Command::new("git")
-            .args(["diff"])
-            .output()
-            .context("Failed to run git diff")?;
+        let output =
+            Self::run(Command::new("git").args(["diff"])).context("Failed to run git diff")?;
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
     }
 
     /// Get the diff of staged changes.
     #[allow(dead_code)]
     pub fn get_staged_diff() -> Result<String> {
-        let output = Command::new("git")
-            .args(["diff", "--staged"])
-            .output()
+        let output = Self::run(Command::new("git").args(["diff", "--staged"]))
             .context("Failed to run git diff --staged")?;
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
     }
@@ -194,9 +218,7 @@ impl GitTool {
     /// Stage all changes.
     #[allow(dead_code)]
     pub fn stage_all() -> Result<()> {
-        let output = Command::new("git")
-            .args(["add", "-A"])
-            .output()
+        let output = Self::run(Command::new("git").args(["add", "-A"]))
             .context("Failed to stage all changes")?;
         if !output.status.success() {
             anyhow::bail!(
@@ -210,9 +232,7 @@ impl GitTool {
     /// Commit staged changes with the given message.
     #[allow(dead_code)]
     pub fn commit(message: &str) -> Result<String> {
-        let output = Command::new("git")
-            .args(["commit", "-m", message])
-            .output()
+        let output = Self::run(Command::new("git").args(["commit", "-m", message]))
             .context("Failed to run git commit")?;
         if !output.status.success() {
             anyhow::bail!(
@@ -225,7 +245,7 @@ impl GitTool {
 
     /// Check if there are any changes (staged or unstaged).
     pub fn has_changes() -> bool {
-        let Ok(output) = Command::new("git").args(["status", "--porcelain"]).output() else {
+        let Ok(output) = Self::run(Command::new("git").args(["status", "--porcelain"])) else {
             return false;
         };
         !output.stdout.is_empty()

@@ -77,6 +77,17 @@ pub enum HeadlessEvent {
     },
 }
 
+type EngineOutcome = (
+    String,
+    usize,
+    Option<String>,
+    u64,
+    u64,
+    Option<f64>,
+    u64,
+    u64,
+);
+
 /// Headless execution configuration.
 #[derive(Debug, Clone)]
 pub struct HeadlessConfig {
@@ -126,19 +137,24 @@ pub async fn run_headless(
     security: SecurityEngine,
     event_tx: Option<mpsc::UnboundedSender<HeadlessEvent>>,
 ) -> Result<String> {
+    let process_owner = crate::process::new_owner();
     let app_config = crate::config::Config::load_or_default().unwrap_or_default();
     let lease = crate::mcp::session::acquire(&app_config).await;
     if let Some(dir) = crate::mcp::view::ConfigWatch::default_dir() {
         crate::mcp::session::watch_config(dir);
     }
     let result = tokio::select! {
-        result = run_headless_inner(config, provider, model, security, event_tx) => result,
+        result = run_headless_inner(config, provider, model, security, event_tx, process_owner) => result,
         signal = crate::mcp::session::termination_signal() => {
-            lease.release().await;
+            crate::capabilities::web::close_browser_session();
+            crate::process::kill_all();
+            let _ = tokio::time::timeout(Duration::from_secs(5), lease.release()).await;
             std::process::exit(128 + signal);
         }
     };
-    lease.release().await;
+    crate::capabilities::web::close_browser_session();
+    crate::process::kill_owner(process_owner);
+    let _ = tokio::time::timeout(Duration::from_secs(5), lease.release()).await;
     result
 }
 
@@ -148,6 +164,7 @@ async fn run_headless_inner(
     _model: String,
     security: SecurityEngine,
     event_tx: Option<mpsc::UnboundedSender<HeadlessEvent>>,
+    process_owner: crate::process::ProcessOwner,
 ) -> Result<String> {
     let start = Instant::now();
     let is_autonomous = config.autonomous || config.yolo;
@@ -174,14 +191,13 @@ async fn run_headless_inner(
     let config_blocking = config.clone();
     let model_for_blocking = model.clone();
 
-    let handle = tokio::task::spawn_blocking(
-        move || -> Result<(String, usize, Option<String>, u64, u64, Option<f64>, u64, u64)> {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .context("failed to build local runtime for headless harness")?;
+    let handle = tokio::task::spawn_blocking(move || -> Result<EngineOutcome> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("failed to build local runtime for headless harness")?;
 
-            rt.block_on(async {
+        let result = rt.block_on(async {
             let app_config = crate::config::Config::load_or_default().unwrap_or_default();
             let harness_config = HarnessConfig {
                 primary_model: model_for_blocking.clone(),
@@ -191,6 +207,7 @@ async fn run_headless_inner(
                 memory_context_limit: 5,
                 skills_enabled: true,
                 secondary_models: Vec::new(),
+                process_owner: Some(process_owner),
             };
 
             let memory =
@@ -229,8 +246,27 @@ async fn run_headless_inner(
                 turn += 1;
                 let (h_tx, mut h_rx) = mpsc::unbounded_channel();
 
-                let turn_result = engine.run_turn_streaming(&user_message, h_tx, true).await;
+                let remaining = Duration::from_secs(config_blocking.timeout_secs)
+                    .saturating_sub(start.elapsed());
+                let (turn_result, turn_timed_out) = match tokio::time::timeout(
+                    remaining,
+                    engine.run_turn_streaming(&user_message, h_tx, true),
+                )
+                .await
+                {
+                    Ok(result) => (result, false),
+                    Err(_) => (
+                        Err(anyhow::anyhow!(
+                            "Timeout after {} seconds",
+                            config_blocking.timeout_secs
+                        )),
+                        true,
+                    ),
+                };
 
+                if turn_timed_out {
+                    h_rx.close();
+                }
                 let mut turn_content = String::new();
                 while let Some(event) = h_rx.recv().await {
                     match event {
@@ -290,6 +326,22 @@ async fn run_headless_inner(
                             consecutive_errors += 1;
                         }
                     }
+                }
+
+                if turn_timed_out {
+                    let msg = format!("Timeout after {} seconds", config_blocking.timeout_secs);
+                    emit(
+                        &event_tx_blocking,
+                        HeadlessEvent::Error {
+                            message: msg.clone(),
+                            turn,
+                            timestamp: now(),
+                        },
+                    );
+                    summary.push_str(&msg);
+                    summary.push('\n');
+                    crate::process::kill_owner(process_owner);
+                    break;
                 }
 
                 let response = match turn_result {
@@ -377,10 +429,12 @@ async fn run_headless_inner(
                 reasoning_tokens,
                 cache_read_tokens,
             ))
-        })
-        },
-    );
+        });
+        rt.shutdown_background();
+        result
+    });
 
+    let mut final_error = None;
     let (
         mut summary,
         turn,
@@ -393,39 +447,97 @@ async fn run_headless_inner(
         Ok(Ok((
             summary,
             turn,
-            None,
+            fatal_error,
             input_tokens,
             output_tokens,
             cost_usd,
             reasoning_tokens,
             cache_read_tokens,
-        ))) => (
-            summary,
-            turn,
-            input_tokens,
-            output_tokens,
-            cost_usd,
-            reasoning_tokens,
-            cache_read_tokens,
-        ),
-        Ok(Ok((_, turn, Some(err), _, _, _, _, _))) => {
+        ))) => {
+            if let Some(err) = fatal_error {
+                emit(
+                    &event_tx,
+                    HeadlessEvent::Error {
+                        message: format!("Aborting after {} turn(s): {}", turn, err),
+                        turn,
+                        timestamp: now(),
+                    },
+                );
+                final_error = Some(anyhow::anyhow!("model request failed: {}", err));
+            }
+            (
+                summary,
+                turn,
+                input_tokens,
+                output_tokens,
+                cost_usd,
+                reasoning_tokens,
+                cache_read_tokens,
+            )
+        }
+        Ok(Err(e)) => {
+            let message = format!("Headless run failed: {}", e);
             emit(
                 &event_tx,
                 HeadlessEvent::Error {
-                    message: format!("Aborting after {} turn(s): {}", turn, err),
-                    turn,
+                    message: message.clone(),
+                    turn: 0,
                     timestamp: now(),
                 },
             );
-            return Err(anyhow::anyhow!("model request failed: {}", err));
+            let session = crate::providers::session_token_usage();
+            final_error = Some(e);
+            (
+                message,
+                0,
+                session.input_tokens,
+                session.output_tokens,
+                (session.cost_usd > 0.0).then_some(session.cost_usd),
+                session.reasoning_tokens,
+                session.cache_read_tokens,
+            )
         }
-        Ok(Err(e)) => return Err(e),
-        Err(e) => return Err(anyhow::anyhow!("Headless blocking task panicked: {}", e)),
+        Err(e) => {
+            let error = anyhow::anyhow!("Headless blocking task panicked: {}", e);
+            let message = error.to_string();
+            emit(
+                &event_tx,
+                HeadlessEvent::Error {
+                    message: message.clone(),
+                    turn: 0,
+                    timestamp: now(),
+                },
+            );
+            let session = crate::providers::session_token_usage();
+            final_error = Some(error);
+            (
+                message,
+                0,
+                session.input_tokens,
+                session.output_tokens,
+                (session.cost_usd > 0.0).then_some(session.cost_usd),
+                session.reasoning_tokens,
+                session.cache_read_tokens,
+            )
+        }
     };
 
     // ── POST-COMPLETION: AUTO-VERIFY, AUTO-COMMIT, SELF-IMPROVE ───────
-    if is_autonomous && !summary.is_empty() && !summary.contains("Loop detected") {
-        match auto_run_tests().await {
+    if final_error.is_none()
+        && config.autonomous
+        && !summary.is_empty()
+        && !summary.contains("Loop detected")
+    {
+        let remaining = Duration::from_secs(config.timeout_secs).saturating_sub(start.elapsed());
+        let test_result = match tokio::time::timeout(remaining, auto_run_tests(process_owner)).await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                crate::process::kill_owner(process_owner);
+                Err(anyhow::anyhow!("Auto-test timed out"))
+            }
+        };
+        match test_result {
             Ok(test_result) => {
                 emit(
                     &event_tx,
@@ -453,7 +565,18 @@ async fn run_headless_inner(
             }
         }
 
-        match auto_commit_changes(&config.task).await {
+        let remaining = Duration::from_secs(config.timeout_secs).saturating_sub(start.elapsed());
+        let commit_result =
+            match tokio::time::timeout(remaining, auto_commit_changes(&config.task, process_owner))
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    crate::process::kill_owner(process_owner);
+                    Err(anyhow::anyhow!("Auto-commit timed out"))
+                }
+            };
+        match commit_result {
             Ok(commit_result) => {
                 emit(
                     &event_tx,
@@ -529,7 +652,11 @@ async fn run_headless_inner(
         },
     );
 
-    Ok(summary)
+    if let Some(error) = final_error {
+        Err(error)
+    } else {
+        Ok(summary)
+    }
 }
 
 /// Errors that retrying cannot fix (bad config, missing key, context overflow,
@@ -551,37 +678,49 @@ fn emit(tx: &Option<mpsc::UnboundedSender<HeadlessEvent>>, event: HeadlessEvent)
 }
 
 /// Auto-commit any changes after a successful autonomous run.
-async fn auto_commit_changes(task: &str) -> Result<String> {
-    use crate::tools::Tool;
-    use crate::tools::git::GitTool;
+async fn auto_commit_changes(
+    task: &str,
+    process_owner: crate::process::ProcessOwner,
+) -> Result<String> {
+    let task = task.to_string();
+    tokio::task::spawn_blocking(move || {
+        crate::process::with_owner(process_owner, || {
+            use crate::tools::Tool;
+            use crate::tools::git::GitTool;
 
-    let git = GitTool;
-
-    if !GitTool::has_changes() {
-        return Ok("No changes to commit.".to_string());
-    }
-
-    let _ = git.execute("add .")?;
-
-    let commit_msg = format!(
-        "openshield: {}\n\nAutonomous changes by OpenShield coding agent.",
-        task.lines().next().unwrap_or(task).trim()
-    );
-
-    let result = git.execute(&format!("commit {}", commit_msg))?;
-    Ok(format!("Auto-commit result:\n{}", result))
+            let git = GitTool;
+            if !GitTool::has_changes() {
+                return Ok("No changes to commit.".to_string());
+            }
+            let _ = git.execute("add .")?;
+            let commit_msg = format!(
+                "openshield: {}\n\nAutonomous changes by OpenShield coding agent.",
+                task.lines().next().unwrap_or(&task).trim()
+            );
+            let result = git.execute(&format!("commit {}", commit_msg))?;
+            Ok(format!("Auto-commit result:\n{}", result))
+        })
+    })
+    .await
+    .context("Auto-commit task panicked")?
 }
 
 /// Auto-run tests to verify changes after a successful autonomous run.
-async fn auto_run_tests() -> Result<String> {
-    use crate::tools::Tool;
-    use crate::tools::test_runner::TestTool;
+async fn auto_run_tests(process_owner: crate::process::ProcessOwner) -> Result<String> {
+    tokio::task::spawn_blocking(move || {
+        crate::process::with_owner(process_owner, || {
+            use crate::tools::Tool;
+            use crate::tools::test_runner::TestTool;
 
-    let test_tool = TestTool;
-    match test_tool.execute("run") {
-        Ok(result) => Ok(format!("Auto-test result:\n{}", result)),
-        Err(e) => Err(anyhow::anyhow!("Auto-test failed: {}", e)),
-    }
+            let test_tool = TestTool;
+            match test_tool.execute("run") {
+                Ok(result) => Ok(format!("Auto-test result:\n{}", result)),
+                Err(e) => Err(anyhow::anyhow!("Auto-test failed: {}", e)),
+            }
+        })
+    })
+    .await
+    .context("Auto-test task panicked")?
 }
 
 pub fn format_ndjson(event: &HeadlessEvent) -> String {

@@ -67,6 +67,8 @@ pub struct StdioTransport {
     /// server to exit (tokio's `shutdown()` only flushes it).
     stdin: Option<ChildStdin>,
     stdout_reader: BufReader<ChildStdout>,
+    pid: u32,
+    tracked: bool,
 }
 
 impl StdioTransport {
@@ -88,11 +90,15 @@ impl StdioTransport {
         for (key, val) in env {
             cmd.env(key, val);
         }
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let mut child = cmd
             .spawn()
             .with_context(|| format!("Failed to spawn MCP server: {}", command))?;
 
+        let pid = child.id().context("MCP server has no process id")?;
+        crate::process::track(pid, None);
         let stdin = child.stdin.take().context("Failed to open stdin")?;
         let stdout = child.stdout.take().context("Failed to open stdout")?;
 
@@ -100,7 +106,18 @@ impl StdioTransport {
             child,
             stdin: Some(stdin),
             stdout_reader: BufReader::new(stdout),
+            pid,
+            tracked: true,
         })
+    }
+}
+
+impl Drop for StdioTransport {
+    fn drop(&mut self) {
+        if self.tracked {
+            crate::process::kill_tracked(self.pid);
+            crate::process::untrack(self.pid);
+        }
     }
 }
 
@@ -193,6 +210,8 @@ impl Transport for StdioTransport {
         {
             let _ = self.child.kill().await;
         }
+        crate::process::untrack(self.pid);
+        self.tracked = false;
         Ok(())
     }
 }

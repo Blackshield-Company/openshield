@@ -5169,6 +5169,7 @@ async fn stream_model_response_task(
                 memory_context_limit: 5,
                 skills_enabled: true,
                 secondary_models: Vec::new(),
+                process_owner: None,
             };
             let memory = crate::memory::MemoryStore::new(&config_for_blocking.memory_db_path)?;
             let mut engine = crate::harness::HarnessEngine::new_with_history_and_security(

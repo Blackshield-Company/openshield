@@ -34,6 +34,7 @@ pub mod mcp_server;
 pub mod memory;
 pub mod modules;
 pub mod plugins;
+pub mod process;
 pub mod providers;
 pub mod repo_map;
 pub mod router;
