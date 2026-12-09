@@ -71,17 +71,20 @@ fn configured_dir(base: Base) -> Option<PathBuf> {
     )
 }
 
-/// Resolve a user-supplied path. The portable default
+/// Resolve a user-supplied path. On Unix the portable default
 /// `~/.config/openshield/...` is resolved against [`config_dir`] so
 /// `XDG_CONFIG_HOME` is honored; anything else is tilde-expanded.
 pub fn resolve_user_path(path: &str) -> PathBuf {
-    const PREFIX: &str = "~/.config/openshield";
-    if let Some(rest) = path.strip_prefix(PREFIX)
-        && (rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\'))
-        && let Some(dir) = config_dir()
+    #[cfg(all(unix, not(target_os = "android")))]
     {
-        let rest = rest.trim_start_matches(['/', '\\']);
-        return if rest.is_empty() { dir } else { dir.join(rest) };
+        const PREFIX: &str = "~/.config/openshield";
+        if let Some(rest) = path.strip_prefix(PREFIX)
+            && (rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\'))
+            && let Some(dir) = config_dir()
+        {
+            let rest = rest.trim_start_matches(['/', '\\']);
+            return if rest.is_empty() { dir } else { dir.join(rest) };
+        }
     }
     PathBuf::from(shellexpand::tilde(path).as_ref())
 }
@@ -182,10 +185,37 @@ fn migrate_legacy_in(
         }
     }
 
+    write_migration_marker(&marker)
+}
+
+#[cfg(any(test, all(unix, not(target_os = "android"))))]
+fn write_migration_marker(marker: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+
+    if path_exists(marker) {
+        return Ok(());
+    }
     if let Some(parent) = marker.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&marker, "xdg\n")?;
+    let staging = staging_path(marker)?;
+    if path_exists(&staging) {
+        remove_path(&staging)?;
+    }
+    let prepared = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&staging)?;
+        file.write_all(b"xdg\n")?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&staging, marker)
+    })();
+    if let Err(err) = prepared {
+        let _ = remove_path(&staging);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -233,34 +263,84 @@ fn data_entry_names(dir: &Path) -> Vec<String> {
 
 #[cfg(any(test, all(unix, not(target_os = "android"))))]
 fn move_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if src == dst || real_metadata(src).is_none() || path_exists(dst) {
+    move_tree_with(src, dst, false, verify_tree)
+}
+
+#[cfg(any(test, all(unix, not(target_os = "android"))))]
+fn move_tree_with(
+    src: &Path,
+    dst: &Path,
+    force_copy: bool,
+    verify: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let Some(meta) = real_metadata(src) else {
+        return Ok(());
+    };
+    if src == dst || path_exists(dst) {
         return Ok(());
     }
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    move_path(src, dst)?;
-    leave_redirect(src, dst);
+    move_path(src, dst, force_copy, verify)?;
+    leave_redirect(src, dst, meta.is_dir());
     Ok(())
 }
 
 #[cfg(any(test, all(unix, not(target_os = "android"))))]
-fn move_path(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if std::fs::rename(src, dst).is_ok() {
+fn move_path(
+    src: &Path,
+    dst: &Path,
+    force_copy: bool,
+    verify: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if !force_copy && !path_exists(dst) && std::fs::rename(src, dst).is_ok() {
         return Ok(());
     }
     if path_exists(dst) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "destination exists",
-        ));
+        return Err(already_exists(dst));
     }
-    if let Err(err) = copy_recursive(src, dst) {
-        let _ = remove_path(dst);
+
+    let staging = staging_path(dst)?;
+    if path_exists(&staging) {
+        remove_path(&staging)?;
+    }
+    let prepared = (|| {
+        copy_recursive(src, &staging)?;
+        verify(src, &staging)?;
+        if path_exists(dst) {
+            return Err(already_exists(dst));
+        }
+        std::fs::rename(&staging, dst)
+    })();
+    if let Err(err) = prepared {
+        let _ = remove_path(&staging);
         return Err(err);
     }
-    remove_path(src)?;
-    Ok(())
+
+    remove_path(src)
+}
+
+#[cfg(any(test, all(unix, not(target_os = "android"))))]
+fn staging_path(dst: &Path) -> std::io::Result<PathBuf> {
+    let name = dst.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("destination has no file name: {}", dst.display()),
+        )
+    })?;
+    let mut staging = std::ffi::OsString::from(".");
+    staging.push(name);
+    staging.push(".xdg-migration-partial");
+    Ok(dst.with_file_name(staging))
+}
+
+#[cfg(any(test, all(unix, not(target_os = "android"))))]
+fn already_exists(path: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("destination exists: {}", path.display()),
+    )
 }
 
 #[cfg(any(test, all(unix, not(target_os = "android"))))]
@@ -284,17 +364,103 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
     }
     if meta.is_dir() {
-        std::fs::create_dir_all(dst)?;
+        std::fs::create_dir(dst)?;
         for entry in std::fs::read_dir(src)? {
             let entry = entry?;
             copy_recursive(&entry.path(), &dst.join(entry.file_name()))?;
         }
         return Ok(());
     }
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unsupported file type: {}", src.display()),
+        ));
+    }
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::copy(src, dst).map(|_| ())
+}
+
+#[cfg(any(test, all(unix, not(target_os = "android"))))]
+fn verify_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let src_meta = std::fs::symlink_metadata(src)?;
+    let dst_meta = std::fs::symlink_metadata(dst)?;
+    if src_meta.file_type() != dst_meta.file_type() {
+        return Err(verification_failed(src, dst, "file type differs"));
+    }
+    if src_meta.file_type().is_symlink() {
+        if std::fs::read_link(src)? == std::fs::read_link(dst)? {
+            return Ok(());
+        }
+        return Err(verification_failed(src, dst, "symlink target differs"));
+    }
+    if src_meta.is_dir() {
+        let mut src_entries = directory_entries(src)?;
+        let mut dst_entries = directory_entries(dst)?;
+        src_entries.sort();
+        dst_entries.sort();
+        if src_entries != dst_entries {
+            return Err(verification_failed(src, dst, "directory entries differ"));
+        }
+        for name in src_entries {
+            verify_tree(&src.join(&name), &dst.join(name))?;
+        }
+        return Ok(());
+    }
+    if src_meta.is_file() {
+        return verify_file(src, dst, src_meta.len(), dst_meta.len());
+    }
+    Err(verification_failed(src, dst, "unsupported file type"))
+}
+
+#[cfg(any(test, all(unix, not(target_os = "android"))))]
+fn directory_entries(path: &Path) -> std::io::Result<Vec<std::ffi::OsString>> {
+    std::fs::read_dir(path)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect()
+}
+
+#[cfg(any(test, all(unix, not(target_os = "android"))))]
+fn verify_file(src: &Path, dst: &Path, src_len: u64, dst_len: u64) -> std::io::Result<()> {
+    use std::io::Read;
+
+    if src_len != dst_len {
+        return Err(verification_failed(src, dst, "file size differs"));
+    }
+    let mut src_file = std::io::BufReader::new(std::fs::File::open(src)?);
+    let mut dst_file = std::io::BufReader::new(std::fs::File::open(dst)?);
+    let mut src_buf = [0; 64 * 1024];
+    let mut dst_buf = [0; 64 * 1024];
+    let mut remaining = src_len;
+    while remaining > 0 {
+        let chunk = remaining.min(src_buf.len() as u64) as usize;
+        src_file.read_exact(&mut src_buf[..chunk])?;
+        dst_file.read_exact(&mut dst_buf[..chunk])?;
+        if src_buf[..chunk] != dst_buf[..chunk] {
+            return Err(verification_failed(src, dst, "file contents differ"));
+        }
+        remaining -= chunk as u64;
+    }
+    let mut src_extra = [0; 1];
+    let mut dst_extra = [0; 1];
+    if src_file.read(&mut src_extra)? != 0 || dst_file.read(&mut dst_extra)? != 0 {
+        return Err(verification_failed(src, dst, "file size changed"));
+    }
+    Ok(())
+}
+
+#[cfg(any(test, all(unix, not(target_os = "android"))))]
+fn verification_failed(src: &Path, dst: &Path, reason: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "migration verification failed for {} -> {}: {reason}",
+            src.display(),
+            dst.display()
+        ),
+    )
 }
 
 #[cfg(any(test, all(unix, not(target_os = "android"))))]
@@ -310,7 +476,7 @@ fn remove_path(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(any(test, all(unix, not(target_os = "android"))))]
-fn leave_redirect(src: &Path, dst: &Path) {
+fn leave_redirect(src: &Path, dst: &Path, source_is_dir: bool) {
     #[cfg(unix)]
     if let Err(err) = std::os::unix::fs::symlink(dst, src) {
         tracing::warn!(
@@ -318,22 +484,22 @@ fn leave_redirect(src: &Path, dst: &Path) {
             src.display(),
             dst.display()
         );
-        if let Err(note_err) = write_moved_note(src, dst) {
+        if let Err(note_err) = write_moved_note(src, dst, source_is_dir) {
             tracing::warn!("failed to write MOVED_TO_XDG.txt: {note_err}");
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = (src, dst);
+        let _ = (src, dst, source_is_dir);
     }
 }
 
 #[cfg(any(test, all(unix, not(target_os = "android"))))]
 #[cfg(unix)]
-fn write_moved_note(src: &Path, dst: &Path) -> std::io::Result<()> {
+fn write_moved_note(src: &Path, dst: &Path, source_is_dir: bool) -> std::io::Result<()> {
     use std::io::Write;
 
-    let note = if src.is_dir() {
+    let note = if source_is_dir {
         src.join("MOVED_TO_XDG.txt")
     } else if let Some(parent) = src.parent() {
         parent.join("MOVED_TO_XDG.txt")
@@ -576,15 +742,115 @@ mod tests {
         let config = home.path().join(".config/openshield");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(config.join("memory.db"), b"one").unwrap();
+        let data = home.path().join(".local/share/openshield");
+        let marker = data.join(MIGRATED_MARKER);
+        let marker_staging = staging_path(&marker).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(&marker_staging, b"interrupted").unwrap();
+
         migrate_legacy_in(no_env, Some(home.path())).unwrap();
 
-        let data = home.path().join(".local/share/openshield");
-        assert!(data.join(".xdg-migrated").is_file());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"xdg\n");
+        assert!(!path_exists(&marker_staging));
         std::fs::create_dir_all(config.join("sessions")).unwrap();
         std::fs::write(config.join("sessions/late.json"), b"late").unwrap();
         migrate_legacy_in(no_env, Some(home.path())).unwrap();
 
         assert!(config.join("sessions/late.json").is_file());
         assert!(!data.join("sessions").exists());
+    }
+
+    #[test]
+    fn forced_copy_verifies_tree_before_removing_source() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("legacy");
+        let dst = temp.path().join("current");
+        std::fs::create_dir_all(src.join("nested/empty")).unwrap();
+        std::fs::write(src.join("memory.db"), b"mem\0db").unwrap();
+        std::fs::write(src.join("nested/session.json"), b"{\"ok\":true}").unwrap();
+
+        move_tree_with(&src, &dst, true, verify_tree).unwrap();
+
+        assert_eq!(std::fs::read(dst.join("memory.db")).unwrap(), b"mem\0db");
+        assert_eq!(
+            std::fs::read(dst.join("nested/session.json")).unwrap(),
+            b"{\"ok\":true}"
+        );
+        assert!(dst.join("nested/empty").is_dir());
+        assert!(real_metadata(&src).is_none());
+        assert!(!path_exists(&staging_path(&dst).unwrap()));
+        #[cfg(unix)]
+        assert!(
+            std::fs::symlink_metadata(&src)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn verification_failure_preserves_source_and_removes_partial_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("legacy");
+        let dst = temp.path().join("current");
+        std::fs::create_dir_all(src.join("nested")).unwrap();
+        std::fs::write(src.join("nested/payload.bin"), b"payload").unwrap();
+
+        let result = move_tree_with(&src, &dst, true, |source, copied| {
+            std::fs::write(copied.join("nested/payload.bin"), b"corrupt")?;
+            verify_tree(source, copied)
+        });
+
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            std::fs::read(src.join("nested/payload.bin")).unwrap(),
+            b"payload"
+        );
+        assert!(!path_exists(&dst));
+        assert!(!path_exists(&staging_path(&dst).unwrap()));
+    }
+
+    #[test]
+    fn copy_fallback_never_overwrites_destination() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("legacy.txt");
+        let dst = temp.path().join("current.txt");
+        std::fs::write(&src, b"legacy").unwrap();
+
+        let result = move_tree_with(&src, &dst, true, |source, copied| {
+            verify_tree(source, copied)?;
+            std::fs::write(&dst, b"current")
+        });
+
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(std::fs::read(&src).unwrap(), b"legacy");
+        assert_eq!(std::fs::read(&dst).unwrap(), b"current");
+        assert!(!path_exists(&staging_path(&dst).unwrap()));
+    }
+
+    #[test]
+    fn interrupted_partial_copy_is_safe_to_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("legacy");
+        let dst = temp.path().join("current");
+        let staging = staging_path(&dst).unwrap();
+        std::fs::create_dir_all(src.join("sessions")).unwrap();
+        std::fs::write(src.join("sessions/complete.json"), b"complete").unwrap();
+        std::fs::create_dir_all(staging.join("sessions")).unwrap();
+        std::fs::write(staging.join("sessions/partial.json"), b"partial").unwrap();
+
+        move_tree_with(&src, &dst, true, verify_tree).unwrap();
+        move_tree_with(&src, &dst, true, verify_tree).unwrap();
+
+        assert_eq!(
+            std::fs::read(dst.join("sessions/complete.json")).unwrap(),
+            b"complete"
+        );
+        assert!(!path_exists(&dst.join("sessions/partial.json")));
+        assert!(!path_exists(&staging));
+        assert!(real_metadata(&src).is_none());
     }
 }

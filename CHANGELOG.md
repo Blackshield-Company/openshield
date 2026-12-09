@@ -99,6 +99,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - **Dependencies** — Updated vulnerable crates in `Cargo.lock`, including rustls 0.23.46.
+
 ## [1.1.1] - 2026-10-14
 
 ### Security

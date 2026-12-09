@@ -591,7 +591,11 @@ impl SecurityEngine {
 
         for sensitive in &self.config.sensitive_paths {
             let expanded = shellexpand::tilde(sensitive).to_string();
-            if args.contains(&expanded) || args.contains(sensitive) {
+            let resolved = crate::paths::resolve_user_path(sensitive);
+            if args.contains(&expanded)
+                || args.contains(sensitive)
+                || args.contains(resolved.to_string_lossy().as_ref())
+            {
                 return Some(SecurityDecision::RequireApproval {
                     reason: format!("Access to sensitive path '{}' requires approval", sensitive),
                     risk_level: RiskLevel::High,

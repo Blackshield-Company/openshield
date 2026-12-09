@@ -155,8 +155,8 @@ fn bridge_token() -> Result<String> {
         .ok()
         .filter(|p| !p.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_BRIDGE_TOKEN_PATH.to_string());
-    let path = shellexpand::tilde(&raw).into_owned();
-    read_token_file(std::path::Path::new(&path))
+    let path = crate::paths::resolve_user_path(&raw);
+    read_token_file(&path)
 }
 
 /// One authenticated request to a loopback bridge. No proxy, no redirects.

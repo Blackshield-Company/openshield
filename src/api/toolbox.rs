@@ -222,8 +222,8 @@ pub async fn set_tool_enabled(
 
 fn hook_dirs() -> Vec<String> {
     let mut dirs_out = Vec::new();
-    if let Some(d) = dirs::config_dir() {
-        dirs_out.push(d.join("openshield").join("hooks").display().to_string());
+    if let Some(d) = crate::paths::config_dir() {
+        dirs_out.push(d.join("hooks").display().to_string());
     }
     let local = std::env::current_dir()
         .map(|cwd| cwd.join(".openshield").join("hooks"))

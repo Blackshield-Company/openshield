@@ -222,7 +222,7 @@ impl ConfigWatch {
 
     /// The default location, `~/.config/openshield` or its platform equivalent.
     pub fn default_dir() -> Option<PathBuf> {
-        dirs::config_dir().map(|d| d.join("openshield"))
+        crate::paths::config_dir()
     }
 
     fn stamp(&self) -> Option<(SystemTime, u64)> {
