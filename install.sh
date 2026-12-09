@@ -6,7 +6,8 @@
 # Downloads the prebuilt release binary for your OS/arch from GitHub Releases,
 # verifies its SHA-256 checksum, and installs it to $BIN_DIR. If no prebuilt
 # binary is available, falls back to `cargo install --git` (`--features gateways`
-# only for latest and tags newer than v1.1.1).
+# only for latest and tags newer than v1.2.2, the last release with gateways as
+# default features).
 #
 # Environment overrides:
 #   OPENSHIELD_VERSION  release tag to install (default: latest), e.g. v1.1.0
@@ -166,7 +167,7 @@ install_from_source() {
         exit 1
     fi
     local args=(install --git "${REPO_URL}.git" --locked)
-    if [ "$VERSION" = "latest" ] || version_gt "$VERSION" "v1.1.1"; then
+    if [ "$VERSION" = "latest" ] || version_gt "$VERSION" "v1.2.2"; then
         args+=(--features gateways)
     fi
     args+=(--root "$(dirname "$BIN_DIR")" openshield)
