@@ -3237,6 +3237,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64",
+ "blake3",
  "chrono",
  "clap",
  "crossterm",
