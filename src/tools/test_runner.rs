@@ -341,13 +341,28 @@ fn format_output(output: &std::process::Output) -> Result<String> {
     Ok(format!("Test run: {}\n\n{}", status, result))
 }
 
-/// Truncate a string to at most `max_lines` lines, preserving the start.
 fn truncate_to_lines(text: &str, max_lines: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() <= max_lines {
         return text.to_string();
     }
-    let kept: Vec<&str> = lines.into_iter().take(max_lines).collect();
+    let head = max_lines.div_ceil(2);
+    let tail = max_lines - head;
+    let mut kept: Vec<String> = lines
+        .iter()
+        .take(head)
+        .map(|line| line.to_string())
+        .collect();
+    kept.push(format!(
+        "[... {} lines omitted ...]",
+        lines.len() - max_lines
+    ));
+    kept.extend(
+        lines
+            .iter()
+            .skip(lines.len() - tail)
+            .map(|line| line.to_string()),
+    );
     kept.join("\n")
 }
 
@@ -806,7 +821,10 @@ mod tests {
     #[test]
     fn test_truncate_to_lines() {
         let text = "line1\nline2\nline3\nline4\nline5";
-        assert_eq!(truncate_to_lines(text, 3), "line1\nline2\nline3");
+        assert_eq!(
+            truncate_to_lines(text, 3),
+            "line1\nline2\n[... 2 lines omitted ...]\nline5"
+        );
         assert_eq!(truncate_to_lines(text, 10), text);
     }
 

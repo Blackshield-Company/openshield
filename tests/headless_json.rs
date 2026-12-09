@@ -236,6 +236,9 @@ async fn headless_first_request_is_compact() {
         "Preserve existing public types",
         "Do not edit unrelated examples",
         "Do not commit unless the user explicitly asks",
+        "Batch independent reads/searches",
+        "reuse unchanged results",
+        "targeted test once",
         "stop and finish with TASK_COMPLETE",
     ] {
         assert!(system_prompt.contains(guidance), "missing {guidance:?}");
@@ -276,6 +279,54 @@ async fn final_stop_after_tools_does_not_start_an_extra_turn() {
         .find(|event| event["type"] == "complete")
         .unwrap();
     assert_eq!(complete["total_turns"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_tool_round_emits_call_arguments_before_results() {
+    let call = |id: &str, command: &str| {
+        serde_json::json!({
+            "id": id,
+            "type": "function",
+            "function": {
+                "name": "terminal",
+                "arguments": serde_json::json!({"command": command}).to_string()
+            }
+        })
+    };
+    let messages = vec![
+        serde_json::json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [call("call-one", "printf one")]
+        }),
+        serde_json::json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [call("call-two", "printf two")]
+        }),
+        serde_json::json!({"role": "assistant", "content": "Finished cleanly"}),
+    ];
+    let (stdout, _, requests) = run_headless_capture(&["--yolo"], messages, 60).await;
+    assert_ndjson(&stdout);
+    assert_eq!(requests.len(), 3);
+    let events: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let calls: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "tool_call")
+        .collect();
+    assert_eq!(calls.len(), 2, "{stdout}");
+    assert!(calls[0]["args"].as_str().unwrap().contains("printf one"));
+    assert!(calls[1]["args"].as_str().unwrap().contains("printf two"));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["type"] == "tool_result")
+            .count(),
+        2
+    );
 }
 
 fn stalled_partial(content: &str) -> common::MockScript {

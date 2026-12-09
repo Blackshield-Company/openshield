@@ -341,7 +341,7 @@ pub fn get_openai_tool_definitions() -> Vec<crate::providers::ToolDefinition> {
                         "limit": {
                             "type": "integer",
                             "minimum": 1,
-                            "description": "Maximum lines to return for read/cat pagination (default 100)"
+                            "description": "Lines to return for read/cat (default 250, max 1000)"
                         }
                     },
                     "required": ["operation", "path"]
@@ -365,7 +365,7 @@ pub fn get_openai_tool_definitions() -> Vec<crate::providers::ToolDefinition> {
                         },
                         "args": {
                             "type": "string",
-                            "description": "Additional arguments for the git command"
+                            "description": "Optional flags/paths; quoted arguments supported, shell operators rejected"
                         },
                         "repo": {
                             "type": "string",
@@ -379,11 +379,19 @@ pub fn get_openai_tool_definitions() -> Vec<crate::providers::ToolDefinition> {
                     "properties": {
                         "query": {
                             "type": "string",
-                            "description": "The search query or pattern"
+                            "description": "Regex pattern; multi-word patterns are preserved"
                         },
                         "path": {
                             "type": "string",
-                            "description": "The directory to search in"
+                            "description": "Existing file/directory, relative to the current checkout (default .)"
+                        },
+                        "ext": {
+                            "type": "string",
+                            "description": "Optional ripgrep file type, such as rust or python"
+                        },
+                        "ignore_case": {
+                            "type": "boolean",
+                            "description": "Case-insensitive matching (default false)"
                         }
                     },
                     "required": ["query"]
@@ -422,8 +430,8 @@ pub fn get_openai_tool_definitions() -> Vec<crate::providers::ToolDefinition> {
                     "properties": {
                         "operation": {
                             "type": "string",
-                            "enum": ["read", "write", "replace", "patch"],
-                            "description": "The edit operation: read (view file), write (create/overwrite file), replace (search/replace text), patch (multi-line replacement)"
+                            "enum": ["write", "replace", "patch"],
+                            "description": "write overwrites; replace/patch require unique exact old_string and new_string. Use fs to read"
                         },
                         "file": {
                             "type": "string",
@@ -431,7 +439,7 @@ pub fn get_openai_tool_definitions() -> Vec<crate::providers::ToolDefinition> {
                         },
                         "old_string": {
                             "type": "string",
-                            "description": "For replace/patch: the exact text to find and replace. Must be empty for write operations."
+                            "description": "Exact unique text to replace, including whitespace and newlines"
                         },
                         "new_string": {
                             "type": "string",
@@ -1055,11 +1063,22 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
         }
         "search" => {
             if let Some(query) = get_str("query") {
-                let mut result = query;
+                let mut result = String::new();
                 if let Some(path) = get_str("path") {
-                    result.push(' ');
+                    result.push_str("--path ");
                     result.push_str(&path);
+                    result.push(' ');
                 }
+                if let Some(ext) = get_str("ext") {
+                    result.push_str("--ext ");
+                    result.push_str(&ext);
+                    result.push(' ');
+                }
+                if obj.get("ignore_case").and_then(Value::as_bool) == Some(true) {
+                    result.push_str("--ignore-case ");
+                }
+                result.push_str("-- ");
+                result.push_str(&query);
                 Some(result)
             } else {
                 None
@@ -1543,6 +1562,10 @@ pub fn tool_output_indicates_failure(output: &str) -> bool {
         "Usage:",
         "Unknown ",
         "String not found",
+        "String matched",
+        "Patch context matched",
+        "Invalid edit arguments",
+        "old_string must",
         "Failed to",
         "Tool execution failed",
         "Command exited with status",
@@ -1616,6 +1639,19 @@ mod normalize_tests {
     fn fs_json_cat_limit_defaults_offset_to_zero() {
         let args = r#"{"operation":"cat","path":"/tmp/demo.txt","limit":25}"#;
         assert_eq!(normalize_tool_args("fs", args), "cat /tmp/demo.txt 0 25");
+    }
+
+    #[test]
+    fn search_json_preserves_query_path_extension_and_case() {
+        let args = r#"{"query":"class Pow","path":"sympy/core","ext":"python","ignore_case":true}"#;
+        assert_eq!(
+            normalize_tool_args("search", args),
+            "--path sympy/core --ext python --ignore-case -- class Pow"
+        );
+        assert_eq!(
+            normalize_tool_args("search", r#"{"query":"class Pow"}"#),
+            "-- class Pow"
+        );
     }
 
     #[test]

@@ -12,7 +12,7 @@ impl Tool for FsTool {
     }
 
     fn description(&self) -> &str {
-        "Filesystem operations: read, write, list, tree, stat, glob, find, cat"
+        "Filesystem reads/writes, listings, and path search. read/cat return numbered lines (250 by default)."
     }
 
     fn execute(&self, args: &str) -> Result<String> {
@@ -39,8 +39,8 @@ impl Tool for FsTool {
 }
 
 const USAGE: &str = r#"Filesystem tool usage:
-  fs read <path>                    — Read entire file
-  fs cat <path> [offset] [limit]    — Read file with pagination
+  fs read <path>                    — Read numbered lines (default first 250)
+  fs cat <path> [offset] [limit]    — Read a numbered line range
   fs write <path> <content>         — Write content to file
   fs list <path>                    — List directory entries
   fs tree <path> [depth]            — Recursive directory tree (default depth 3)
@@ -53,28 +53,11 @@ fn expand_path(path: &str) -> PathBuf {
     PathBuf::from(shellexpand::tilde(path).to_string())
 }
 
+pub(crate) const DEFAULT_READ_LIMIT: usize = 250;
+const MAX_READ_LIMIT: usize = 1000;
+
 fn cmd_read(path_str: &str) -> Result<String> {
-    let path = expand_path(path_str);
-    let metadata =
-        fs::metadata(&path).with_context(|| format!("Failed to stat {}", path.display()))?;
-
-    const MAX_SIZE: u64 = 100 * 1024; // 100KB
-    if metadata.len() > MAX_SIZE {
-        let content = fs::read_to_string(&path)
-            .with_context(|| format!("Failed to read {}", path.display()))?;
-        let truncated: String = content.chars().take(MAX_SIZE as usize).collect();
-        return Ok(format!(
-            "[WARNING: File is {} ({} bytes). Showing a prefix. Use `fs cat {} 0 100` to paginate by line.]\n\n{}",
-            format_size(metadata.len()),
-            metadata.len(),
-            path_str,
-            truncated
-        ));
-    }
-
-    let content =
-        fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
-    Ok(content)
+    read_file_window(path_str, 0, DEFAULT_READ_LIMIT)
 }
 
 fn cmd_cat(args: &str) -> Result<String> {
@@ -82,38 +65,53 @@ fn cmd_cat(args: &str) -> Result<String> {
     if tokens.is_empty() {
         return Ok("Usage: fs cat <path> [offset] [limit]".to_string());
     }
-    let path = expand_path(tokens[0]);
     let offset: usize = tokens.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
-    let limit: usize = tokens.get(2).and_then(|s| s.parse().ok()).unwrap_or(100);
+    let limit: usize = tokens
+        .get(2)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_READ_LIMIT);
+    read_file_window(tokens[0], offset, limit)
+}
 
+pub(crate) fn read_file_window(path_str: &str, offset: usize, limit: usize) -> Result<String> {
+    let path = expand_path(path_str);
     let content =
         fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
+    Ok(format_file_window(
+        path_str,
+        &content,
+        offset,
+        limit.clamp(1, MAX_READ_LIMIT),
+    ))
+}
 
+fn format_file_window(path_str: &str, content: &str, offset: usize, limit: usize) -> String {
     let lines: Vec<&str> = content.lines().collect();
     let start = offset.min(lines.len());
-    let end = (offset + limit).min(lines.len());
+    let end = start.saturating_add(limit).min(lines.len());
     let selected = &lines[start..end];
-
+    let first_displayed = if selected.is_empty() {
+        start
+    } else {
+        start + 1
+    };
     let mut result = format!(
         "--- {} (lines {}-{} of {}) ---\n",
-        path.display(),
-        start,
+        path_str,
+        first_displayed,
         end,
         lines.len()
     );
-    for (i, line) in selected.iter().enumerate() {
-        result.push_str(&format!("{:4} | {}\n", start + i + 1, line));
-    }
     if end < lines.len() {
         result.push_str(&format!(
-            "\n... {} more lines. Use: fs cat {} {} {}\n",
-            lines.len() - end,
-            tokens[0],
-            end,
-            limit
+            "--- next: fs cat {} {} {} ---\n",
+            path_str, end, limit
         ));
     }
-    Ok(result)
+    for (i, line) in selected.iter().enumerate() {
+        result.push_str(&format!("{:6} | {}\n", start + i + 1, line));
+    }
+    result
 }
 
 fn cmd_write(args: &str) -> Result<String> {
@@ -417,10 +415,14 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let count = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = format!("/tmp/openshield_fs_test_{}_{}", std::process::id(), count);
+        let dir = std::env::temp_dir().join(format!(
+            "openshield_fs_test_{}_{}",
+            std::process::id(),
+            count
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        dir.to_string_lossy().into_owned()
     }
 
     fn cleanup(dir: &str) {
@@ -436,7 +438,8 @@ mod tests {
         let tool = FsTool;
         let result = tool.execute(&format!("read {}", path)).unwrap();
 
-        assert_eq!(result, "Hello, World!");
+        assert!(result.contains("lines 1-1 of 1"));
+        assert!(result.contains("1 | Hello, World!"));
         cleanup(&dir);
     }
 
@@ -472,8 +475,41 @@ mod tests {
         assert!(result.contains("line 3"));
         assert!(!result.contains("line 1"));
         assert!(!result.contains("line 4"));
-        assert!(result.contains("lines 1-3 of 4"));
+        assert!(result.contains("lines 2-3 of 4"));
         cleanup(&dir);
+    }
+
+    #[test]
+    fn default_read_returns_250_numbered_lines_and_a_continuation() {
+        let dir = temp_dir();
+        let path = format!("{}/test_default_window.txt", dir);
+        let lines: Vec<String> = (1..=300).map(|i| format!("line {i}")).collect();
+        fs::write(&path, lines.join("\n")).unwrap();
+
+        let first = FsTool.execute(&format!("read {path}")).unwrap();
+        assert!(first.contains("lines 1-250 of 300"));
+        assert!(first.contains(&format!("next: fs cat {path} 250 250")));
+        assert!(first.contains("250 | line 250"));
+        assert!(!first.contains("251 | line 251"));
+
+        let second = FsTool.execute(&format!("cat {path} 250 250")).unwrap();
+        assert!(second.contains("lines 251-300 of 300"));
+        assert!(second.contains("251 | line 251"));
+        assert!(second.contains("300 | line 300"));
+        assert!(!second.contains("250 | line 250"));
+        assert!(!second.contains("next: fs cat"));
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn default_window_covers_a_250_line_file_in_one_read() {
+        let content = (1..=250)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let result = format_file_window("src/lib.rs", &content, 0, DEFAULT_READ_LIMIT);
+        assert!(result.contains("lines 1-250 of 250"));
+        assert!(!result.contains("next: fs cat"));
     }
 
     #[test]
