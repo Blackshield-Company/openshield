@@ -1,0 +1,23 @@
+[package]
+name = "openshield-eval"
+version = "1.2.2"
+edition = "2024"
+authors = ["synthalorian <212206047+synthalorian@users.noreply.github.com>"]
+description = "Built-in eval arena (Heatrun) for OpenShield."
+license = "Apache-2.0"
+repository = "https://github.com/Blackshield-Company/openshield"
+rust-version = "1.91"
+publish = false
+
+[dependencies]
+openshield-sdk = { path = "../../crates/openshield-sdk" }
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+anyhow = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+glob = "0.3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
