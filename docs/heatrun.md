@@ -34,6 +34,70 @@ Every harness in a run gets the same rules:
 - `--config-home` sets `XDG_CONFIG_HOME` to `<dir>/<harness>` so each
   harness gets an isolated config and the same model settings.
 
+## Token accounting
+
+OpenShield's legacy `input_tokens` complete-event field is the sum of the
+provider's per-request `prompt_tokens`. For xAI/OpenAI-compatible responses,
+that count already includes cached prompt tokens; `cache_read_tokens` reports
+that subset separately. OpenCode's `step_finish` `tokens.input` excludes
+`cache.read`. Both harnesses sum usage across all model requests, so neither
+number is a count of unique input tokens.
+
+The complete event now also emits:
+
+```text
+uncached_input_tokens = input_tokens - cache_read_tokens
+```
+
+Subtraction saturates at zero. `input_tokens` remains unchanged for backward
+compatibility and still represents total prompt input including cache reads.
+The Heatrun OpenShield parser records `uncached_input_tokens` as its comparable
+`input_tokens` metric. For older transcripts without the new field, it derives
+the same value from total input minus cache reads.
+
+The 2026-12-09 full run illustrates the difference:
+
+| comparison | OpenShield | OpenCode | ratio |
+| --- | ---: | ---: | ---: |
+| Published raw input, all 19 tasks | 17,348,228 | 1,382,440 | 12.55x |
+| Uncached input, same 15 tasks with OpenShield usage | 2,268,548 | 1,207,626 | 1.88x |
+| Total prompt input including cache reads, same 15 tasks | 17,348,228 | 9,918,538 | 1.75x |
+
+OpenShield cache reads were 15,079,680 (86.92% of its raw input). OpenCode
+cache reads were 9,673,728, and its total prompt input was therefore
+11,056,168 including cache reads. The headline 12.55x gap was consequently
+mostly an accounting mismatch, although real prompt and history bloat
+remained. The four OpenShield timeout runs emitted no complete event, so their
+usage is missing and cannot be reconstructed from the transcripts.
+
+## Headless request budget
+
+The first-request measurements below use the offline mock-provider regression
+test with the default five coding tools and the task `say hello`. They are the
+actual serialized JSON request sizes, not provider token counts. The token
+column is a transparent bytes-divided-by-four estimate; model tokenization
+will differ.
+
+| first request | before | after | reduction |
+| --- | ---: | ---: | ---: |
+| Complete JSON body | 18,304 bytes (~4,576 tokens) | 3,098 bytes (~775 tokens) | 83.1% |
+| System prompt content | 1,703 bytes | 395 bytes | 76.8% |
+| Tool schema JSON | 16,365 bytes | 2,511 bytes | 84.7% |
+
+Headless coding runs now use a concise static system prompt, honor
+`tools_enabled` when constructing model schemas, and do not inject global
+cross-session memory or triggered skills. This also keeps the system and tool
+prefix stable across continuation turns. New-turn persistence starts at the
+current user message instead of saving the entire accumulated history again.
+Interactive prompt, memory, and skill behavior is unchanged. A source-derived
+reconstruction of the 19 Heatrun first requests, including their then-active
+memory and skills, averaged 27,184 bytes before these changes; those runs were
+not re-executed for an after measurement.
+
+Model-bound tool output remains capped. Command, test, and search results keep
+both the beginning and end when truncated so final diagnostics survive, while
+file-oriented results retain their prefix.
+
 ## Suite format
 
 ```text

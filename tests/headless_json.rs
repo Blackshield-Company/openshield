@@ -34,6 +34,15 @@ async fn run_headless_with_config(
     messages: Vec<serde_json::Value>,
     tool_timeout_secs: u64,
 ) -> (String, String) {
+    let (stdout, stderr, _) = run_headless_capture(extra, messages, tool_timeout_secs).await;
+    (stdout, stderr)
+}
+
+async fn run_headless_capture(
+    extra: &[&str],
+    messages: Vec<serde_json::Value>,
+    tool_timeout_secs: u64,
+) -> (String, String, Vec<String>) {
     let mock = MockProvider::start_messages(messages).await;
     let home = common::scratch_dir("headless-json");
     let dir = config_dir(&home);
@@ -96,9 +105,11 @@ async fn run_headless_with_config(
         "headless failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let requests = mock.requests.lock().unwrap().clone();
     (
         String::from_utf8_lossy(&out.stdout).to_string(),
         String::from_utf8_lossy(&out.stderr).to_string(),
+        requests,
     )
 }
 
@@ -134,6 +145,9 @@ fn assert_ndjson(stdout: &str) {
             panic!("non-JSON line on stdout ({e}): {line:?}\n--- stdout ---\n{stdout}")
         });
         assert!(v.get("type").is_some(), "event without type: {line}");
+        if v["type"] == "complete" {
+            assert!(v.get("uncached_input_tokens").is_some(), "{line}");
+        }
         events += 1;
     }
     assert!(stdout.contains("\"type\":\"start\""), "{stdout}");
@@ -188,4 +202,32 @@ async fn timed_out_tool_does_not_delay_headless_completion() {
         "{stdout}"
     );
     assert!(stdout.contains("Done. TASK_COMPLETE"), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headless_first_request_is_compact() {
+    let messages = vec![serde_json::json!({
+        "role": "assistant",
+        "content": "Done. TASK_COMPLETE"
+    })];
+    let (stdout, _, requests) = run_headless_capture(&["--yolo"], messages, 60).await;
+    assert_ndjson(&stdout);
+    assert_eq!(requests.len(), 1);
+    let request: serde_json::Value = serde_json::from_str(&requests[0]).unwrap();
+    let system_bytes = request["messages"][0]["content"].as_str().unwrap().len();
+    let tool_schema_bytes = request["tools"].to_string().len();
+    assert_eq!(request["tools"].as_array().unwrap().len(), 5);
+    assert!(
+        request["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("non-interactively")
+    );
+    assert!(requests[0].len() < 6_000, "{}", requests[0]);
+    eprintln!(
+        "first request bytes: {}; system bytes: {}; tool schema bytes: {}",
+        requests[0].len(),
+        system_bytes,
+        tool_schema_bytes
+    );
 }

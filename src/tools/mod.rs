@@ -917,6 +917,15 @@ pub fn get_openai_tool_definitions() -> Vec<crate::providers::ToolDefinition> {
         .collect()
 }
 
+pub fn get_openai_tool_definitions_for(
+    enabled: &[String],
+) -> Vec<crate::providers::ToolDefinition> {
+    get_openai_tool_definitions()
+        .into_iter()
+        .filter(|definition| enabled.is_empty() || enabled.contains(&definition.function.name))
+        .collect()
+}
+
 /// Get only native tools (no capabilities, no MCP).
 pub fn get_native_tools() -> Vec<Arc<dyn Tool>> {
     vec![

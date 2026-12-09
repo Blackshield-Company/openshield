@@ -230,6 +230,7 @@ pub(crate) async fn run_harness_turn(
             skills_enabled: true,
             secondary_models: Vec::new(),
             process_owner: None,
+            headless_mode: false,
         };
         let mut engine = crate::harness::HarnessEngine::new_with_history_and_security(
             harness_config,

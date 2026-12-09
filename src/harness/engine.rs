@@ -73,6 +73,7 @@ pub struct HarnessConfig {
     /// Secondary models for comparison.
     pub secondary_models: Vec<String>,
     pub process_owner: Option<crate::process::ProcessOwner>,
+    pub headless_mode: bool,
 }
 
 impl Default for HarnessConfig {
@@ -86,6 +87,7 @@ impl Default for HarnessConfig {
             primary_model: "k3".to_string(),
             secondary_models: Vec::new(),
             process_owner: None,
+            headless_mode: false,
         }
     }
 }
@@ -276,7 +278,11 @@ impl HarnessEngine {
         let mut messages = self.build_conversation_messages(user_message)?;
 
         // Get tool definitions
-        let tools = get_openai_tool_definitions();
+        let tools = if self.config.headless_mode {
+            crate::tools::get_openai_tool_definitions_for(&self.app_config.tools_enabled)
+        } else {
+            get_openai_tool_definitions()
+        };
 
         // Create the chat request
         let request = ChatRequest {
@@ -444,7 +450,11 @@ impl HarnessEngine {
         let mut messages = self.build_conversation_messages(user_message)?;
 
         // Get tool definitions
-        let tools = get_openai_tool_definitions();
+        let tools = if self.config.headless_mode {
+            crate::tools::get_openai_tool_definitions_for(&self.app_config.tools_enabled)
+        } else {
+            get_openai_tool_definitions()
+        };
 
         // Query primary model via streaming
         let request = ChatRequest {
@@ -864,9 +874,13 @@ impl HarnessEngine {
 
     /// Build the system prompt including agent soul and triggered skills.
     fn build_system_prompt(&self, user_message: &str) -> Result<String> {
-        let soul = crate::agent::soul::load_soul_from_config(&self.app_config);
-        let mut prompt = crate::agent::persona::selected_persona_prompt(&self.app_config)
-            .unwrap_or_else(|| soul.system_prompt());
+        let mut prompt = if self.config.headless_mode {
+            "You are OpenShield, a coding agent running non-interactively. Solve the user's request, use tools when needed, and finish with TASK_COMPLETE when the work is verified.".to_string()
+        } else {
+            let soul = crate::agent::soul::load_soul_from_config(&self.app_config);
+            crate::agent::persona::selected_persona_prompt(&self.app_config)
+                .unwrap_or_else(|| soul.system_prompt())
+        };
 
         // Add tool instructions
         prompt.push_str("\n\n## AVAILABLE TOOLS\n");
@@ -876,21 +890,24 @@ impl HarnessEngine {
         prompt.push_str("The system will execute the tool and return the result to you. ");
         prompt.push_str("You can then use that result to formulate your final response.\n");
 
-        // Add triggered skills
-        if self.config.skills_enabled
-            && let Some(ref registry) = self.skill_registry
-        {
-            let triggered = registry.find_triggered(user_message);
-            if !triggered.is_empty() {
-                let skills_prompt = format_skills_prompt(&triggered);
-                prompt.push_str(&skills_prompt);
+        if !self.config.headless_mode {
+            // Add triggered skills
+            if self.config.skills_enabled
+                && let Some(ref registry) = self.skill_registry
+            {
+                let triggered = registry.find_triggered(user_message);
+                if !triggered.is_empty() {
+                    let skills_prompt = format_skills_prompt(&triggered);
+                    prompt.push_str(&skills_prompt);
+                }
             }
-        }
 
-        // Add memory context hint
-        prompt.push_str("\n\n## MEMORY\n");
-        prompt.push_str("You have access to persistent memory across sessions. ");
-        prompt.push_str("Previous relevant context has been injected into this conversation.\n");
+            // Add memory context hint
+            prompt.push_str("\n\n## MEMORY\n");
+            prompt.push_str("You have access to persistent memory across sessions. ");
+            prompt
+                .push_str("Previous relevant context has been injected into this conversation.\n");
+        }
 
         Ok(prompt)
     }
@@ -898,6 +915,9 @@ impl HarnessEngine {
     /// Get relevant past messages from memory for context injection.
     fn get_relevant_memory(&self, query: &str) -> Result<Vec<MemoryMessage>> {
         let limit = self.config.memory_context_limit;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
 
         // Try semantic search first
         let semantic_results = self.memory.semantic_search(query, limit)?;
@@ -1270,12 +1290,16 @@ impl HarnessEngine {
     /// The `messages` slice already includes the user message and all assistant/tool messages.
     fn save_turn_to_memory(
         &self,
-        _user_message: &str,
+        user_message: &str,
         messages: &[Message],
         tool_results: &[ToolExecutionResult],
     ) -> Result<()> {
+        let first_new_message = messages
+            .iter()
+            .rposition(|message| message.role == "user" && message.content == user_message)
+            .unwrap_or(0);
         // Save all messages from this turn (user + assistant + tool).
-        for msg in messages {
+        for msg in &messages[first_new_message..] {
             if msg.role == "user" || msg.role == "assistant" || msg.role == "tool" {
                 let memory_msg = MemoryMessage {
                     id: Uuid::new_v4().to_string(),
