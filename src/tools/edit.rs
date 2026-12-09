@@ -6,38 +6,77 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 type BackupPair = (PathBuf, PathBuf);
+type BackupStore = Arc<Mutex<Option<BackupPair>>>;
 
-/// Global undo stack — stores (original_path, backup_path) for last edit
-static LAST_BACKUP: std::sync::OnceLock<Arc<Mutex<Option<BackupPair>>>> =
-    std::sync::OnceLock::new();
+static LAST_BACKUP: std::sync::OnceLock<BackupStore> = std::sync::OnceLock::new();
 
-fn get_backup_store() -> Arc<Mutex<Option<BackupPair>>> {
+#[cfg(test)]
+thread_local! {
+    static TEST_BACKUP_ROOT: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+fn get_backup_store() -> BackupStore {
     LAST_BACKUP
         .get_or_init(|| Arc::new(Mutex::new(None)))
         .clone()
 }
 
-/// Perform a backup before editing and store it for potential undo.
+fn backup_root() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(root) = TEST_BACKUP_ROOT.with(|root| root.borrow().clone()) {
+        return Ok(root);
+    }
+    dirs::data_dir()
+        .map(|dir| dir.join("openshield").join("edit-backups").join("v1"))
+        .context("No OpenShield data directory is available for edit backups")
+}
+
 fn backup_before_edit(path: &Path) -> Result<PathBuf> {
-    let backup_path = path.with_extension("openshield_backup");
-    fs::copy(path, &backup_path)
+    backup_before_edit_in(path, &backup_root()?, &get_backup_store())
+}
+
+fn backup_before_edit_in(path: &Path, root: &Path, store: &BackupStore) -> Result<PathBuf> {
+    let original = fs::canonicalize(path)
+        .with_context(|| format!("Failed to resolve {} for backup", path.display()))?;
+    let key = blake3::hash(original.as_os_str().as_encoded_bytes())
+        .to_hex()
+        .to_string();
+    let directory = root.join(key);
+    fs::create_dir_all(&directory).with_context(|| {
+        format!(
+            "Failed to create edit backup directory {}",
+            directory.display()
+        )
+    })?;
+    let id = uuid::Uuid::new_v4();
+    let timestamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.9fZ");
+    let backup_path = directory.join(format!("{timestamp}-{id}.snapshot"));
+    let temporary_path = directory.join(format!(".{id}.tmp"));
+    fs::copy(&original, &temporary_path)
         .with_context(|| format!("Failed to create backup of {}", path.display()))?;
-    *get_backup_store().lock().unwrap() = Some((path.to_path_buf(), backup_path.clone()));
+    if let Err(error) = fs::rename(&temporary_path, &backup_path) {
+        let _ = fs::remove_file(&temporary_path);
+        return Err(error)
+            .with_context(|| format!("Failed to finalize edit backup {}", backup_path.display()));
+    }
+    *store.lock().unwrap() = Some((original, backup_path.clone()));
     Ok(backup_path)
 }
 
-/// Undo the last edit by restoring from backup.
 pub fn undo_last_edit() -> Result<String> {
-    let store = get_backup_store();
+    undo_last_edit_from(&get_backup_store())
+}
+
+fn undo_last_edit_from(store: &BackupStore) -> Result<String> {
     let mut guard = store.lock().unwrap();
-    if let Some((original, backup)) = guard.take() {
-        fs::copy(&backup, &original)
-            .with_context(|| format!("Failed to restore backup to {}", original.display()))?;
-        let _ = fs::remove_file(&backup);
-        Ok(format!("Undo successful: restored {}", original.display()))
-    } else {
-        Ok("Nothing to undo".to_string())
-    }
+    let Some((original, backup)) = guard.as_ref() else {
+        return Ok("Nothing to undo".to_string());
+    };
+    fs::copy(backup, original)
+        .with_context(|| format!("Failed to restore backup to {}", original.display()))?;
+    let _ = fs::remove_file(backup);
+    let (original, _) = guard.take().expect("backup was present");
+    Ok(format!("Undo successful: restored {}", original.display()))
 }
 
 pub struct EditTool;
@@ -430,11 +469,27 @@ mod tests {
         let dir = format!("/tmp/openshield_edit_test_{}_{}", std::process::id(), count);
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
+        TEST_BACKUP_ROOT.with(|root| {
+            *root.borrow_mut() = Some(PathBuf::from(&dir).join("state"));
+        });
         dir
     }
 
     fn cleanup(dir: &str) {
         let _ = fs::remove_dir_all(dir);
+    }
+
+    fn snapshot_files(root: &Path) -> Vec<PathBuf> {
+        if !root.exists() {
+            return Vec::new();
+        }
+        walkdir::WalkDir::new(root)
+            .into_iter()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_type().is_file())
+            .map(|entry| entry.into_path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "snapshot"))
+            .collect()
     }
 
     #[test]
@@ -465,6 +520,30 @@ mod tests {
         assert!(result.contains("Written"));
         let content = fs::read_to_string(&path).unwrap();
         assert_eq!(content, "Hello World");
+        assert!(snapshot_files(&PathBuf::from(&dir).join("state")).is_empty());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn test_write_existing_file_backs_up_outside_worktree() {
+        let dir = temp_dir();
+        let work = PathBuf::from(&dir).join("work");
+        let state = PathBuf::from(&dir).join("state");
+        fs::create_dir_all(&work).unwrap();
+        let path = work.join("main.rs");
+        fs::write(&path, "before").unwrap();
+
+        let tool = EditTool;
+        tool.execute(&format!("write {} after", path.display()))
+            .unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "after");
+        assert!(!path.with_extension("openshield_backup").exists());
+        let snapshots = snapshot_files(&state);
+        assert_eq!(snapshots.len(), 1);
+        assert!(snapshots[0].starts_with(&state));
+        assert!(!snapshots[0].starts_with(&work));
+        assert_eq!(fs::read_to_string(&snapshots[0]).unwrap(), "before");
         cleanup(&dir);
     }
 
@@ -671,6 +750,112 @@ mod tests {
             .unwrap();
 
         assert!(result.contains("No valid diff hunks"));
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn test_external_backup_undo_round_trip() {
+        let dir = temp_dir();
+        let work = PathBuf::from(&dir).join("work");
+        let state = PathBuf::from(&dir).join("state");
+        fs::create_dir_all(&work).unwrap();
+        let path = work.join("main.rs");
+        fs::write(&path, "original").unwrap();
+        let store = Arc::new(Mutex::new(None));
+
+        let backup = backup_before_edit_in(&path, &state, &store).unwrap();
+        fs::write(&path, "modified").unwrap();
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "original");
+        assert_eq!(
+            undo_last_edit_from(&store).unwrap(),
+            format!("Undo successful: restored {}", path.display())
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        assert!(!backup.exists());
+        assert_eq!(undo_last_edit_from(&store).unwrap(), "Nothing to undo");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn test_backup_keys_are_unique_across_projects_and_edits() {
+        let dir = temp_dir();
+        let state = PathBuf::from(&dir).join("state");
+        let first_project = PathBuf::from(&dir).join("first");
+        let second_project = PathBuf::from(&dir).join("second");
+        fs::create_dir_all(&first_project).unwrap();
+        fs::create_dir_all(&second_project).unwrap();
+        let first_path = first_project.join("main.rs");
+        let second_path = second_project.join("main.rs");
+        fs::write(&first_path, "first-0").unwrap();
+        fs::write(&second_path, "second-0").unwrap();
+        let store = Arc::new(Mutex::new(None));
+
+        let first = backup_before_edit_in(&first_path, &state, &store).unwrap();
+        fs::write(&first_path, "first-1").unwrap();
+        let latest = backup_before_edit_in(&first_path, &state, &store).unwrap();
+        let other = backup_before_edit_in(&second_path, &state, &store).unwrap();
+
+        assert_ne!(first, latest);
+        assert_ne!(first.parent(), other.parent());
+        assert_eq!(snapshot_files(&state).len(), 3);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn test_legacy_in_tree_backup_is_ignored() {
+        let dir = temp_dir();
+        let work = PathBuf::from(&dir).join("work");
+        let state = PathBuf::from(&dir).join("state");
+        fs::create_dir_all(&work).unwrap();
+        let path = work.join("main.rs");
+        let legacy = path.with_extension("openshield_backup");
+        fs::write(&path, "immediate-before").unwrap();
+        fs::write(&legacy, "legacy-wrong").unwrap();
+        let store = Arc::new(Mutex::new(None));
+
+        backup_before_edit_in(&path, &state, &store).unwrap();
+        fs::write(&path, "modified").unwrap();
+        undo_last_edit_from(&store).unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "immediate-before");
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), "legacy-wrong");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn test_restore_failure_keeps_undo_available() {
+        let dir = temp_dir();
+        let path = PathBuf::from(&dir).join("work.rs");
+        let state = PathBuf::from(&dir).join("state");
+        fs::write(&path, "original").unwrap();
+        let store = Arc::new(Mutex::new(None));
+        let backup = backup_before_edit_in(&path, &state, &store).unwrap();
+        fs::write(&path, "modified").unwrap();
+        fs::remove_file(&backup).unwrap();
+
+        assert!(undo_last_edit_from(&store).is_err());
+        assert!(store.lock().unwrap().is_some());
+        fs::write(&backup, "original").unwrap();
+        undo_last_edit_from(&store).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn test_backup_failure_does_not_modify_source() {
+        let dir = temp_dir();
+        let path = PathBuf::from(&dir).join("main.rs");
+        let invalid_root = PathBuf::from(&dir).join("not-a-directory");
+        fs::write(&path, "original").unwrap();
+        fs::write(&invalid_root, "file").unwrap();
+        TEST_BACKUP_ROOT.with(|root| {
+            *root.borrow_mut() = Some(invalid_root);
+        });
+
+        let result = EditTool.execute(&format!("write {} modified", path.display()));
+
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
         cleanup(&dir);
     }
 }

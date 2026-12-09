@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Edit undo snapshots stay out of user worktrees** — overwriting an existing file now saves a unique, path-keyed snapshot under OpenShield's data directory instead of creating an adjacent `.openshield_backup` file. `/undo` restores the same snapshot, failed restores remain retryable, and legacy in-tree backups are left untouched and ignored.
 - **Headless runs exit after completion and deadlines** — timed-out blocking work no longer prevents the final `complete` event or keeps the runtime alive. Headless-owned browser and command process groups are terminated on completion and signals, MCP cleanup is bounded, and `--yolo` now only controls approvals rather than triggering autonomous tests and commits.
 - **`chat` and `agent` stop MCP servers on Ctrl+C, SIGTERM or SIGHUP** — a one-shot `openshield chat` or `openshield agent` that was killed by a signal exited without shutting down its MCP servers. It now stops them first (5 second limit) and exits with 128 + the signal number, the same way `openshield headless` already did.
 - **Splash MCP status stays clear of the banner on small terminals** — on short terminals the MCP badge and notices above the splash prompt could be drawn over the bottom of the banner or the mascot sprite. The block now only uses rows between the bottom of the banner/sprite and the prompt, shows fewer notices when space is tight (the badge is kept), and is not drawn when there is no free row.
