@@ -373,3 +373,20 @@ pub fn parse_transport_message(raw: &str) -> Result<TransportMessage> {
         serde_json::from_value(value).context("Failed to parse response")?;
     Ok(TransportMessage::Response(response))
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stdio_close_lets_child_observe_stdin_eof() {
+        let mut transport = StdioTransport::new("cat", &[], &HashMap::new())
+            .await
+            .expect("cat should start");
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), transport.close())
+            .await
+            .expect("close should let cat observe stdin EOF and exit")
+            .expect("close should succeed");
+    }
+}
