@@ -975,7 +975,7 @@ mod tests {
         assert!(record.hidden_test_pass);
         assert_eq!(record.tool_calls, 1);
         assert_eq!(record.approvals_requested, 1);
-        assert_eq!(record.input_tokens, 12);
+        assert_eq!(record.input_tokens, 8);
         assert_eq!(record.output_tokens, 3);
         assert_eq!(
             record.collateral_files,

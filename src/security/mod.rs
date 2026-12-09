@@ -461,14 +461,33 @@ impl SecurityEngine {
 
         // Truncate if too large
         if sanitized.len() > self.config.max_model_output_bytes {
-            let truncated =
-                crate::utils::truncate_str(&sanitized, self.config.max_model_output_bytes);
-            sanitized = format!(
-                "{}\n\n[Output truncated: {} bytes total, showing first {}]",
-                truncated,
-                output.len(),
-                self.config.max_model_output_bytes
-            );
+            if matches!(tool_name, "terminal" | "test" | "search" | "grep") {
+                let head_bytes = self.config.max_model_output_bytes / 2;
+                let tail_bytes = self.config.max_model_output_bytes - head_bytes;
+                let head = crate::utils::truncate_str(&sanitized, head_bytes);
+                let mut tail_start = sanitized.len().saturating_sub(tail_bytes);
+                while !sanitized.is_char_boundary(tail_start) {
+                    tail_start += 1;
+                }
+                let tail = &sanitized[tail_start..];
+                sanitized = format!(
+                    "{}\n\n[Output truncated: {} bytes total, showing first {} and last {} bytes]\n\n{}",
+                    head,
+                    output.len(),
+                    head.len(),
+                    tail.len(),
+                    tail
+                );
+            } else {
+                let truncated =
+                    crate::utils::truncate_str(&sanitized, self.config.max_model_output_bytes);
+                sanitized = format!(
+                    "{}\n\n[Output truncated: {} bytes total, showing first {}]",
+                    truncated,
+                    output.len(),
+                    self.config.max_model_output_bytes
+                );
+            }
         }
 
         // Redact PII
@@ -746,6 +765,35 @@ mod tests {
         ));
         assert!(!is_path_allowed(Path::new("/etc/passwd"), Some(wd)));
         assert!(is_path_allowed(Path::new("/any/path"), None));
+    }
+
+    #[test]
+    fn command_truncation_preserves_head_and_tail() {
+        let config = SecurityConfig {
+            max_model_output_bytes: 24,
+            ..SecurityConfig::default()
+        };
+        let engine = SecurityEngine::new(config).unwrap();
+        let output = format!("BEGIN{}FINAL-RESULT", "x".repeat(100));
+        let sanitized = engine.sanitize_output("terminal", &output);
+        assert!(sanitized.starts_with("BEGIN"));
+        assert!(sanitized.ends_with("FINAL-RESULT"));
+        assert!(sanitized.contains("showing first 12 and last 12 bytes"));
+        assert!(sanitized.len() < output.len());
+    }
+
+    #[test]
+    fn file_truncation_preserves_prefix() {
+        let config = SecurityConfig {
+            max_model_output_bytes: 24,
+            ..SecurityConfig::default()
+        };
+        let engine = SecurityEngine::new(config).unwrap();
+        let output = format!("BEGIN{}FINAL-SUMMARY", "x".repeat(100));
+        let sanitized = engine.sanitize_output("edit", &output);
+        assert!(sanitized.starts_with("BEGIN"));
+        assert!(!sanitized.ends_with("FINAL-SUMMARY"));
+        assert!(sanitized.contains("showing first 24"));
     }
 
     #[test]

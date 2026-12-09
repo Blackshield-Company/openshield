@@ -254,9 +254,13 @@ fn add_usage(metrics: &mut Metrics, value: &Value) {
             .map(|u| first_u64(u, &["cache_read_tokens", "cache_read"]))
             .unwrap_or(0),
     );
+    let uncached_input = value
+        .get("uncached_input_tokens")
+        .and_then(as_u64)
+        .or_else(|| nested.and_then(|usage| usage.get("uncached_input_tokens").and_then(as_u64)));
     let cost = first_f64(value, &["cost_usd", "cost"])
         .or_else(|| nested.and_then(|u| first_f64(u, &["cost_usd", "cost"])));
-    metrics.input_tokens += input;
+    metrics.input_tokens += uncached_input.unwrap_or_else(|| input.saturating_sub(cache_read));
     metrics.output_tokens += output;
     metrics.reasoning_tokens += reasoning;
     metrics.cache_read_tokens += cache_read;
@@ -295,13 +299,13 @@ mod tests {
 {"type":"tool_call","name":"bash","args":"ls","turn":2,"timestamp":"t"}
 {"type":"approval_request","name":"bash","reason":"yolo","turn":2,"timestamp":"t"}
 {"type":"thought","content":"ok","turn":2,"timestamp":"t"}
-{"type":"complete","summary":"done","total_turns":2,"duration_secs":3,"timestamp":"t","input_tokens":100,"output_tokens":40,"reasoning_tokens":5,"cache_read_tokens":7,"cost_usd":0.5}
+{"type":"complete","summary":"done","total_turns":2,"duration_secs":3,"timestamp":"t","input_tokens":100,"uncached_input_tokens":90,"output_tokens":40,"reasoning_tokens":5,"cache_read_tokens":7,"cost_usd":0.5}
 not json
 "#;
         let metrics = parse_openshield_str(text);
         assert_eq!(metrics.tool_calls, 2);
         assert_eq!(metrics.approvals_requested, 1);
-        assert_eq!(metrics.input_tokens, 100);
+        assert_eq!(metrics.input_tokens, 90);
         assert_eq!(metrics.output_tokens, 40);
         assert_eq!(metrics.reasoning_tokens, 5);
         assert_eq!(metrics.cache_read_tokens, 7);
@@ -333,6 +337,14 @@ not json
 {"type":"tool_result","name":"edit","output":"ok","success":true,"turn":1,"timestamp":"t"}
 "#;
         assert_eq!(parse_openshield_str(calls_win).tool_calls, 2);
+    }
+
+    #[test]
+    fn openshield_legacy_usage_subtracts_cache_reads() {
+        let text = r#"{"type":"complete","summary":"done","total_turns":1,"duration_secs":1,"timestamp":"t","input_tokens":100,"cache_read_tokens":7}"#;
+        let metrics = parse_openshield_str(text);
+        assert_eq!(metrics.input_tokens, 93);
+        assert_eq!(metrics.cache_read_tokens, 7);
     }
 
     #[test]

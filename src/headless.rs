@@ -62,6 +62,9 @@ pub enum HeadlessEvent {
         /// Prompt/input tokens observed for the run. Missing in older events.
         #[serde(default)]
         input_tokens: u64,
+        /// Input tokens excluding provider cache reads. Missing in older events.
+        #[serde(default)]
+        uncached_input_tokens: u64,
         /// Completion/output tokens observed for the run.
         #[serde(default)]
         output_tokens: u64,
@@ -204,10 +207,11 @@ async fn run_headless_inner(
                 max_tool_loops: config_blocking.max_turns,
                 require_tool_approval: !is_autonomous,
                 multi_model_enabled: false,
-                memory_context_limit: 5,
-                skills_enabled: true,
+                memory_context_limit: 0,
+                skills_enabled: false,
                 secondary_models: Vec::new(),
                 process_owner: Some(process_owner),
+                headless_mode: true,
             };
 
             let memory =
@@ -645,6 +649,7 @@ async fn run_headless_inner(
             duration_secs: duration,
             timestamp: now(),
             input_tokens,
+            uncached_input_tokens: input_tokens.saturating_sub(cache_read_tokens),
             output_tokens,
             reasoning_tokens,
             cache_read_tokens,
@@ -792,6 +797,7 @@ mod tests {
             duration_secs: 10,
             timestamp: "2024-01-01T00:00:00Z".to_string(),
             input_tokens: 0,
+            uncached_input_tokens: 0,
             output_tokens: 0,
             reasoning_tokens: 0,
             cache_read_tokens: 0,
@@ -801,6 +807,7 @@ mod tests {
         assert!(json.contains("\"type\":\"complete\""));
         assert!(json.contains("5"));
         assert!(json.contains("\"input_tokens\":0"));
+        assert!(json.contains("\"uncached_input_tokens\":0"));
         assert!(json.contains("\"output_tokens\":0"));
     }
 
@@ -812,6 +819,7 @@ mod tests {
             duration_secs: 3,
             timestamp: "2024-01-01T00:00:00Z".to_string(),
             input_tokens: 11,
+            uncached_input_tokens: 9,
             output_tokens: 7,
             reasoning_tokens: 1,
             cache_read_tokens: 2,
@@ -819,6 +827,7 @@ mod tests {
         };
         let json = serde_json::to_string(&event).expect("serialize");
         assert!(json.contains("\"input_tokens\":11"));
+        assert!(json.contains("\"uncached_input_tokens\":9"));
         assert!(json.contains("\"output_tokens\":7"));
         assert!(json.contains("\"reasoning_tokens\":1"));
         assert!(json.contains("\"cache_read_tokens\":2"));
@@ -828,6 +837,7 @@ mod tests {
         match parsed {
             HeadlessEvent::Complete {
                 input_tokens,
+                uncached_input_tokens,
                 output_tokens,
                 reasoning_tokens,
                 cache_read_tokens,
@@ -835,6 +845,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(input_tokens, 0);
+                assert_eq!(uncached_input_tokens, 0);
                 assert_eq!(output_tokens, 0);
                 assert_eq!(reasoning_tokens, 0);
                 assert_eq!(cache_read_tokens, 0);
