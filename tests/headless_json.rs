@@ -217,12 +217,17 @@ async fn headless_first_request_is_compact() {
     let system_bytes = request["messages"][0]["content"].as_str().unwrap().len();
     let tool_schema_bytes = request["tools"].to_string().len();
     assert_eq!(request["tools"].as_array().unwrap().len(), 5);
-    assert!(
-        request["messages"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("non-interactively")
-    );
+    let system_prompt = request["messages"][0]["content"].as_str().unwrap();
+    assert!(system_prompt.contains("non-interactively"));
+    for guidance in [
+        "smallest change",
+        "Preserve existing public types",
+        "Do not edit unrelated examples",
+        "Do not commit unless the user explicitly asks",
+        "stop and finish with TASK_COMPLETE",
+    ] {
+        assert!(system_prompt.contains(guidance), "missing {guidance:?}");
+    }
     assert!(requests[0].len() < 6_000, "{}", requests[0]);
     eprintln!(
         "first request bytes: {}; system bytes: {}; tool schema bytes: {}",
@@ -230,4 +235,33 @@ async fn headless_first_request_is_compact() {
         system_bytes,
         tool_schema_bytes
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn final_stop_after_tools_does_not_start_an_extra_turn() {
+    let messages = vec![
+        serde_json::json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": "call-echo",
+                "type": "function",
+                "function": {
+                    "name": "terminal",
+                    "arguments": "{\"command\":\"printf verified\"}"
+                }
+            }]
+        }),
+        serde_json::json!({"role": "assistant", "content": "Finished cleanly"}),
+        serde_json::json!({"role": "assistant", "content": "TASK_COMPLETE"}),
+    ];
+    let (stdout, _, requests) = run_headless_capture(&["--yolo"], messages, 60).await;
+    assert_ndjson(&stdout);
+    assert_eq!(requests.len(), 2);
+    let complete = stdout
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|event| event["type"] == "complete")
+        .unwrap();
+    assert_eq!(complete["total_turns"], 1);
 }

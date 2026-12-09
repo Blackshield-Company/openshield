@@ -55,6 +55,8 @@ pub type ApprovalGate = std::sync::Arc<
         + Sync,
 >;
 
+const HEADLESS_CODING_PROMPT: &str = "You are OpenShield, a coding agent running non-interactively. Solve the user's request and verify it.\n\n## HEADLESS CODING RULES\n- Make the smallest change that fixes the described problem; do not redesign adjacent architecture or add unrequested improvements.\n- Preserve existing public types, function signatures, defaults, and caller compatibility unless an API change is explicitly requested. Never rewrite callers or tests merely to accommodate an unrequested API change.\n- Keep edits to relevant implementation and test files. Do not edit unrelated examples, documentation, or changelogs, and do not create scratch or stray files.\n- Do not commit unless the user explicitly asks.\n- Run the relevant tests, inspect the final changed-file list once for scope, then stop and finish with TASK_COMPLETE. Do not repeatedly rerun unchanged tests or continue broad research after verification.";
+
 /// Configuration for the harness engine.
 #[derive(Debug, Clone)]
 pub struct HarnessConfig {
@@ -542,7 +544,7 @@ impl HarnessEngine {
         // Reconstruct the stream metrics if the provider didn't supply them
         primary_metrics.tokens_generated = primary_content.split_whitespace().count() as u32;
 
-        let primary_response = ModelResponse {
+        let mut primary_response = ModelResponse {
             model_name: self.config.primary_model.clone(),
             provider_name: "primary".to_string(),
             content: primary_content.clone(),
@@ -568,6 +570,7 @@ impl HarnessEngine {
         let mut tool_results = Vec::new();
         let mut had_tool_calls = false;
         let mut final_content = primary_content.clone();
+        let mut final_finish_reason = primary_finish_reason.clone();
 
         if !primary_tool_calls.is_empty() {
             had_tool_calls = true;
@@ -622,7 +625,7 @@ impl HarnessEngine {
                 // nudge — silently ending the turn on an empty follow-up makes the
                 // TUI look like it died mid-task.
                 let mut empty_retry_used = false;
-                let (follow_content, follow_reasoning, follow_tool_calls) = loop {
+                let (follow_content, follow_reasoning, follow_finish, follow_tool_calls) = loop {
                     let follow_up_request = ChatRequest {
                         model: self.config.primary_model.clone(),
                         messages: current_messages.clone(),
@@ -640,7 +643,7 @@ impl HarnessEngine {
                     let mut follow_content = String::new();
                     let mut follow_reasoning = String::new();
                     let mut follow_tool_calls: Vec<ToolCallRequest> = Vec::new();
-                    let mut _follow_finish: Option<String> = None;
+                    let mut follow_finish: Option<String> = None;
                     let mut follow_acc: Option<AccumulatedToolCall> = None;
 
                     while let Some(chunk) = follow_rx.recv().await {
@@ -675,7 +678,7 @@ impl HarnessEngine {
                                 });
                             }
                             StreamChunk::Finish(fr) => {
-                                _follow_finish = Some(fr.clone());
+                                follow_finish = Some(fr.clone());
                                 if fr == "tool_calls" {
                                     break;
                                 }
@@ -698,7 +701,12 @@ impl HarnessEngine {
                         || !follow_content.trim().is_empty()
                         || empty_retry_used
                     {
-                        break (follow_content, follow_reasoning, follow_tool_calls);
+                        break (
+                            follow_content,
+                            follow_reasoning,
+                            follow_finish,
+                            follow_tool_calls,
+                        );
                     }
 
                     empty_retry_used = true;
@@ -720,6 +728,9 @@ impl HarnessEngine {
                 };
 
                 final_content = follow_content.clone();
+                if follow_finish.is_some() {
+                    final_finish_reason = follow_finish;
+                }
                 let final_reasoning = if follow_reasoning.is_empty() {
                     None
                 } else {
@@ -762,6 +773,7 @@ impl HarnessEngine {
             });
         }
 
+        primary_response.finish_reason = final_finish_reason;
         let _ = tx.send(HarnessEvent::FollowUp(final_content.clone()));
 
         // Save to memory
@@ -875,7 +887,7 @@ impl HarnessEngine {
     /// Build the system prompt including agent soul and triggered skills.
     fn build_system_prompt(&self, user_message: &str) -> Result<String> {
         let mut prompt = if self.config.headless_mode {
-            "You are OpenShield, a coding agent running non-interactively. Solve the user's request, use tools when needed, and finish with TASK_COMPLETE when the work is verified.".to_string()
+            HEADLESS_CODING_PROMPT.to_string()
         } else {
             let soul = crate::agent::soul::load_soul_from_config(&self.app_config);
             crate::agent::persona::selected_persona_prompt(&self.app_config)

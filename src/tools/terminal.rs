@@ -17,7 +17,13 @@ impl Tool for TerminalTool {
         let output = crate::process::output(Command::new("sh").arg("-c").arg(args), None)
             .with_context(|| format!("Failed to execute: {}", args))?;
 
-        let mut result = String::new();
+        let mut result = if output.status.success() {
+            String::new()
+        } else if let Some(code) = output.status.code() {
+            format!("Command exited with status {}.\n", code)
+        } else {
+            "Command terminated by signal.\n".to_string()
+        };
         if !output.stdout.is_empty() {
             result.push_str(&String::from_utf8_lossy(&output.stdout));
         }
@@ -54,7 +60,18 @@ mod tests {
     fn test_terminal_invalid_command() {
         let tool = TerminalTool;
         let result = tool.execute("this_command_should_not_exist_12345").unwrap();
-        assert!(result.contains("[stderr]") || result.is_empty());
+        assert!(result.contains("Command exited with status"));
+        assert!(result.contains("[stderr]"));
+    }
+
+    #[test]
+    fn test_terminal_nonzero_exit_preserves_output_and_status() {
+        let tool = TerminalTool;
+        let result = tool.execute("printf out; printf err >&2; exit 7").unwrap();
+        assert!(result.starts_with("Command exited with status 7."));
+        assert!(result.contains("out"));
+        assert!(result.contains("err"));
+        assert!(crate::tools::tool_output_indicates_failure(&result));
     }
 
     #[test]
