@@ -14,6 +14,8 @@ use crate::config::ProviderKind;
 
 /// Global counter for total tokens spent across all providers (session-wide).
 static TOTAL_TOKENS_SPENT: AtomicU64 = AtomicU64::new(0);
+static TOTAL_PROMPT_TOKENS: AtomicU64 = AtomicU64::new(0);
+static TOTAL_COMPLETION_TOKENS: AtomicU64 = AtomicU64::new(0);
 static TOTAL_ESTIMATED_COST_USD: AtomicU64 = AtomicU64::new(0);
 
 /// Per-request cost tracking info.
@@ -31,8 +33,26 @@ pub struct CostInfo {
 /// Increment global token/cost counters.
 pub fn track_usage(cost: &CostInfo) {
     TOTAL_TOKENS_SPENT.fetch_add(cost.total_tokens as u64, Ordering::Relaxed);
+    TOTAL_PROMPT_TOKENS.fetch_add(cost.prompt_tokens as u64, Ordering::Relaxed);
+    TOTAL_COMPLETION_TOKENS.fetch_add(cost.completion_tokens as u64, Ordering::Relaxed);
     let cents = (cost.estimated_cost_usd * 1_000_000.0) as u64;
     TOTAL_ESTIMATED_COST_USD.fetch_add(cents, Ordering::Relaxed);
+}
+
+/// Split token totals for the current process, used by headless NDJSON.
+pub struct SessionTokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+}
+
+/// Input/output tokens and estimated cost accumulated by [`track_usage`].
+pub fn session_token_usage() -> SessionTokenUsage {
+    SessionTokenUsage {
+        input_tokens: TOTAL_PROMPT_TOKENS.load(Ordering::Relaxed),
+        output_tokens: TOTAL_COMPLETION_TOKENS.load(Ordering::Relaxed),
+        cost_usd: TOTAL_ESTIMATED_COST_USD.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+    }
 }
 
 /// Get session-wide totals.
@@ -46,6 +66,8 @@ pub fn get_session_usage() -> (u64, f64) {
 #[allow(dead_code)]
 pub fn reset_session_usage() {
     TOTAL_TOKENS_SPENT.store(0, Ordering::Relaxed);
+    TOTAL_PROMPT_TOKENS.store(0, Ordering::Relaxed);
+    TOTAL_COMPLETION_TOKENS.store(0, Ordering::Relaxed);
     TOTAL_ESTIMATED_COST_USD.store(0, Ordering::Relaxed);
 }
 
