@@ -3262,6 +3262,7 @@ dependencies = [
  "matrix-sdk",
  "mimalloc",
  "octocrab",
+ "openshield-eval",
  "openshield-replay",
  "openshield-sdk",
  "portable-pty",
@@ -3291,6 +3292,21 @@ dependencies = [
  "urlencoding",
  "uuid",
  "walkdir",
+]
+
+[[package]]
+name = "openshield-eval"
+version = "1.2.2"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "glob",
+ "libc",
+ "openshield-sdk",
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
 ]
 
 [[package]]

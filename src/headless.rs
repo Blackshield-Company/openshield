@@ -59,6 +59,21 @@ pub enum HeadlessEvent {
         total_turns: usize,
         duration_secs: u64,
         timestamp: String,
+        /// Prompt/input tokens observed for the run. Missing in older events.
+        #[serde(default)]
+        input_tokens: u64,
+        /// Completion/output tokens observed for the run.
+        #[serde(default)]
+        output_tokens: u64,
+        /// Reasoning tokens, when the provider reports them.
+        #[serde(default)]
+        reasoning_tokens: u64,
+        /// Cache-read tokens, when the provider reports them.
+        #[serde(default)]
+        cache_read_tokens: u64,
+        /// Estimated USD cost, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
     },
 }
 
@@ -159,13 +174,14 @@ async fn run_headless_inner(
     let config_blocking = config.clone();
     let model_for_blocking = model.clone();
 
-    let handle = tokio::task::spawn_blocking(move || -> Result<(String, usize, Option<String>)> {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("failed to build local runtime for headless harness")?;
+    let handle = tokio::task::spawn_blocking(
+        move || -> Result<(String, usize, Option<String>, u64, u64, Option<f64>)> {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .context("failed to build local runtime for headless harness")?;
 
-        rt.block_on(async {
+            rt.block_on(async {
             let app_config = crate::config::Config::load_or_default().unwrap_or_default();
             let harness_config = HarnessConfig {
                 primary_model: model_for_blocking.clone(),
@@ -184,6 +200,9 @@ async fn run_headless_inner(
 
             let mut summary = String::new();
             let mut turn = 0usize;
+            let mut output_tokens = 0u64;
+            let mut cost_usd = 0.0f64;
+            let mut saw_cost = false;
             let mut consecutive_errors = 0usize;
             let max_consecutive_errors = 3;
             let mut user_message = config_blocking.task.clone();
@@ -276,6 +295,11 @@ async fn run_headless_inner(
                 let response = match turn_result {
                     Ok(r) => {
                         consecutive_errors = 0;
+                        output_tokens += r.total_tokens;
+                        if r.total_cost_usd > 0.0 {
+                            cost_usd += r.total_cost_usd;
+                            saw_cost = true;
+                        }
                         r
                     }
                     Err(e) => {
@@ -325,13 +349,33 @@ async fn run_headless_inner(
                 user_message = "Continue working on the task. If finished, respond with TASK_COMPLETE. If you need to use a tool, use the native tool_calls format.".to_string();
             }
 
-            Ok((summary, turn, fatal_error))
+            let session = crate::providers::session_token_usage();
+            let input_tokens = session.input_tokens;
+            let output_tokens = output_tokens.max(session.output_tokens);
+            let cost_usd = if session.cost_usd > 0.0 {
+                Some(session.cost_usd)
+            } else if saw_cost {
+                Some(cost_usd)
+            } else {
+                None
+            };
+            Ok((
+                summary,
+                turn,
+                fatal_error,
+                input_tokens,
+                output_tokens,
+                cost_usd,
+            ))
         })
-    });
+        },
+    );
 
-    let (mut summary, turn) = match handle.await {
-        Ok(Ok((summary, turn, None))) => (summary, turn),
-        Ok(Ok((_, turn, Some(err)))) => {
+    let (mut summary, turn, input_tokens, output_tokens, cost_usd) = match handle.await {
+        Ok(Ok((summary, turn, None, input_tokens, output_tokens, cost_usd))) => {
+            (summary, turn, input_tokens, output_tokens, cost_usd)
+        }
+        Ok(Ok((_, turn, Some(err), _, _, _))) => {
             emit(
                 &event_tx,
                 HeadlessEvent::Error {
@@ -444,6 +488,11 @@ async fn run_headless_inner(
             total_turns: turn,
             duration_secs: duration,
             timestamp: now(),
+            input_tokens,
+            output_tokens,
+            reasoning_tokens: 0,
+            cache_read_tokens: 0,
+            cost_usd,
         },
     );
 
@@ -570,10 +619,57 @@ mod tests {
             total_turns: 5,
             duration_secs: 10,
             timestamp: "2024-01-01T00:00:00Z".to_string(),
+            input_tokens: 0,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            cache_read_tokens: 0,
+            cost_usd: None,
         };
         let json = format_ndjson(&event);
         assert!(json.contains("\"type\":\"complete\""));
         assert!(json.contains("5"));
+        assert!(json.contains("\"input_tokens\":0"));
+        assert!(json.contains("\"output_tokens\":0"));
+    }
+
+    #[test]
+    fn complete_event_carries_token_usage_and_old_events_still_parse() {
+        let event = HeadlessEvent::Complete {
+            summary: "done".to_string(),
+            total_turns: 2,
+            duration_secs: 3,
+            timestamp: "2024-01-01T00:00:00Z".to_string(),
+            input_tokens: 11,
+            output_tokens: 7,
+            reasoning_tokens: 1,
+            cache_read_tokens: 2,
+            cost_usd: Some(0.01),
+        };
+        let json = serde_json::to_string(&event).expect("serialize");
+        assert!(json.contains("\"input_tokens\":11"));
+        assert!(json.contains("\"output_tokens\":7"));
+        assert!(json.contains("\"reasoning_tokens\":1"));
+        assert!(json.contains("\"cache_read_tokens\":2"));
+        assert!(json.contains("\"cost_usd\":0.01"));
+        let old = r#"{"type":"complete","summary":"done","total_turns":1,"duration_secs":1,"timestamp":"t"}"#;
+        let parsed: HeadlessEvent = serde_json::from_str(old).expect("old complete event");
+        match parsed {
+            HeadlessEvent::Complete {
+                input_tokens,
+                output_tokens,
+                reasoning_tokens,
+                cache_read_tokens,
+                cost_usd,
+                ..
+            } => {
+                assert_eq!(input_tokens, 0);
+                assert_eq!(output_tokens, 0);
+                assert_eq!(reasoning_tokens, 0);
+                assert_eq!(cache_read_tokens, 0);
+                assert!(cost_usd.is_none());
+            }
+            other => panic!("expected complete, got {other:?}"),
+        }
     }
 
     #[test]

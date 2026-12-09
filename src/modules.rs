@@ -34,6 +34,8 @@ pub fn compiled_modules() -> Vec<&'static str> {
     vec![
         #[cfg(feature = "replay")]
         "replay",
+        #[cfg(feature = "eval")]
+        "eval",
     ]
 }
 
@@ -74,7 +76,10 @@ mod tests {
             compiled.contains(&"replay"),
             "default features should compile replay: {compiled:?}"
         );
-        assert!(!compiled.contains(&"eval"), "eval crate has not landed yet");
+        assert!(
+            compiled.contains(&"eval"),
+            "default features should compile eval: {compiled:?}"
+        );
     }
 
     #[test]
@@ -84,5 +89,6 @@ mod tests {
             assert!(msg.contains(id), "{msg} should mention {id}");
         }
         assert!(msg.contains("replay: compiled, enabled"));
+        assert!(msg.contains("eval: compiled, enabled"));
     }
 }

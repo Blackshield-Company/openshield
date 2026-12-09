@@ -256,6 +256,13 @@ enum Commands {
         #[command(subcommand)]
         command: openshield_replay::ReplayCli,
     },
+    /// Eval arena (Heatrun): list, run, and report a task suite.
+    #[cfg(feature = "eval")]
+    #[command(name = "heatrun", alias = "eval")]
+    Heatrun {
+        #[command(subcommand)]
+        command: openshield_eval::HeatrunCli,
+    },
     /// Watch files and auto-run commands
     Watch {
         #[arg(default_value = ".")]
@@ -1592,6 +1599,16 @@ async fn main() -> anyhow::Result<()> {
                 std::process::exit(i32::from(openshield_replay::DISABLED_EXIT));
             }
             println!("{}", openshield_replay::format_output(&output)?);
+        }
+        #[cfg(feature = "eval")]
+        Some(Commands::Heatrun { command }) => {
+            let host = modules::host_from_config(&config);
+            let output = openshield_eval::run_cli(command, &host)?;
+            if matches!(output, openshield_eval::CliOutput::Disabled) {
+                eprintln!("{}", openshield_eval::format_output(&output)?);
+                std::process::exit(i32::from(openshield_eval::DISABLED_EXIT));
+            }
+            println!("{}", openshield_eval::format_output(&output)?);
         }
         #[cfg(feature = "web-api")]
         #[cfg(feature = "web-api")]

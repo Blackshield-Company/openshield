@@ -99,7 +99,7 @@ pub struct ModulesConfig {
     /// Session replay and redacted export.
     #[serde(default)]
     pub replay: ModuleToggle,
-    /// Eval arena (Heatrun). Reserved until the eval crate lands.
+    /// Eval arena (Heatrun).
     #[serde(default)]
     pub eval: ModuleToggle,
     /// Signed skill / hook / MCP registry.
