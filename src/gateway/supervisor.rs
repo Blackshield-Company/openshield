@@ -36,7 +36,7 @@ impl Drop for ClientGuard {
 pub struct ChannelSupervisor {
     state: AppState,
     adapters: HashMap<Platform, Arc<dyn ChannelAdapter>>,
-    allowlist: Allowlist,
+    allowlist: Arc<Allowlist>,
     sessions: SessionMap,
     rate: RateLimiter,
     in_flight: Mutex<HashSet<String>>,
@@ -57,7 +57,7 @@ impl ChannelSupervisor {
         Self {
             state,
             adapters,
-            allowlist,
+            allowlist: Arc::new(allowlist),
             sessions,
             rate: RateLimiter::new(per_min),
             in_flight: Mutex::new(HashSet::new()),
@@ -656,6 +656,13 @@ async fn run(state: AppState, mut shutdown: watch::Receiver<bool>) -> Result<()>
         sessions,
         per_min,
     ));
+    for (platform, adapter) in &adapters {
+        let allowlist = supervisor.allowlist.clone();
+        let platform = *platform;
+        adapter.set_user_gate(Arc::new(move |user_id: &str| {
+            allowlist.is_allowed(platform, user_id)
+        }));
+    }
 
     state.approvals.client_connected();
     let _guard = ClientGuard(state.approvals.clone());

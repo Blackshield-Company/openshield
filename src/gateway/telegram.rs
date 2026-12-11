@@ -30,6 +30,8 @@ pub struct TelegramAdapter {
     allowed_chats: Vec<i64>,
     require_command_prefix: bool,
     max_inbound_bytes: usize,
+    /// Supervisor's pairing check, installed before `start`.
+    user_gate: std::sync::Arc<std::sync::OnceLock<crate::gateway::adapter::UserGate>>,
 }
 
 impl TelegramAdapter {
@@ -42,7 +44,13 @@ impl TelegramAdapter {
             allowed_chats: tg.allowed_chats.clone(),
             require_command_prefix: tg.require_command_prefix,
             max_inbound_bytes: tg.max_inbound_bytes.max(1),
+            user_gate: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// Paired users only; without a gate (never installed) nobody is.
+    fn user_allowed(&self, user_id: &str) -> bool {
+        self.user_gate.get().is_some_and(|gate| gate(user_id))
     }
 
     fn chat_accepted(&self, chat: &teloxide::types::Chat) -> bool {
@@ -66,6 +74,10 @@ impl TelegramAdapter {
 impl ChannelAdapter for TelegramAdapter {
     fn platform(&self) -> Platform {
         Platform::Telegram
+    }
+
+    fn set_user_gate(&self, gate: crate::gateway::adapter::UserGate) {
+        let _ = self.user_gate.set(gate);
     }
 
     async fn start(
@@ -343,6 +355,14 @@ async fn handle_message(
 
     // Best-effort attachment scan; skip if over the cap. We do not fail the
     // message if a download does not work (tests never hit this path).
+    // Only paired users' files are downloaded: an unpaired sender could
+    // otherwise fill the disk before the supervisor drops the message.
+    if !adapter.user_allowed(&inbound.user_id) {
+        if let Err(e) = tx.send(inbound).await {
+            error!("Failed to enqueue Telegram event: {e}");
+        }
+        return;
+    }
     let inbound = match collect_attachments(adapter, _bot, &msg).await {
         Ok(atts) => Inbound {
             attachments: atts,
@@ -403,15 +423,19 @@ async fn download_file(
         .unwrap_or_else(|| std::path::PathBuf::from(".").join("openshield"))
         .join("inbox");
     std::fs::create_dir_all(&dir)?;
+    // Unique and sanitised: two uploads with the same name in the same
+    // second must not overwrite each other, and the name is user input.
+    let name = crate::gateway::adapter::safe_attachment_name(name);
     let path = dir.join(format!(
-        "{}-{name}",
-        chrono::Utc::now().format("%Y%m%d%H%M%S")
+        "{}-{}-{name}",
+        chrono::Utc::now().format("%Y%m%d%H%M%S"),
+        uuid::Uuid::new_v4().simple()
     ));
     let mut dst = Vec::new();
     bot.download_file(&file.path, &mut dst).await?;
     std::fs::write(&path, &dst)?;
     Ok(Some(crate::gateway::adapter::Attachment {
-        filename: name.to_string(),
+        filename: name.clone(),
         path,
         mime: None,
         is_image,
@@ -513,5 +537,19 @@ pub struct TelegramReplySender {
 impl TelegramReplySender {
     pub async fn send_message(&self, chat_id: i64, text: &str) {
         send_chunks(&self.bot, ChatId(chat_id), None, None, text).await;
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[test]
+    fn attachments_need_a_paired_user() {
+        let adapter = TelegramAdapter::new(Config::default());
+        assert!(!adapter.user_allowed("42"), "no gate installed: nobody");
+        adapter.set_user_gate(std::sync::Arc::new(|id: &str| id == "42"));
+        assert!(adapter.user_allowed("42"));
+        assert!(!adapter.user_allowed("43"));
     }
 }

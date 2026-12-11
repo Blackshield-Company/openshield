@@ -46,6 +46,8 @@ pub struct DiscordAdapter {
     typing_indicator: bool,
     max_inbound_bytes: usize,
     http: HttpSlot,
+    /// Supervisor's pairing check, installed before `start`.
+    user_gate: Arc<OnceLock<crate::gateway::adapter::UserGate>>,
 }
 
 impl DiscordAdapter {
@@ -61,6 +63,7 @@ impl DiscordAdapter {
             typing_indicator: dc.typing_indicator,
             max_inbound_bytes: dc.max_inbound_bytes.max(1),
             http: Arc::new(OnceLock::new()),
+            user_gate: Arc::new(OnceLock::new()),
         }
     }
 
@@ -71,14 +74,35 @@ impl DiscordAdapter {
             .context("Discord client is not ready yet")
     }
 
-    fn channel_allowed(&self, channel_id: u64, is_dm: bool, is_our_thread: bool) -> bool {
-        if is_dm || is_our_thread {
+    /// A guild channel is usable when it, or the parent of the thread it
+    /// is, is on `allowed_channels`. DMs are always usable (the supervisor
+    /// still enforces the user allowlist). Any other thread is not: being a
+    /// thread is not the same as being one of ours.
+    fn channel_allowed(&self, channel_id: u64, is_dm: bool, thread_parent: Option<u64>) -> bool {
+        if is_dm {
             return true;
         }
-        if self.allowed_channels.is_empty() {
-            return false;
-        }
         self.allowed_channels.contains(&channel_id)
+            || thread_parent.is_some_and(|parent| self.allowed_channels.contains(&parent))
+    }
+
+    /// Paired users only; without a gate (never installed) nobody is.
+    fn user_allowed(&self, user_id: &str) -> bool {
+        self.user_gate.get().is_some_and(|gate| gate(user_id))
+    }
+
+    /// For a guild channel not directly on the allowlist, the parent id if
+    /// it is a thread. `None` when it is not a thread or the lookup fails.
+    async fn thread_parent(ctx: &SerenityContext, channel: ChannelId) -> Option<u64> {
+        let guild_channel = ctx.http.get_channel(channel).await.ok()?.guild()?;
+        if matches!(
+            guild_channel.kind,
+            ChannelType::PublicThread | ChannelType::PrivateThread | ChannelType::NewsThread
+        ) {
+            guild_channel.parent_id.map(|p| p.get())
+        } else {
+            None
+        }
     }
 }
 
@@ -86,6 +110,10 @@ impl DiscordAdapter {
 impl ChannelAdapter for DiscordAdapter {
     fn platform(&self) -> Platform {
         Platform::Discord
+    }
+
+    fn set_user_gate(&self, gate: crate::gateway::adapter::UserGate) {
+        let _ = self.user_gate.set(gate);
     }
 
     async fn start(
@@ -282,25 +310,22 @@ impl EventHandler for Handler {
         }
         let is_dm = msg.guild_id.is_none();
         let channel_id = msg.channel_id.get();
-        // A thread we already have a session for is accepted; the supervisor
-        // still enforces the user allowlist. Unknown guild channels are dropped
-        // unless they are on allowed_channels (and only then for /shield).
-        let in_thread = msg.thread.as_ref().is_some()
-            || ctx
-                .http
-                .get_channel(msg.channel_id)
-                .await
-                .ok()
-                .and_then(|c| c.guild())
-                .is_some_and(|c| {
-                    matches!(
-                        c.kind,
-                        ChannelType::PublicThread
-                            | ChannelType::PrivateThread
-                            | ChannelType::NewsThread
-                    )
-                });
-        if !self.adapter.channel_allowed(channel_id, is_dm, in_thread) {
+        // Guild messages are only read in allowed channels and in threads
+        // under them; the supervisor still enforces the user allowlist.
+        // Nothing allowed → no REST lookup for every guild message.
+        if !is_dm && self.adapter.allowed_channels.is_empty() {
+            return;
+        }
+        let thread_parent = if is_dm || self.adapter.allowed_channels.contains(&channel_id) {
+            None
+        } else {
+            DiscordAdapter::thread_parent(&ctx, msg.channel_id).await
+        };
+        let in_thread = thread_parent.is_some();
+        if !self
+            .adapter
+            .channel_allowed(channel_id, is_dm, thread_parent)
+        {
             return;
         }
         // In a parent allowlisted channel (not a thread, not a DM), ignore
@@ -420,6 +445,40 @@ async fn handle_slash(
 
     let is_dm = command.guild_id.is_none();
     let parent_id = command.channel_id.get();
+
+    // Same channel rule as messages: slash commands in guild channels that
+    // are not allowed (or threads outside them) are refused before a thread
+    // is opened or anything is queued.
+    if !is_dm {
+        let thread_parent = if adapter.allowed_channels.contains(&parent_id) {
+            None
+        } else {
+            DiscordAdapter::thread_parent(ctx, command.channel_id).await
+        };
+        if !adapter.channel_allowed(parent_id, false, thread_parent) {
+            let _ = command
+                .create_followup(
+                    &ctx.http,
+                    CreateInteractionResponseFollowup::new()
+                        .content("OpenShield is not enabled in this channel.")
+                        .ephemeral(true),
+                )
+                .await;
+            return;
+        }
+    }
+    // Only paired users may open session threads.
+    if name != "pair" && !adapter.user_allowed(&command.user.id.get().to_string()) {
+        let _ = command
+            .create_followup(
+                &ctx.http,
+                CreateInteractionResponseFollowup::new()
+                    .content("This account is not paired. DM the bot /pair <code> first.")
+                    .ephemeral(true),
+            )
+            .await;
+        return;
+    }
 
     // /pair is DM only — the supervisor also enforces this, but reject early.
     if name == "pair" && !is_dm {
@@ -603,4 +662,42 @@ pub fn spawn_bot(_config: Config) -> mpsc::UnboundedReceiver<DiscordEvent> {
 #[allow(dead_code)]
 fn unused_helpers() {
     let _ = option_str;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn adapter(allowed: Vec<u64>) -> DiscordAdapter {
+        let mut config = Config::default();
+        config.gateway.discord.allowed_channels = allowed;
+        DiscordAdapter::new(config)
+    }
+
+    #[test]
+    fn only_allowed_channels_and_their_threads_are_accepted() {
+        let a = adapter(vec![10]);
+        assert!(a.channel_allowed(10, false, None));
+        assert!(
+            a.channel_allowed(77, false, Some(10)),
+            "thread under an allowed channel"
+        );
+        assert!(
+            !a.channel_allowed(77, false, Some(99)),
+            "thread elsewhere is not ours"
+        );
+        assert!(!a.channel_allowed(99, false, None));
+        assert!(a.channel_allowed(5, true, None), "DMs are allowed");
+        let none = adapter(vec![]);
+        assert!(!none.channel_allowed(77, false, Some(10)));
+    }
+
+    #[test]
+    fn users_are_refused_until_a_gate_says_otherwise() {
+        let a = adapter(vec![10]);
+        assert!(!a.user_allowed("1"));
+        a.set_user_gate(Arc::new(|id: &str| id == "1"));
+        assert!(a.user_allowed("1"));
+        assert!(!a.user_allowed("2"));
+    }
 }
