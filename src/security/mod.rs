@@ -826,7 +826,7 @@ fn deobfuscate_shell(text: &str) -> String {
 /// Split a shell-ish string into simple-command word lists on `;`, `&`,
 /// `|`, newlines and subshell parens.
 fn command_segments(text: &str) -> Vec<Vec<String>> {
-    text.split(|c| matches!(c, ';' | '&' | '|' | '\n' | '(' | ')' | '{' | '}'))
+    text.split([';', '&', '|', '\n', '(', ')', '{', '}'])
         .map(|seg| {
             seg.split_whitespace()
                 .map(str::to_string)
