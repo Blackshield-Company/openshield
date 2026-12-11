@@ -170,6 +170,32 @@ impl AuthState {
         true
     }
 
+    /// Remove `presented` if it is an unexpired pairing token, returning
+    /// whether it was. The master token never matches. Constant-time over
+    /// the stored tokens. Used where a pairing code must work exactly once
+    /// (chat `/pair`) or be revoked (posted in a shared channel).
+    pub fn consume_pair_token(&self, presented: &str) -> bool {
+        if presented.is_empty() || self.is_disabled() {
+            return false;
+        }
+        let mut pairs = self.pair_tokens.lock().unwrap_or_else(|e| e.into_inner());
+        let now = chrono::Utc::now();
+        pairs.retain(|(_, expiry)| *expiry > now);
+        let mut hit: Option<usize> = None;
+        for (i, (token, _)) in pairs.iter().enumerate() {
+            if bool::from(token.as_bytes().ct_eq(presented.as_bytes())) {
+                hit = Some(i);
+            }
+        }
+        match hit {
+            Some(i) => {
+                pairs.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Store a pairing token, dropping expired entries and the oldest live
     /// entries until at most 32 remain.
     pub fn store_pair_token(&self, token: String, expires: chrono::DateTime<chrono::Utc>) {

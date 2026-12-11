@@ -40,7 +40,9 @@ pub struct ChannelSupervisor {
     sessions: SessionMap,
     rate: RateLimiter,
     in_flight: Mutex<HashSet<String>>,
-    dest_by_session: Mutex<HashMap<String, Destination>>,
+    /// Where each session lives: approval cards go only to this platform
+    /// and destination.
+    dest_by_session: Mutex<HashMap<String, (Platform, Destination)>>,
     approval_handles: Mutex<HashMap<String, (Platform, ApprovalHandle)>>,
 }
 
@@ -88,8 +90,25 @@ impl ChannelSupervisor {
 
     async fn handle_pair(&self, inbound: &Inbound, code: &str) -> Result<()> {
         if !inbound.is_dm {
-            self.reply(inbound, "Pairing is only allowed in a direct message.")
-                .await?;
+            // The code is now visible to the whole channel: revoke it and
+            // try to delete the message.
+            let revoked = self
+                .state
+                .auth
+                .as_ref()
+                .is_some_and(|auth| auth.consume_pair_token(code.trim()));
+            if let Some(mid) = &inbound.raw_message_id
+                && let Some(adapter) = self.adapters.get(&inbound.platform)
+            {
+                let _ = adapter.delete_message(&inbound.dest, mid).await;
+            }
+            let msg = if revoked {
+                "Pairing is only allowed in a direct message. That code was posted in a shared \
+                 channel and has been revoked; create a new one."
+            } else {
+                "Pairing is only allowed in a direct message."
+            };
+            self.reply(inbound, msg).await?;
             return Ok(());
         }
         if !self.rate.allow(inbound.platform, inbound.user_id.as_str()) {
@@ -111,7 +130,8 @@ impl ChannelSupervisor {
                 .await?;
             return Ok(());
         }
-        let ok = !code.trim().is_empty() && auth.accepts(code.trim());
+        // A pairing code works once, and the master token is never a code.
+        let ok = !code.trim().is_empty() && auth.consume_pair_token(code.trim());
         if !ok {
             self.reply(inbound, "Invalid or expired pairing code.")
                 .await?;
@@ -252,7 +272,7 @@ impl ChannelSupervisor {
         self.dest_by_session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(session.clone(), inbound.dest.clone());
+            .insert(session.clone(), (inbound.platform, inbound.dest.clone()));
 
         let mut prompt = text;
         for att in &inbound.attachments {
@@ -354,7 +374,7 @@ impl ChannelSupervisor {
         self.dest_by_session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id.clone(), inbound.dest.clone());
+            .insert(id.clone(), (inbound.platform, inbound.dest.clone()));
         Ok(id)
     }
 
@@ -442,7 +462,7 @@ impl ChannelSupervisor {
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&session)
                 .cloned();
-            let Some(dest) = dest else {
+            let Some((platform, dest)) = dest else {
                 return;
             };
             let view = ApprovalView {
@@ -470,16 +490,19 @@ impl ChannelSupervisor {
                     .map(|s| s.to_string()),
                 decision: None,
             };
-            for (platform, adapter) in &self.adapters {
-                match adapter.send_approval(&dest, &view).await {
-                    Ok(handle) => {
-                        self.approval_handles
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(id.clone(), (*platform, handle));
-                    }
-                    Err(e) => warn!("failed to send approval card on {platform}: {e:#}"),
+            // Only the platform the session lives on: a Telegram chat id
+            // means nothing to Discord (and vice versa).
+            let Some(adapter) = self.adapters.get(&platform) else {
+                return;
+            };
+            match adapter.send_approval(&dest, &view).await {
+                Ok(handle) => {
+                    self.approval_handles
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(id.clone(), (platform, handle));
                 }
+                Err(e) => warn!("failed to send approval card on {platform}: {e:#}"),
             }
         } else if typ == "approval_res" {
             let id = data
@@ -650,6 +673,7 @@ async fn run(state: AppState, mut shutdown: watch::Receiver<bool>) -> Result<()>
     }
     drop(in_tx);
 
+    let turn_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_INBOUND));
     let mut events = state.approvals.subscribe();
     loop {
         tokio::select! {
@@ -660,7 +684,17 @@ async fn run(state: AppState, mut shutdown: watch::Receiver<bool>) -> Result<()>
                 }
             }
             Some(inbound) = in_rx.recv() => {
-                supervisor.handle_inbound(inbound).await;
+                // Each inbound runs on its own task: a turn waiting on an
+                // approval must not stop this loop from delivering the
+                // approval card and the click that resolves it.
+                let supervisor = supervisor.clone();
+                let permits = turn_permits.clone();
+                tokio::spawn(async move {
+                    let Ok(_permit) = permits.acquire_owned().await else {
+                        return;
+                    };
+                    supervisor.handle_inbound(inbound).await;
+                });
             }
             ev = events.recv() => {
                 match ev {
@@ -674,6 +708,9 @@ async fn run(state: AppState, mut shutdown: watch::Receiver<bool>) -> Result<()>
     info!("channel supervisor shutting down");
     Ok(())
 }
+
+/// Inbound messages handled at once across all channels.
+const MAX_CONCURRENT_INBOUND: usize = 16;
 
 fn build_allowlist(config: &crate::config::Config) -> Result<Allowlist> {
     crate::gateway::allowlist::from_config(config)
@@ -916,6 +953,130 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|m| m.to_lowercase().contains("no longer pending"))
+        );
+    }
+
+    fn mock(platform: Platform) -> (Arc<MockAdapter>, Arc<StdMutex<Vec<String>>>) {
+        let approvals = Arc::new(StdMutex::new(Vec::new()));
+        (
+            Arc::new(MockAdapter {
+                platform,
+                sent: Arc::new(StdMutex::new(Vec::new())),
+                deleted: Arc::new(StdMutex::new(Vec::new())),
+                approvals: approvals.clone(),
+            }),
+            approvals,
+        )
+    }
+
+    #[tokio::test]
+    async fn pair_code_is_single_use_and_master_token_is_not_a_code() {
+        let (memory, allow) = temp_paths();
+        let (state, auth) = test_state(&memory);
+        auth.store_pair_token(
+            "single-use-code".into(),
+            chrono::Utc::now() + chrono::Duration::seconds(120),
+        );
+        let (adapter, _) = mock(Platform::Telegram);
+        let sent = adapter.sent.clone();
+        let sup = make_supervisor(state, allow, adapter);
+
+        sup.handle_inbound(inbound(
+            InboundKind::Pair {
+                code: "master-token-for-tests".into(),
+            },
+            "7",
+            true,
+        ))
+        .await;
+        assert!(
+            !sup.allowlist.is_allowed(Platform::Telegram, "7"),
+            "master token must not pair"
+        );
+
+        sup.handle_inbound(inbound(
+            InboundKind::Pair {
+                code: "single-use-code".into(),
+            },
+            "100",
+            true,
+        ))
+        .await;
+        assert!(sup.allowlist.is_allowed(Platform::Telegram, "100"));
+        // Second account, same code: refused.
+        sup.handle_inbound(inbound(
+            InboundKind::Pair {
+                code: "single-use-code".into(),
+            },
+            "200",
+            true,
+        ))
+        .await;
+        assert!(!sup.allowlist.is_allowed(Platform::Telegram, "200"));
+        assert!(
+            sent.lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .to_lowercase()
+                .contains("invalid")
+        );
+        // The HTTP side no longer accepts the consumed code either.
+        assert!(!auth.accepts("single-use-code"));
+    }
+
+    #[tokio::test]
+    async fn pair_code_posted_in_group_is_revoked_and_deleted() {
+        let (memory, allow) = temp_paths();
+        let (state, auth) = test_state(&memory);
+        auth.store_pair_token(
+            "leaked-code".into(),
+            chrono::Utc::now() + chrono::Duration::seconds(120),
+        );
+        let (adapter, _) = mock(Platform::Telegram);
+        let deleted = adapter.deleted.clone();
+        let sup = make_supervisor(state, allow, adapter);
+        sup.handle_inbound(inbound(
+            InboundKind::Pair {
+                code: "leaked-code".into(),
+            },
+            "100",
+            false,
+        ))
+        .await;
+        assert!(
+            !auth.accepts("leaked-code"),
+            "a code posted in a group must be revoked"
+        );
+        assert_eq!(deleted.lock().unwrap().as_slice(), ["42"]);
+    }
+
+    #[tokio::test]
+    async fn approval_card_goes_only_to_the_sessions_platform() {
+        let (memory, allow) = temp_paths();
+        let (state, _) = test_state(&memory);
+        let (tg, tg_cards) = mock(Platform::Telegram);
+        let (dc, dc_cards) = mock(Platform::Discord);
+        let allowlist = Allowlist::load(allow, true, BTreeMap::new()).unwrap();
+        let sessions = SessionMap::open_beside_memory(&state.config.memory_db_path).unwrap();
+        let mut adapters: HashMap<Platform, Arc<dyn ChannelAdapter>> = HashMap::new();
+        adapters.insert(Platform::Telegram, tg);
+        adapters.insert(Platform::Discord, dc);
+        let sup = ChannelSupervisor::new(state, adapters, allowlist, sessions, 20);
+        sup.dest_by_session.lock().unwrap().insert(
+            "sess-tg".into(),
+            (Platform::Telegram, Destination::chat("99")),
+        );
+        sup.on_approval_event(serde_json::json!({
+            "type": "approval_req",
+            "session": "sess-tg",
+            "data": { "id": "ap-1", "risk": "high", "tool": "terminal", "args": "x", "reason": "r" }
+        }))
+        .await;
+        assert_eq!(tg_cards.lock().unwrap().len(), 1);
+        assert!(
+            dc_cards.lock().unwrap().is_empty(),
+            "Discord must not get a Telegram card"
         );
     }
 }
