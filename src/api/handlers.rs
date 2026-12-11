@@ -282,9 +282,21 @@ pub(crate) fn session_history_messages(
         .collect()
 }
 
+/// The config as it is on disk now, so model/theme changes made from the
+/// desktop or the CLI show up without restarting `serve`; the boot config
+/// when it can't be read. Read-only: unlike `reload_config` this does not
+/// re-apply the tool policy, so it is cheap enough for the health probe.
+fn current_config(state: &AppState) -> crate::config::Config {
+    let loaded = match &state.config_dir {
+        Some(dir) => crate::config::Config::load_from_dir(dir),
+        None => crate::config::Config::load_or_default(),
+    };
+    loaded.unwrap_or_else(|_| state.config.as_ref().clone())
+}
+
 /// GET /api/v1/health — health + version + active model + theme (design doc §3.1).
 pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let config = &state.config;
+    let config = &current_config(&state);
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
@@ -495,7 +507,7 @@ pub async fn stats(State(state): State<AppState>) -> impl IntoResponse {
 /// GET /api/v1/models — providers + models parsed from config.toml, plus the
 /// router slots (exact-match model names) the desktop model pickers need.
 pub async fn list_models(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let config = &state.config;
+    let config = &current_config(&state);
     let models: Vec<serde_json::Value> = config
         .providers
         .iter()
