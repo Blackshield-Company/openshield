@@ -322,6 +322,10 @@ impl Sandbox {
                 .unwrap_or_default()
         };
 
+        // Every outside path is collected before asking: approving the call
+        // session-approves all of them (record_session_approval), so the
+        // human must see all of them, not only the first.
+        let mut outside: Vec<(String, String)> = Vec::new();
         for path_str in extract_paths_from_args(args) {
             let path = PathBuf::from(&path_str);
             let canonical = canonicalize_lenient(&path);
@@ -342,17 +346,37 @@ impl Sandbox {
                     };
                 }
                 ExternalMode::Ask => {
-                    return SandboxVerdict::Ask {
-                        pattern: glob.clone(),
-                        reason: format!(
-                            "external_directory: '{}' is outside the working area ({}). \
-                             Approve to allow '{}' for this session. \
-                             Prefer a path inside '{}' when possible.",
-                            path_str, allowed_summary, glob, allowed_summary
-                        ),
-                    };
+                    if !outside.iter().any(|(_, g)| g == &glob) {
+                        outside.push((path_str, glob));
+                    }
                 }
             }
+        }
+
+        if !outside.is_empty() {
+            let paths = outside
+                .iter()
+                .map(|(p, _)| format!("'{p}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let globs = outside
+                .iter()
+                .map(|(_, g)| format!("'{g}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return SandboxVerdict::Ask {
+                pattern: outside[0].1.clone(),
+                reason: format!(
+                    "external_directory: {} {} outside the working area ({}). \
+                     Approve to allow {} for this session. \
+                     Prefer a path inside '{}' when possible.",
+                    paths,
+                    if outside.len() == 1 { "is" } else { "are" },
+                    allowed_summary,
+                    globs,
+                    allowed_summary
+                ),
+            };
         }
 
         SandboxVerdict::Allow
@@ -625,6 +649,24 @@ mod tests {
             }
             other => panic!("expected Ask, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_ask_lists_every_outside_path() {
+        // Approval session-approves every outside path in the call, so the
+        // prompt must name all of them, not just the first.
+        let project = std::env::temp_dir().join("openshield_sandbox_multi_test");
+        std::fs::create_dir_all(&project).unwrap();
+        let sandbox = Sandbox::new(Some(project.clone())).unwrap();
+        match sandbox.evaluate("terminal", "cat /opt/data/a.csv /var/secret/creds") {
+            SandboxVerdict::Ask { reason, .. } => {
+                assert!(reason.contains("/opt/data/a.csv"), "{reason}");
+                assert!(reason.contains("/var/secret/creds"), "{reason}");
+                assert!(reason.contains("/var/secret/*"), "{reason}");
+            }
+            other => panic!("expected Ask, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&project);
     }
 
     #[test]
