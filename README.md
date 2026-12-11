@@ -36,7 +36,7 @@ curl -fsSL https://raw.githubusercontent.com/Blackshield-Company/openshield/main
 
 Downloads the prebuilt binary for your platform (Linux x86_64/aarch64, macOS x86_64/arm64) from [GitHub Releases](https://github.com/Blackshield-Company/openshield/releases), verifies its SHA-256 checksum, and installs it to `~/.local/bin/openshield`. If no prebuilt binary matches, it falls back to `cargo install --git` with `--features gateways`.
 
-Options: `OPENSHIELD_VERSION=v1.1.0` pins a release, `BIN_DIR=/path` changes the install directory, `OPENSHIELD_FROM_SOURCE=1` forces a source build, `DRY_RUN=1` prints the plan without installing.
+Options: `OPENSHIELD_VERSION=v1.1.0` pins a release, `BIN_DIR=/path` changes the install directory, `OPENSHIELD_FROM_SOURCE=1` forces a source build, `DRY_RUN=1` prints the plan without installing. The installer refuses a download whose checksum is missing or wrong; `OPENSHIELD_SKIP_CHECKSUM=1` skips a *missing* checksum (with a warning) but never a mismatch.
 
 Windows: download `openshield-x86_64-pc-windows-msvc.zip` from the releases page. From source: `cargo install --git https://github.com/Blackshield-Company/openshield --locked --features gateways` (drop `--features gateways` for a smaller build without Discord, Telegram, Slack, and Matrix). Gateway-enabled source builds on Linux need the OpenSSL development headers and pkg-config (see [Development](#development)). The Linux release binaries link `libssl.so.3`.
 
@@ -103,7 +103,7 @@ For llama.cpp `llama-server` or llama-swap, use the same layout with `base_url =
 | `openshield stats` | Token usage and model performance |
 | `openshield models` | List available models |
 | `openshield config` | Show configuration |
-| `openshield serve` | Desktop/Pocket API, and the host for Telegram/Discord channels. Bearer token required on every request, including loopback (`~/.config/openshield/desktop.token`; WebSocket may use `?token=`) |
+| `openshield serve` | Desktop/Pocket API, and the host for Telegram/Discord channels. Bearer token required on every request, including loopback (`~/.config/openshield/desktop.token`; WebSocket may use `?token=`). Browser origins other than the desktop app's are refused. Embedding the server in your own program: see [docs/MIGRATION.md](docs/MIGRATION.md) |
 | `openshield pair` | Mint a short-lived pairing code from a running `openshield serve`. Paste `/pair <code>` in a Telegram or Discord DM. |
 | `openshield server` | Legacy HTTP gateway on 127.0.0.1:9876. Same bearer token as `serve`. The TUI does not start this unless you pass `--tui-http` or set `[desktop] tui_http = true`. Prefer `openshield serve`. |
 

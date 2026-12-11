@@ -66,17 +66,7 @@ pub fn debug_log(msg: &str) {
     let path = crate::paths::data_dir()
         .unwrap_or_else(|| std::path::PathBuf::from(".").join("openshield"))
         .join("openshield.log");
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        use std::io::Write;
-        let _ = writeln!(f, "[{}] {}", chrono::Utc::now().to_rfc3339(), msg);
-    }
+    crate::paths::append_private_log(&path, msg);
 }
 
 /// File name of the bearer token used by [`serve_in_process`], inside the
@@ -142,6 +132,36 @@ pub fn in_process_state(
         started: std::time::Instant::now(),
         mcp: crate::mcp::session::shared(),
     })
+}
+
+/// Build an in-process `AppState` with bearer auth explicitly DISABLED.
+///
+/// Escape hatch for embedders that cannot pass a token to their client yet
+/// and already keep the listener private to the host process. Prefer
+/// [`in_process_state`]. `addr` must be a loopback socket address (refused
+/// otherwise, even with `[desktop] lan_mode = true`); `reason` is logged when
+/// the server starts and the state is reported as `"auth": "disabled"` by
+/// `/api/v1/health`. Pairing is refused. See `docs/MIGRATION.md`.
+#[cfg(feature = "web-api")]
+pub fn in_process_state_insecure_no_auth(
+    config_dir: &std::path::Path,
+    addr: &str,
+    reason: &str,
+) -> anyhow::Result<api::AppState> {
+    let sock: std::net::SocketAddr = addr
+        .parse()
+        .map_err(|e| anyhow::anyhow!("serve_in_process: invalid bind address {addr:?}: {e}"))?;
+    if !sock.ip().is_loopback() {
+        anyhow::bail!(
+            "in_process_state_insecure_no_auth: refusing non-loopback {addr}; \
+             disabling auth is only allowed on loopback"
+        );
+    }
+    // Reuse the normal builder with a throwaway token, then swap the auth.
+    let throwaway = uuid::Uuid::new_v4().simple().to_string();
+    let mut state = in_process_state(config_dir, addr, throwaway)?;
+    state.auth = Some(api::auth::AuthState::insecure_disabled(reason));
+    Ok(state)
 }
 
 /// Start the OpenShield HTTP + WebSocket API server in-process.
@@ -291,5 +311,19 @@ mod in_process_tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[tokio::test]
+    async fn test_in_process_insecure_no_auth_is_loopback_only() {
+        let dir = TempDir::new();
+        assert!(in_process_state_insecure_no_auth(dir.path(), "0.0.0.0:1984", "test").is_err());
+        assert!(in_process_state_insecure_no_auth(dir.path(), "192.168.0.2:1984", "test").is_err());
+        let state = in_process_state_insecure_no_auth(dir.path(), "127.0.0.1:1984", "test")
+            .expect("loopback opt-out");
+        assert!(state.auth.as_ref().unwrap().is_disabled());
+        // No token file is created for an opted-out host.
+        assert!(!in_process_token_path(dir.path()).exists());
+        let app = api::build_router(state);
+        assert_eq!(status(&app, "/api/v1/health", None).await, StatusCode::OK);
     }
 }

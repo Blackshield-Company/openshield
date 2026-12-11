@@ -282,16 +282,32 @@ pub(crate) fn session_history_messages(
         .collect()
 }
 
+/// The config as it is on disk now, so model/theme changes made from the
+/// desktop or the CLI show up without restarting `serve`; the boot config
+/// when it can't be read. Read-only: unlike `reload_config` this does not
+/// re-apply the tool policy, so it is cheap enough for the health probe.
+fn current_config(state: &AppState) -> crate::config::Config {
+    let loaded = match &state.config_dir {
+        Some(dir) => crate::config::Config::load_from_dir(dir),
+        None => crate::config::Config::load_or_default(),
+    };
+    loaded.unwrap_or_else(|_| state.config.as_ref().clone())
+}
+
 /// GET /api/v1/health — health + version + active model + theme (design doc §3.1).
 pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let config = &state.config;
+    let config = &current_config(&state);
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "active_model": config.default_model,
         "theme": config.theme,
         "lan_mode": config.desktop.lan_mode,
-        "auth_required": state.auth.as_ref().is_some_and(|a| a.enforce),
+        "auth_required": state.auth.as_ref().is_none_or(|a| !a.is_disabled()),
+        "auth": match state.auth.as_ref() {
+            Some(a) if a.is_disabled() => "disabled",
+            _ => "bearer",
+        },
         "uptime_secs": state.started.elapsed().as_secs(),
     }))
 }
@@ -307,9 +323,9 @@ pub async fn list_tools() -> Json<serde_json::Value> {
 
 /// POST /api/v1/tools/:name
 pub async fn execute_tool(Path(name): Path<String>, body: Json<ToolRequest>) -> impl IntoResponse {
-    let security = match crate::security::SecurityEngine::new(
-        crate::security::SecurityConfig::load().unwrap_or_default(),
-    ) {
+    let security = match crate::security::SecurityConfig::load_effective()
+        .and_then(crate::security::SecurityEngine::new)
+    {
         Ok(s) => s,
         Err(e) => {
             return (
@@ -491,7 +507,7 @@ pub async fn stats(State(state): State<AppState>) -> impl IntoResponse {
 /// GET /api/v1/models — providers + models parsed from config.toml, plus the
 /// router slots (exact-match model names) the desktop model pickers need.
 pub async fn list_models(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let config = &state.config;
+    let config = &current_config(&state);
     let models: Vec<serde_json::Value> = config
         .providers
         .iter()
@@ -519,6 +535,29 @@ pub async fn list_models(State(state): State<AppState>) -> Json<serde_json::Valu
     }))
 }
 
+/// Render a refused master-only call. `not_master` is the status for a
+/// missing/wrong/pairing token (401 for pair, 403 elsewhere).
+pub(crate) fn master_denied_response(
+    denied: super::auth::MasterDenied,
+    not_master: StatusCode,
+) -> axum::response::Response {
+    match denied {
+        super::auth::MasterDenied::NoAuthState => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": super::auth::MISSING_AUTH_STATE_ERROR })),
+        )
+            .into_response(),
+        super::auth::MasterDenied::NotMaster => {
+            let error = if not_master == StatusCode::UNAUTHORIZED {
+                "unauthorized: master token required"
+            } else {
+                "forbidden: master token required"
+            };
+            (not_master, Json(json!({ "error": error }))).into_response()
+        }
+    }
+}
+
 /// GET /api/v1/doctor — doctor report, reusing `openshield doctor`'s checks.
 pub async fn doctor() -> impl IntoResponse {
     doctor_report(false).await
@@ -533,15 +572,8 @@ pub async fn doctor_fix(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
-    if let Some(auth) = &state.auth {
-        let presented = super::auth::bearer_from_headers(&headers).unwrap_or("");
-        if !auth.is_master(presented) {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({ "error": "forbidden: master token required" })),
-            )
-                .into_response();
-        }
+    if let Err(denied) = super::auth::check_master(state.auth.as_ref(), &headers) {
+        return master_denied_response(denied, StatusCode::FORBIDDEN);
     }
     doctor_report(true).await
 }
@@ -610,22 +642,30 @@ pub async fn pair(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
-    if let Some(auth) = &state.auth {
-        let presented = super::auth::bearer_from_headers(&headers).unwrap_or("");
-        if !auth.is_master(presented) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": "unauthorized: master token required" })),
-            )
-                .into_response();
-        }
-        if !auth.allow_pair() {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({ "error": "rate limit exceeded" })),
-            )
-                .into_response();
-        }
+    if let Err(denied) = super::auth::check_master(state.auth.as_ref(), &headers) {
+        return master_denied_response(denied, StatusCode::UNAUTHORIZED);
+    }
+    let Some(auth) = state.auth.as_ref() else {
+        return master_denied_response(
+            super::auth::MasterDenied::NoAuthState,
+            StatusCode::UNAUTHORIZED,
+        );
+    };
+    if auth.is_disabled() {
+        // A pairing token means nothing when auth is off, and handing one
+        // out would suggest the server is protected.
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "pairing is unavailable: bearer auth is disabled on this server" })),
+        )
+            .into_response();
+    }
+    if !auth.allow_pair() {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "rate limit exceeded" })),
+        )
+            .into_response();
     }
 
     let desktop = &state.config.desktop;
@@ -637,9 +677,7 @@ pub async fn pair(
     );
     let expires = chrono::Utc::now() + chrono::Duration::seconds(ttl as i64);
 
-    if let Some(auth) = &state.auth {
-        auth.store_pair_token(token.clone(), expires);
-    }
+    auth.store_pair_token(token.clone(), expires);
 
     let host = pair_host(&desktop.bind);
     Json(json!({
@@ -813,6 +851,16 @@ pub async fn chat(State(state): State<AppState>, body: Json<ApiChatRequest>) -> 
         .session_id
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if !super::valid_session_id(&session_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError {
+                error: "invalid session_id: use 1-128 characters from A-Z a-z 0-9 _ - . :"
+                    .to_string(),
+            }),
+        )
+            .into_response();
+    }
 
     // Route to the provider that owns the requested model. Unlisted models
     // (proxies, passthroughs) only fall back when one provider is configured.
@@ -887,16 +935,44 @@ pub async fn chat(State(state): State<AppState>, body: Json<ApiChatRequest>) -> 
 }
 
 /// POST /api/v1/agent
+///
+/// `yolo: true` skips the approval checks for the whole run, so it needs the
+/// master token (pairing tokens get 403). `timeout_secs` and `max_turns` are
+/// clamped, at most [`super::MAX_CONCURRENT_AGENT_TASKS`] run at once (429
+/// beyond that), and only the newest [`super::MAX_TRACKED_AGENT_TASKS`]
+/// records are kept.
 pub async fn start_agent_task(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     body: Json<super::AgentTaskRequest>,
 ) -> impl IntoResponse {
+    let task_text = body.task.trim().to_string();
+    if task_text.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "task must not be empty" })),
+        )
+            .into_response();
+    }
+    if task_text.len() > super::MAX_AGENT_TASK_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": format!("task is longer than {} bytes", super::MAX_AGENT_TASK_BYTES) })),
+        )
+            .into_response();
+    }
+    if body.yolo
+        && let Err(denied) = super::auth::check_master(state.auth.as_ref(), &headers)
+    {
+        return master_denied_response(denied, StatusCode::FORBIDDEN);
+    }
+
     let task_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
 
     let task = AgentTask {
         id: task_id.clone(),
-        task: body.task.clone(),
+        task: task_text.clone(),
         status: AgentTaskStatus::Running,
         result: None,
         created_at: now.clone(),
@@ -905,16 +981,33 @@ pub async fn start_agent_task(
 
     {
         let mut tasks = state.running_tasks.write().await;
+        let running = tasks
+            .iter()
+            .filter(|t| t.status == AgentTaskStatus::Running)
+            .count();
+        if running >= super::MAX_CONCURRENT_AGENT_TASKS {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": format!(
+                        "{} agent tasks are already running; wait for one to finish",
+                        running
+                    )
+                })),
+            )
+                .into_response();
+        }
         tasks.push(task);
+        evict_finished_tasks(&mut tasks, super::MAX_TRACKED_AGENT_TASKS);
     }
 
     // Spawn the headless agent in the background and update the task when done
     let state_clone = state.clone();
     let task_id_clone = task_id.clone();
-    let task_str = body.task.clone();
+    let task_str = task_text;
     let model_override = body.model.clone();
-    let timeout_secs = body.timeout_secs;
-    let max_turns = body.max_turns;
+    let timeout_secs = body.timeout_secs.clamp(1, super::MAX_AGENT_TIMEOUT_SECS);
+    let max_turns = body.max_turns.clamp(1, super::MAX_AGENT_TURNS);
     let yolo = body.yolo;
     tokio::spawn(async move {
         let config = match state_clone.reload_config() {
@@ -969,9 +1062,9 @@ pub async fn start_agent_task(
             stream_retry_base_delay: None,
         };
 
-        let security = match crate::security::SecurityEngine::new(
-            crate::security::SecurityConfig::load().unwrap_or_default(),
-        ) {
+        let security = match crate::security::SecurityConfig::load_effective()
+            .and_then(crate::security::SecurityEngine::new)
+        {
             Ok(s) => s,
             Err(e) => {
                 let mut tasks = state_clone.running_tasks.write().await;
@@ -1003,7 +1096,43 @@ pub async fn start_agent_task(
         }
     });
 
-    (StatusCode::ACCEPTED, Json(json!({ "task_id": task_id })))
+    (StatusCode::ACCEPTED, Json(json!({ "task_id": task_id }))).into_response()
+}
+
+/// Drop the oldest finished tasks until at most `cap` remain. Running tasks
+/// are never dropped (their count is bounded separately).
+pub(crate) fn evict_finished_tasks(tasks: &mut Vec<AgentTask>, cap: usize) {
+    while tasks.len() > cap {
+        match tasks
+            .iter()
+            .position(|t| t.status != AgentTaskStatus::Running)
+        {
+            Some(i) => {
+                tasks.remove(i);
+            }
+            None => break,
+        }
+    }
+}
+
+/// GET /api/v1/agent — every tracked agent task, newest first, with the
+/// running count and the server's limits.
+pub async fn list_agent_tasks(State(state): State<AppState>) -> impl IntoResponse {
+    let tasks = state.running_tasks.read().await;
+    let running = tasks
+        .iter()
+        .filter(|t| t.status == AgentTaskStatus::Running)
+        .count();
+    let list: Vec<&AgentTask> = tasks.iter().rev().collect();
+    Json(json!({
+        "tasks": list,
+        "running": running,
+        "limits": {
+            "max_concurrent": super::MAX_CONCURRENT_AGENT_TASKS,
+            "max_timeout_secs": super::MAX_AGENT_TIMEOUT_SECS,
+            "max_turns": super::MAX_AGENT_TURNS,
+        },
+    }))
 }
 
 /// GET /api/v1/agent/:id

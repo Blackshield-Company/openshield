@@ -604,3 +604,50 @@ command = "mcp-server"
         other => panic!("unexpected transport {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn models_and_health_follow_config_edits_without_restart() {
+    let dir = temp_dir("models");
+    let app = app(&dir);
+    let mut cfg = Config {
+        default_model: "first-model".to_string(),
+        ..Default::default()
+    };
+    cfg.providers.insert(
+        "local".to_string(),
+        crate::config::ProviderConfig {
+            base_url: "http://127.0.0.1:11434/v1".to_string(),
+            api_key: String::new(),
+            models: vec![crate::config::ModelConfig {
+                name: "first-model".to_string(),
+                context_length: 8192,
+                cost_per_1k_input: 0.0,
+                cost_per_1k_output: 0.0,
+                capabilities: vec![],
+            }],
+            kind: Default::default(),
+            headers: Default::default(),
+            env_file: None,
+        },
+    );
+    cfg.save_to_dir(&dir).unwrap();
+
+    let (code, body) = call(&app, "GET", "/api/v1/models", PAIRED, None).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["default_model"], "first-model");
+    assert!(
+        body["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["provider"] == "local" && m["name"] == "first-model")
+    );
+
+    // Edited on disk while serve keeps running (CLI or another client).
+    cfg.default_model = "second-model".to_string();
+    cfg.save_to_dir(&dir).unwrap();
+    let (_, body) = call(&app, "GET", "/api/v1/models", PAIRED, None).await;
+    assert_eq!(body["default_model"], "second-model");
+    let (_, body) = call(&app, "GET", "/api/v1/health", PAIRED, None).await;
+    assert_eq!(body["active_model"], "second-model");
+}

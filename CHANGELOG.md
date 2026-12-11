@@ -9,15 +9,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Security gate checks what the tool will actually run** — risk, sudo and sensitive-path checks now look at the decoded arguments (JSON string escapes such as `\u0072m`), the normalized tool arguments, and a de-obfuscated shell view (`${IFS}`, quotes, backslashes, backticks, `$HOME`/`~`, `/./` and `//`). `rm` with any recursive flag, `find -delete`/`-exec rm`, `dd of=`, `shred`, `wipefs`, `mkfs*`, `fdisk`/`sfdisk`/`parted` are Critical in every spelling; `doas`, `su`, `pkexec`, `run0` and `sudoedit` count as sudo, including behind `env`/`nohup`/`nice`/`exec`. Sensitive paths are checked for every tool, not just fs/terminal/edit. `format` on its own is no longer Critical (`git log --format` was blocked).
+- **API: Origin check and socket re-auth** — requests with an `Origin` that is not an allowed desktop origin (including `Origin: null`) get 403, on WebSocket upgrades too. Open sockets re-check their token on every frame, so a pairing token that expires or is revoked stops working on an already-open `/ws/v1/chat` or `/ws/v1/agent`.
+- **API: auto-approve needs the master token** — `yolo: true` on `POST /api/v1/agent` and `/ws/v1/agent` is refused (403) for pairing tokens.
+- **API: approval gate fails closed** — when no approval client is connected, tool calls that need approval are denied instead of waiting; `approve_always` applies to one (session, tool) pair, not to the tool everywhere; approval log lines are redacted and truncated.
+- **API: bounded agent runs and swarm starts** — at most 4 agent runs at once (429), tasks up to 32 KB (413), timeout clamped to 1–3600 s and turns to 1–200, at most 100 finished runs kept; swarm starts are serialised, with at most 16 agents and bounded seed/role sizes.
+- **Path traversal via session ids** — chat session ids must match `[A-Za-z0-9_.:-]{1,128}` without `..`, and replay export file names are sanitised.
+- **SSRF guard for web and browser tools** — fetches and browser navigation refuse non-http(s) URLs (browser: `about:blank` allowed), cloud metadata endpoints, link-local, multicast and unspecified addresses (after DNS resolution and on every redirect). Loopback and LAN stay reachable by design.
+- **Unsafe git options blocked** — the git tool refuses `--output`, `-o`, `--no-index`, `--ext-diff`, `--textconv`, `--exec-path`, `--upload-pack`, `--receive-pack`, `--config-env` and `-c`.
+- **Legacy `/v1/tools/execute` goes through the security engine** — the 127.0.0.1:9876 gateway ran tools without the policy check; it now applies the same engine (approval-needing calls get 403) and audits the call.
+- **Gateways** — single-use pairing codes (a code posted in a group is revoked and the message deleted; the master token is never accepted as a code); approval cards go only to the platform the session belongs to; Telegram no longer downloads attachments from unpaired users and stores files under safe generated names; Discord honours `allowed_channels` for threads (by parent) and slash commands, and slash commands other than `/pair` need a paired user. Channel turns run concurrently (bounded), so an approval reply can no longer deadlock behind the turn waiting for it.
+- **Files written owner-only and atomically** — config writes go through a 0600 temp file, fsync and rename (symlinked configs keep their link); `security.toml` is saved 0600; the debug log `openshield.log` is 0600 and redacted. Secret redaction covers `sk-ant-`, `sk-proj-`, `github_pat_`, `gh?_`, Slack `xox?-`, Google `AIza` keys and `Authorization: Bearer` headers.
+- **No silent security fallback** — a `security.toml` that fails to parse no longer falls back to the permissive defaults without a word: API requests fail with the parse error, and other front ends log an error and warn on stderr.
+- **install.sh verifies downloads** — a missing or unreadable checksum now fails the install (set `OPENSHIELD_SKIP_CHECKSUM=1` to override, loudly); a mismatch always fails. Release workflow permissions are least-privilege and `SHA256SUMS` is built from the uploaded artifacts.
+- **Dependency advisories** — `cargo audit` reports 0 vulnerabilities (was 15), after dropping unused crates and updating `rusqlite`, `serde_json`, `url`, `webpki-roots` and `quinn-udp`.
+
 - **config.toml no longer collects resolved API keys** — the first-run config copied any `OPENAI_API_KEY`, `KIMI_API_KEY`, `ANTHROPIC_API_KEY` and so on from the environment into `config.toml` as plain text, and every later save (`/sprite`, `/motion`, `openshield setup`, the doctor's Config fix) wrote back whatever keys and bot tokens had been resolved from the environment or `*.env` files. Saves now write the original `${VAR}` text, and config.toml (and its `.bak`) is written owner-only (0600) on Unix.
 - **Legacy TUI HTTP gateway requires the bearer token and is opt-in** — the 127.0.0.1:9876 API (`openshield server`, and the listener the TUI used to start automatically) now requires the same `Authorization: Bearer` token as `openshield serve` (`[desktop] token_path`, usually `~/.config/openshield/desktop.token`). Non-loopback binds need `[desktop] lan_mode = true`. The TUI no longer starts this gateway by default; enable it with `openshield --tui-http` or `[desktop] tui_http = true`. Desktop and Pocket should keep using `openshield serve` on port 9310.
 
 ### Changed
 
+- **BREAKING for embedders: no auth state means no API** — `api::serve` refuses to start with `AppState.auth = None`, and the router answers every request without auth state with 401 and a pointer to `docs/MIGRATION.md`. Master-only routes (pairing, doctor fix, tool manager) no longer fail open in that case. Embedders that really want no auth on loopback must say so with `AuthState::insecure_disabled(reason)` or `openshield::in_process_state_insecure_no_auth(...)`; this is refused on non-loopback addresses, warns loudly at startup, reports `"auth": "disabled"` in `/api/v1/health`, sets `x-openshield-auth: disabled` on every response, and refuses pairing. See `docs/MIGRATION.md`.
+- **TUI asks before approval-needing tool calls** — the TUI harness now sets `require_tool_approval`, so calls the policy marks RequireApproval (sudo, sensitive paths) are refused with an explanation instead of running unprompted. A refusal is audited.
+- **CORS allows PUT** — the desktop's tool manager writes (`PUT /api/v1/tools/...`, `/mcp`, `/agents/active`) failed preflight from the Tauri origin.
+- **`/api/v1/models` and `/api/v1/health` follow config edits** — they read `config.toml` per request instead of the snapshot taken when `serve` started.
+
 - **BREAKING: Chat gateways are opt-in Cargo features** — Discord, Telegram, Slack, and Matrix are no longer default features. Use `cargo install ... --features gateways`, or select individual `discord`, `telegram`, `slack`, and `matrix` features. The other default features (`web-api`, `replay`, `eval`, `armory`, and `guard`) are unchanged. Release binaries still include all four gateways, and every gateway remains disabled unless enabled in config. A startup warning identifies gateways enabled in config but absent from the binary.
 - **XDG paths on macOS** — macOS now uses XDG paths (`~/.config/openshield`, `~/.local/share/openshield`, `~/.cache/openshield`, overridable with `XDG_*_HOME`) instead of `~/Library`. Existing files are auto-migrated once, with symlinks left behind at the old locations.
 
 ### Added
+
+- **`GET /api/v1/agent`** — lists tracked agent runs (newest first) with the running count and the server's limits (`max_concurrent`, `max_timeout_secs`, `max_turns`). Used by the desktop's Runs tab.
 
 - **Configurable edit-undo snapshot pruning** — `[edit]` now supports `undo_retention_days` (14), `undo_max_snapshots_per_file` (20), and `undo_max_total_bytes` (512 MiB), each independently disabled by zero. Best-effort pruning runs before the first backup and after backup writes, oldest first, while always protecting pending undo and protecting each file's newest in-retention snapshot from the size pass. Unknown files and symlinks are untouched, and empty key directories are removed. See README configuration docs.
 
@@ -81,6 +103,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- **Unused dependencies** — `matrix-sdk`, `slack-morphism`, `octocrab` and `eventsource-stream` were never used by the code (the Slack and Matrix gateways talk to their APIs directly); the `slack` and `matrix` features remain and behave the same.
 - **BREAKING: Empty integration feature flags removed** — `hermes-bridge`, `claw-delegation`, `opencode-delegation`, `claude-delegation`, and `github-native` no longer exist. These integrations remain runtime-configured; remove the obsolete flags from build commands.
 
 ## [1.2.2] - 2026-10-20

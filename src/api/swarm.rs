@@ -243,6 +243,31 @@ pub struct SwarmStartRequest {
     pub max_agents: Option<usize>,
 }
 
+/// Most agents a client may ask `POST /api/v1/swarm/start` for.
+pub const MAX_SWARM_AGENTS: usize = 16;
+/// Longest accepted seed text, in bytes.
+const MAX_SWARM_SEED_BYTES: usize = 32 * 1024;
+
+static START_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Bounds on client-supplied start parameters.
+fn validate_start(body: &SwarmStartRequest) -> Result<(), String> {
+    if let Some(seed) = &body.seed
+        && seed.len() > MAX_SWARM_SEED_BYTES
+    {
+        return Err(format!("seed is longer than {MAX_SWARM_SEED_BYTES} bytes"));
+    }
+    if let Some(roles) = &body.roles {
+        if roles.len() > MAX_SWARM_AGENTS {
+            return Err(format!("at most {MAX_SWARM_AGENTS} roles"));
+        }
+        if roles.iter().any(|r| r.trim().is_empty() || r.len() > 64) {
+            return Err("role names must be 1-64 characters".to_string());
+        }
+    }
+    Ok(())
+}
+
 /// POST /api/v1/swarm/start — idempotent. Starts the attached engine, or
 /// creates one from `[swarm]` config (plus optional body overrides) on
 /// first use.
@@ -250,6 +275,14 @@ pub async fn start_swarm(
     State(state): State<AppState>,
     body: Option<Json<SwarmStartRequest>>,
 ) -> impl IntoResponse {
+    // Two concurrent starts must not both build an engine (the first one
+    // would be orphaned while still running).
+    let _start_guard = START_LOCK.lock().await;
+    if let Some(Json(b)) = body.as_ref()
+        && let Err(message) = validate_start(b)
+    {
+        return (StatusCode::BAD_REQUEST, Json(ApiError { error: message })).into_response();
+    }
     let config = state
         .reload_config()
         .unwrap_or_else(|_| state.config.as_ref().clone());
@@ -274,11 +307,11 @@ pub async fn start_swarm(
             swarm_config.roles = roles;
         }
         if let Some(max) = max_agents {
-            if max == 0 {
+            if max == 0 || max > MAX_SWARM_AGENTS {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(ApiError {
-                        error: "max_agents must be >= 1".to_string(),
+                        error: format!("max_agents must be between 1 and {MAX_SWARM_AGENTS}"),
                     }),
                 )
                     .into_response();
@@ -453,6 +486,34 @@ mod tests {
         assert_eq!(roles, vec!["Architect", "Tester"]);
 
         let _ = stop_swarm(State(state)).await.into_response();
+    }
+
+    #[tokio::test]
+    async fn test_start_rejects_oversized_requests() {
+        let state = test_state();
+        for body in [
+            SwarmStartRequest {
+                seed: None,
+                roles: None,
+                max_agents: Some(MAX_SWARM_AGENTS + 1),
+            },
+            SwarmStartRequest {
+                seed: None,
+                roles: Some(vec!["x".to_string(); MAX_SWARM_AGENTS + 1]),
+                max_agents: None,
+            },
+            SwarmStartRequest {
+                seed: Some("s".repeat(MAX_SWARM_SEED_BYTES + 1)),
+                roles: None,
+                max_agents: None,
+            },
+        ] {
+            let res = start_swarm(State(state.clone()), Some(Json(body)))
+                .await
+                .into_response();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        }
+        assert!(state.swarm.engine().await.is_none());
     }
 
     #[tokio::test]

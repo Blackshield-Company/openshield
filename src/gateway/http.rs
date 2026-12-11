@@ -477,27 +477,90 @@ async fn handle_status(State(state): State<Arc<AppState>>) -> Json<StatusRespons
 }
 
 /// POST /v1/tools/execute — Execute a tool directly.
-async fn handle_tool_execute(Json(body): Json<ToolExecuteRequest>) -> Json<ToolExecuteResponse> {
+///
+/// Goes through the security engine like every other entry point: Deny and
+/// RequireApproval are refused with 403 (this gateway has no approval
+/// prompt), every decision is audited, and the tool runs on a blocking
+/// thread so a slow command cannot stall the async runtime.
+async fn handle_tool_execute(Json(body): Json<ToolExecuteRequest>) -> Response {
+    use crate::security::{RiskLevel, SecurityDecision};
     use crate::tools::find_tool;
 
-    match find_tool(&body.name) {
-        Some(tool) => match tool.execute(&body.args) {
-            Ok(result) => Json(ToolExecuteResponse {
-                success: true,
-                result,
-                error: None,
-            }),
-            Err(e) => Json(ToolExecuteResponse {
+    let refuse = |status: StatusCode, error: String| {
+        (
+            status,
+            Json(ToolExecuteResponse {
                 success: false,
                 result: String::new(),
-                error: Some(e.to_string()),
+                error: Some(error),
             }),
-        },
-        None => Json(ToolExecuteResponse {
+        )
+            .into_response()
+    };
+    let security = match crate::security::SecurityConfig::load_effective()
+        .and_then(crate::security::SecurityEngine::new)
+    {
+        Ok(engine) => engine,
+        Err(e) => {
+            return refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Security engine init failed: {e}"),
+            );
+        }
+    };
+    match security.check_tool_call(&body.name, &body.args) {
+        SecurityDecision::Allow => {}
+        SecurityDecision::RequireApproval { reason, risk_level } => {
+            security.audit(&body.name, &body.args, false, risk_level, &reason);
+            return refuse(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "Tool '{}' requires approval: {reason} (this gateway cannot prompt)",
+                    body.name
+                ),
+            );
+        }
+        SecurityDecision::Deny { reason } => {
+            security.audit(&body.name, &body.args, false, RiskLevel::Critical, &reason);
+            return refuse(
+                StatusCode::FORBIDDEN,
+                format!("Tool '{}' denied: {reason}", body.name),
+            );
+        }
+    }
+
+    let Some(tool) = find_tool(&body.name) else {
+        return refuse(
+            StatusCode::NOT_FOUND,
+            format!("Tool '{}' not found", body.name),
+        );
+    };
+    security.audit(
+        &body.name,
+        &body.args,
+        true,
+        RiskLevel::None,
+        "legacy gateway",
+    );
+    let args = body.args.clone();
+    let name = body.name.clone();
+    match tokio::task::spawn_blocking(move || tool.execute(&args)).await {
+        Ok(Ok(result)) => Json(ToolExecuteResponse {
+            success: true,
+            result: security.sanitize_output(&name, &result),
+            error: None,
+        })
+        .into_response(),
+        Ok(Err(e)) => Json(ToolExecuteResponse {
             success: false,
             result: String::new(),
-            error: Some(format!("Tool '{}' not found", body.name)),
-        }),
+            error: Some(e.to_string()),
+        })
+        .into_response(),
+        Err(e) => refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("tool task failed: {e}"),
+        ),
     }
 }
 
@@ -584,6 +647,28 @@ mod tests {
             status(&app, "GET", "/v1/health", Some("master-token")).await,
             StatusCode::OK
         );
+    }
+
+    #[tokio::test]
+    async fn tool_execute_goes_through_the_security_engine() {
+        let app = test_app("master-token");
+        for (name, args) in [
+            ("terminal", "rm -rf /tmp/openshield-legacy-gw-never"),
+            ("terminal", "r''m -fr /tmp/openshield-legacy-gw-never"),
+            ("fs", "read /etc/shadow"),
+        ] {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/tools/execute")
+                .header(header::AUTHORIZATION, "Bearer master-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "name": name, "args": args }).to_string(),
+                ))
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{name} {args}");
+        }
     }
 
     #[tokio::test]

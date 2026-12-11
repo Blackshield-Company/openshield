@@ -121,6 +121,54 @@ pub trait ChannelAdapter: Send + Sync + 'static {
         let _ = (dest, message_id);
         Ok(())
     }
+
+    /// Install the supervisor's "is this user paired" check before `start`.
+    /// Adapters that do work before handing an event to the supervisor
+    /// (downloading attachments) must skip it for users this returns false
+    /// for. Default: ignored.
+    fn set_user_gate(&self, gate: UserGate) {
+        let _ = gate;
+    }
+}
+
+/// `user_id → allowed?` for one platform (see [`ChannelAdapter::set_user_gate`]).
+pub type UserGate = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// A file name from a chat platform reduced to a safe base name: no
+/// directories, no leading dots, only `[A-Za-z0-9._-]`, at most 100 chars.
+pub fn safe_attachment_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_start_matches('.');
+    let mut out: String = trimmed.chars().take(100).collect();
+    if out.is_empty() {
+        out = "file.bin".to_string();
+    }
+    out
+}
+
+#[cfg(test)]
+mod safe_name_tests {
+    use super::safe_attachment_name;
+
+    #[test]
+    fn attachment_names_cannot_traverse() {
+        assert_eq!(safe_attachment_name("../../.bashrc"), "bashrc");
+        assert_eq!(safe_attachment_name("..\\..\\evil.exe"), "evil.exe");
+        assert_eq!(safe_attachment_name("report 2026.pdf"), "report_2026.pdf");
+        assert_eq!(safe_attachment_name(""), "file.bin");
+        assert_eq!(safe_attachment_name("..."), "file.bin");
+        assert_eq!(safe_attachment_name(&"a".repeat(300)).len(), 100);
+    }
 }
 
 /// Shared rate limiter: at most `per_min` events per (platform, user) per 60s.

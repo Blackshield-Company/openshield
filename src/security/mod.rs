@@ -230,6 +230,41 @@ impl SecurityConfig {
         Ok(config)
     }
 
+    /// Load `security.toml` for a server path that must not silently lose
+    /// the user's rules.
+    ///
+    /// No config directory (embedded hosts) gives the defaults. A file that
+    /// exists but cannot be read or parsed is an error, so the caller can
+    /// refuse the request instead of running with weaker default rules.
+    pub fn load_effective() -> Result<Self> {
+        if crate::paths::config_dir().is_none() {
+            return Ok(Self::default());
+        }
+        Self::load()
+    }
+
+    /// For front ends that cannot refuse to start (TUI, CLI, channels): like
+    /// [`SecurityConfig::load_effective`], but a broken `security.toml` is
+    /// logged as an error (and printed once) before falling back to the
+    /// defaults, instead of being swallowed.
+    pub fn load_or_default_logged() -> Self {
+        match Self::load_effective() {
+            Ok(config) => config,
+            Err(e) => {
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                tracing::error!("security.toml could not be loaded, using defaults: {e:#}");
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!(
+                        "⚠ security.toml could not be loaded ({e:#}); your custom security \
+                         rules are NOT in effect until it is fixed"
+                    );
+                }
+                Self::default()
+            }
+        }
+    }
+
     pub fn save(&self) -> Result<()> {
         let config_dir = crate::paths::config_dir().context("No config directory found")?;
         std::fs::create_dir_all(&config_dir)?;
@@ -242,7 +277,8 @@ impl SecurityConfig {
         }
         let content =
             toml::to_string_pretty(&config).context("Failed to serialize security config")?;
-        std::fs::write(&path, content)
+        // Owner-only: the policy file decides what the agent may run.
+        crate::config::write_private(&path, content)
             .with_context(|| format!("Failed to write {}", path.display()))?;
         Ok(())
     }
@@ -547,8 +583,9 @@ impl SecurityEngine {
             return None;
         }
 
-        let args_lower = args.to_lowercase();
-        if !args_lower.contains("sudo") {
+        let views = inspection_views(tool_name, args);
+        let args_lower = views.join("\n").to_lowercase();
+        if !args_lower.contains("sudo") && !invokes_privilege_escalation(&views) {
             return None;
         }
 
@@ -583,18 +620,20 @@ impl SecurityEngine {
     }
 
     /// Check if tool args touch sensitive paths.
+    ///
+    /// Applies to every tool (grep, git, test, browser and MCP tools read
+    /// files too) and to every decoded/deobfuscated view of the arguments,
+    /// so JSON escapes, quoting, `$HOME`, `//` and `/./` do not hide a path.
     fn check_sensitive_paths(&self, tool_name: &str, args: &str) -> Option<SecurityDecision> {
-        let tools_that_access_files = ["fs", "terminal", "edit"];
-        if !tools_that_access_files.contains(&tool_name) {
-            return None;
-        }
-
+        let views = inspection_views(tool_name, args);
         for sensitive in &self.config.sensitive_paths {
             let expanded = shellexpand::tilde(sensitive).to_string();
             let resolved = crate::paths::resolve_user_path(sensitive);
-            if args.contains(&expanded)
-                || args.contains(sensitive)
-                || args.contains(resolved.to_string_lossy().as_ref())
+            let resolved = resolved.to_string_lossy().into_owned();
+            let needles = [sensitive.as_str(), expanded.as_str(), resolved.as_str()];
+            if views
+                .iter()
+                .any(|view| needles.iter().any(|n| !n.is_empty() && view.contains(n)))
             {
                 return Some(SecurityDecision::RequireApproval {
                     reason: format!("Access to sensitive path '{}' requires approval", sensitive),
@@ -606,12 +645,30 @@ impl SecurityEngine {
         None
     }
 
-    /// Assess risk level of a tool call.
+    /// Assess risk level of a tool call: the highest level over every
+    /// decoded/deobfuscated view of the arguments.
     fn assess_risk(&self, tool_name: &str, args: &str) -> RiskLevel {
+        let views = inspection_views(tool_name, args);
+        let mut risk = RiskLevel::None;
+        if is_destructive_command(&views) {
+            return RiskLevel::Critical;
+        }
+        for view in &views {
+            let level = self.assess_risk_one(tool_name, view);
+            if level > risk {
+                risk = level;
+            }
+        }
+        risk
+    }
+
+    fn assess_risk_one(&self, tool_name: &str, args: &str) -> RiskLevel {
         let args_lower = args.to_lowercase();
 
         // Critical: destructive operations
-        let critical_patterns = ["rm -rf", "dd if=", "mkfs", "fdisk", "format"];
+        // (`format` the Windows disk command is a command-word check in
+        // `is_destructive_command`; as a substring it flagged `--format=`.)
+        let critical_patterns = ["rm -rf", "dd if=", "mkfs", "fdisk"];
         for pat in &critical_patterns {
             if args_lower.contains(pat) {
                 return RiskLevel::Critical;
@@ -687,12 +744,179 @@ impl SecurityEngine {
     }
 }
 
+/// Every textual form of a tool call's arguments that the security checks
+/// must look at.
+///
+/// The model sends JSON whose string values may use escapes (`r\u006d`), the
+/// tool runs the normalized CLI form, and a shell undoes quoting (`r''m`,
+/// `s\udo`), `$HOME`, `$IFS`, `//` and `/./`. Checking only the raw string
+/// lets all of those through, so the checks run over:
+/// the raw args, the normalized form the tool executes, every JSON string
+/// value (decoded), and a shell-deobfuscated copy of each.
+pub(crate) fn inspection_views(tool_name: &str, args: &str) -> Vec<String> {
+    let mut base = vec![args.to_string()];
+    let normalized = crate::tools::normalize_tool_args(tool_name, args);
+    if normalized != args {
+        base.push(normalized);
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(args.trim()) {
+        let mut strings = Vec::new();
+        collect_json_strings(&value, &mut strings);
+        if !strings.is_empty() {
+            base.push(strings.join(" "));
+        }
+    }
+    let mut views = base.clone();
+    for view in &base {
+        let clean = deobfuscate_shell(view);
+        if !views.contains(&clean) {
+            views.push(clean);
+        }
+    }
+    views
+}
+
+fn collect_json_strings(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(s) => out.push(s.clone()),
+        serde_json::Value::Array(items) => items.iter().for_each(|v| collect_json_strings(v, out)),
+        serde_json::Value::Object(map) => map.values().for_each(|v| collect_json_strings(v, out)),
+        _ => {}
+    }
+}
+
+/// Undo the shell tricks that hide a word or path from substring checks.
+fn deobfuscate_shell(text: &str) -> String {
+    let home = dirs::home_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let mut out = text
+        .replace("${IFS}", " ")
+        .replace("$IFS", " ")
+        .replace(['\'', '"', '\\', '`'], "");
+    if !home.is_empty() {
+        out = out.replace("${HOME}", &home).replace("$HOME", &home);
+    }
+    // `~/x` → `$HOME/x` only at a word start.
+    if !home.is_empty()
+        && let Ok(re) = regex::Regex::new(r"(^|[\s=:<>(|;&])~/")
+    {
+        out = re.replace_all(&out, format!("${{1}}{home}/")).to_string();
+    }
+    // Redundant path separators.
+    while out.contains("/./") {
+        out = out.replace("/./", "/");
+    }
+    if let Ok(re) = regex::Regex::new(r"/{2,}") {
+        // Keep `scheme://` intact.
+        out = re
+            .replace_all(&out, |caps: &regex::Captures| {
+                let start = caps.get(0).map(|m| m.start()).unwrap_or(0);
+                if start > 0 && out[..start].ends_with(':') {
+                    caps[0].to_string()
+                } else {
+                    "/".to_string()
+                }
+            })
+            .to_string();
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Split a shell-ish string into simple-command word lists on `;`, `&`,
+/// `|`, newlines and subshell parens.
+fn command_segments(text: &str) -> Vec<Vec<String>> {
+    text.split([';', '&', '|', '\n', '(', ')', '{', '}'])
+        .map(|seg| {
+            seg.split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|words| !words.is_empty())
+        .collect()
+}
+
+/// Basename of a command word (`/usr/bin/rm` → `rm`), skipping `env`,
+/// `command`, `exec`, `nohup`, `time` and `VAR=value` prefixes.
+fn command_word(words: &[String]) -> Option<(usize, String)> {
+    for (i, word) in words.iter().enumerate() {
+        if word.contains('=') && !word.starts_with('-') && i + 1 < words.len() {
+            continue;
+        }
+        let base = word.rsplit('/').next().unwrap_or(word).to_ascii_lowercase();
+        if matches!(
+            base.as_str(),
+            "env" | "command" | "exec" | "nohup" | "time" | "nice"
+        ) {
+            continue;
+        }
+        return Some((i, base));
+    }
+    None
+}
+
+/// True when any view runs a privilege-escalation command as a command word.
+fn invokes_privilege_escalation(views: &[String]) -> bool {
+    views.iter().any(|view| {
+        command_segments(view).iter().any(|words| {
+            command_word(words).is_some_and(|(_, cmd)| {
+                matches!(
+                    cmd.as_str(),
+                    "sudo" | "doas" | "su" | "pkexec" | "run0" | "sudoedit"
+                )
+            })
+        })
+    })
+}
+
+/// Recursive deletes (any `rm` flag spelling), `find -delete`, raw disk
+/// writes and filesystem creation, in any view.
+fn is_destructive_command(views: &[String]) -> bool {
+    views.iter().any(|view| {
+        command_segments(view).iter().any(|words| {
+            let Some((at, cmd)) = command_word(words) else {
+                return false;
+            };
+            let rest = &words[at + 1..];
+            match cmd.as_str() {
+                "rm" => rest.iter().any(|w| {
+                    w == "--recursive"
+                        || w == "--no-preserve-root"
+                        || (w.starts_with('-')
+                            && !w.starts_with("--")
+                            && (w.contains('r') || w.contains('R')))
+                }),
+                "find" => rest
+                    .iter()
+                    .any(|w| w == "-delete" || (w == "-exec" && rest.iter().any(|x| x == "rm"))),
+                "dd" => rest.iter().any(|w| w.starts_with("of=")),
+                "shred" | "wipefs" | "fdisk" | "sfdisk" | "parted" | "format" | "diskpart" => true,
+                c if c.starts_with("mkfs") => true,
+                _ => false,
+            }
+        })
+    })
+}
+
 /// Redact common secret patterns from text.
 pub fn redact_secrets(text: &str) -> String {
     let mut result = text.to_string();
 
     // API keys
     let patterns = [
+        // Prefixed provider keys first, so the generic `sk-` rule below
+        // does not leave half a key behind.
+        (r"sk-ant-[A-Za-z0-9_\-]{20,}", "sk-ant-***"),
+        (r"sk-proj-[A-Za-z0-9_\-]{20,}", "sk-proj-***"),
+        (r"sk-[A-Za-z0-9_\-]{32,}", "sk-***"),
+        (r"github_pat_[A-Za-z0-9_]{22,}", "github_pat_***"),
+        (r"gh[pousr]_[A-Za-z0-9]{36,}", "gh*_***"),
+        (r"xox[abposr]-[A-Za-z0-9\-]{10,}", "xox*-***"),
+        (r"AIza[0-9A-Za-z_\-]{35}", "AIza***"),
+        (
+            r"(?i)(authorization:\s*bearer\s+)[A-Za-z0-9._~+/=\-]{16,}",
+            "${1}***",
+        ),
         (r"sk-[a-zA-Z0-9]{48}", "sk-***"),
         (r"ghp_[a-zA-Z0-9]{36}", "ghp_***"),
         (r"gho_[a-zA-Z0-9]{36}", "gho_***"),
@@ -731,6 +955,126 @@ pub fn is_path_allowed(path: &Path, working_dir: Option<&Path>) -> bool {
 mod tests {
     use super::*;
 
+    fn default_engine() -> SecurityEngine {
+        SecurityEngine::new(SecurityConfig::default()).expect("engine")
+    }
+
+    fn is_allow(d: &SecurityDecision) -> bool {
+        matches!(d, SecurityDecision::Allow)
+    }
+
+    #[test]
+    fn test_json_escapes_do_not_bypass_checks() {
+        let engine = default_engine();
+        // `r\u006d -rf ~` decodes to `rm -rf ~` only after JSON parsing.
+        for args in [
+            r#"{"command":"r\u006d -rf ~"}"#,
+            r#"{"command":"\u0073udo id"}"#,
+        ] {
+            let d = engine.check_tool_call_with_mode("terminal", args, false, false);
+            assert!(!is_allow(&d), "{args} must not be allowed: {d:?}");
+        }
+        let d = engine.check_tool_call_with_mode(
+            "fs",
+            r#"{"operation":"read","path":"\/etc\/shadow"}"#,
+            false,
+            true,
+        );
+        assert!(!is_allow(&d), "escaped sensitive path in yolo: {d:?}");
+    }
+
+    #[test]
+    fn test_shell_obfuscated_destructive_commands_need_approval() {
+        let engine = default_engine();
+        for cmd in [
+            "rm -fr ~",
+            "rm -r -f /",
+            "rm --recursive --force ~",
+            "r''m -rf ~",
+            "r\\m -rf ~",
+            "/bin/rm -Rf /srv",
+            "env FOO=1 rm -r /srv",
+            "find ~ -delete",
+            "dd of=/dev/sda if=/dev/zero",
+            "ls; rm -r ~/work",
+        ] {
+            let args = serde_json::json!({ "command": cmd }).to_string();
+            let d = engine.check_tool_call_with_mode("terminal", &args, false, false);
+            assert!(
+                matches!(d, SecurityDecision::RequireApproval { .. }),
+                "{cmd}: {d:?}"
+            );
+        }
+        // Harmless commands stay allowed, and `--format=` is not a disk format.
+        for cmd in [
+            "ls -la",
+            "git log --format=%H -n 1",
+            "rm -f build.log",
+            "echo rm -r",
+        ] {
+            let args = serde_json::json!({ "command": cmd }).to_string();
+            let d = engine.check_tool_call_with_mode("terminal", &args, false, false);
+            // (`rm` in `echo rm -r` is an argument, not a command.)
+            assert!(is_allow(&d), "{cmd}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn test_privilege_escalation_variants_are_denied_when_sudo_disabled() {
+        let mut config = SecurityConfig::default();
+        config.sudo.enabled = false;
+        let engine = SecurityEngine::new(config).expect("engine");
+        for cmd in [
+            "s\"\"udo id",
+            "doas id",
+            "su -c id",
+            "pkexec id",
+            "/usr/bin/sudo -i",
+        ] {
+            let args = serde_json::json!({ "command": cmd }).to_string();
+            let d = engine.check_tool_call_with_mode("terminal", &args, true, true);
+            assert!(matches!(d, SecurityDecision::Deny { .. }), "{cmd}: {d:?}");
+        }
+        // `pseudo` / `sushi` are not privilege escalation.
+        let args = serde_json::json!({ "command": "echo sushi" }).to_string();
+        assert!(is_allow(
+            &engine.check_tool_call_with_mode("terminal", &args, false, false)
+        ));
+    }
+
+    #[test]
+    fn test_sensitive_paths_checked_for_every_tool_and_spelling() {
+        let engine = default_engine();
+        let cases = [
+            ("grep", serde_json::json!({"pattern": ".", "path": "~/.ssh"}).to_string()),
+            (
+                "git",
+                serde_json::json!({"command": "diff", "args": "--no-index /dev/null ~/.ssh/id_rsa"})
+                    .to_string(),
+            ),
+            ("terminal", serde_json::json!({"command": "cat /etc//shadow"}).to_string()),
+            ("terminal", serde_json::json!({"command": "cat /etc/./shadow"}).to_string()),
+            ("terminal", serde_json::json!({"command": "cat $HOME/.ssh/id_rsa"}).to_string()),
+            ("terminal", serde_json::json!({"command": "cat ${HOME}/.gnupg/x"}).to_string()),
+        ];
+        for (tool, args) in cases {
+            // yolo on: sensitive paths are never bypassed.
+            let d = engine.check_tool_call_with_mode(tool, &args, true, true);
+            assert!(
+                matches!(d, SecurityDecision::RequireApproval { .. }),
+                "{tool} {args}: {d:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_deobfuscate_keeps_urls() {
+        assert_eq!(
+            deobfuscate_shell("curl https://example.com//a/./b"),
+            "curl https://example.com/a/b"
+        );
+    }
+
     #[test]
     fn test_security_config_default() {
         let config = SecurityConfig::default();
@@ -754,6 +1098,25 @@ mod tests {
         assert!(!redacted.contains("sk-abc123"));
         assert!(!redacted.contains("ghp_token123"));
         assert!(redacted.contains("API_KEY=***") || redacted.contains("=***"));
+    }
+
+    #[test]
+    fn test_redact_modern_key_formats() {
+        let keys = [
+            format!("sk-proj-{}", "A1b2_C3d4-".repeat(5)),
+            format!("sk-ant-api03-{}", "x".repeat(40)),
+            format!("github_pat_{}", "1".repeat(40)),
+            format!("ghs_{}", "a".repeat(36)),
+            format!("xoxb-{}", "123-456-abc".repeat(2)),
+            format!("AIza{}", "z".repeat(35)),
+        ];
+        for key in &keys {
+            let out = redact_secrets(&format!("key={key} done"));
+            assert!(!out.contains(key.as_str()), "{key} leaked: {out}");
+        }
+        let out = redact_secrets("Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345");
+        assert!(!out.contains("abcdefghijklmnop"), "{out}");
+        assert_eq!(redact_secrets("plain text"), "plain text");
     }
 
     #[test]

@@ -534,9 +534,59 @@ fn real_metadata(path: &Path) -> Option<std::fs::Metadata> {
     }
 }
 
+/// Append one timestamped line to an owner-only (0600 on Unix) log file,
+/// creating it and its directory if needed. Secrets that
+/// [`crate::security::redact_secrets`] recognises are masked first: the debug
+/// log captures provider error bodies and tool output. Best effort; errors
+/// are ignored.
+pub fn append_private_log(path: &Path, msg: &str) {
+    use std::io::Write;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if let Ok(mut f) = options.open(path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Tighten logs created 0644 by older versions.
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        let line = crate::security::redact_secrets(msg);
+        let _ = writeln!(f, "[{}] {}", chrono::Utc::now().to_rfc3339(), line);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn append_private_log_is_owner_only_and_redacted() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("openshield-log-{}", uuid::Uuid::new_v4().simple()));
+        let path = dir.join("nested").join("openshield.log");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "old line\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let key = format!("sk-proj-{}", "k".repeat(40));
+        append_private_log(&path, &format!("provider said: bad key {key}"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("old line\n"));
+        assert!(text.contains("provider said"));
+        assert!(!text.contains(&key));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn no_env(_: &str) -> Option<String> {
         None

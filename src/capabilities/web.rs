@@ -278,6 +278,7 @@ fn browser_navigate(url: &str) -> Result<String> {
     if url.is_empty() {
         return Err(anyhow::anyhow!("Usage: browser --navigate <url>"));
     }
+    check_navigate_url(url)?;
     let mut guard = get_cdp_session()?;
     let s = guard
         .as_mut()
@@ -309,6 +310,9 @@ fn browser_navigate(url: &str) -> Result<String> {
 }
 
 fn browser_snapshot(url_or_empty: &str) -> Result<String> {
+    if !url_or_empty.is_empty() {
+        check_navigate_url(url_or_empty)?;
+    }
     let mut guard = get_cdp_session()?;
     let s = guard
         .as_mut()
@@ -460,12 +464,102 @@ fn http_client() -> &'static reqwest::blocking::Client {
                 );
                 headers
             })
+            // Re-check every redirect hop: a public URL must not bounce the
+            // fetch to the cloud metadata service or a file.
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 10 {
+                    attempt.error("too many redirects")
+                } else if let Err(e) = check_fetch_url(attempt.url().as_str()) {
+                    attempt.error(e.to_string())
+                } else {
+                    attempt.follow()
+                }
+            }))
             .build()
             .expect("Failed to build HTTP client")
     })
 }
 
+/// Whether an address must never be fetched by an agent tool: link-local
+/// (incl. the 169.254.169.254 / fd00:ec2::254 cloud metadata services),
+/// unspecified, multicast and broadcast. Loopback and private LAN addresses
+/// stay reachable on purpose (local dev servers); the terminal tool can
+/// reach them anyway.
+pub(crate) fn blocked_fetch_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                // 100.100.100.200: Alibaba Cloud metadata.
+                || v4.octets() == [100, 100, 100, 200]
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return blocked_fetch_ip(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xffc0) == 0xfe80
+                // fd00:ec2::254: AWS IMDS over IPv6.
+                || v6 == std::net::Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)
+        }
+    }
+}
+
+/// Refuse a URL an agent tool must not fetch: any scheme but http/https,
+/// and hosts that are or resolve to a [`blocked_fetch_ip`].
+pub(crate) fn check_fetch_url(raw: &str) -> Result<()> {
+    let url = reqwest::Url::parse(raw.trim()).with_context(|| format!("invalid URL: {raw}"))?;
+    match url.scheme() {
+        "http" | "https" => {}
+        other => anyhow::bail!("refusing to fetch {other}: URLs (only http and https)"),
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("URL has no host: {raw}"))?;
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let lower = bare.to_ascii_lowercase();
+    if lower == "metadata.google.internal" || lower == "metadata" {
+        anyhow::bail!("refusing to fetch the cloud metadata service ({host})");
+    }
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        if blocked_fetch_ip(ip) {
+            anyhow::bail!("refusing to fetch {ip}: link-local / metadata / non-routable address");
+        }
+        return Ok(());
+    }
+    use std::net::ToSocketAddrs;
+    let port = url.port_or_known_default().unwrap_or(80);
+    if let Ok(addrs) = (bare, port).to_socket_addrs() {
+        for addr in addrs {
+            if blocked_fetch_ip(addr.ip()) {
+                anyhow::bail!(
+                    "refusing to fetch {host}: it resolves to {} (link-local / metadata / non-routable)",
+                    addr.ip()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Browser navigation targets: http/https (checked like [`check_fetch_url`])
+/// and `about:blank`. `file:`, `chrome:`, `devtools:`, `view-source:`,
+/// `data:` and `javascript:` would read local files or drive the browser.
+pub(crate) fn check_navigate_url(raw: &str) -> Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return Ok(());
+    }
+    check_fetch_url(trimmed)
+}
+
 fn fetch_text(url: &str) -> Result<String> {
+    check_fetch_url(url)?;
     let resp = http_client()
         .get(url)
         .send()
@@ -487,4 +581,50 @@ fn strip_html_tags(html: &str) -> String {
         }
     }
     result.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod url_guard_tests {
+    use super::*;
+
+    #[test]
+    fn metadata_and_local_files_are_refused() {
+        for url in [
+            "http://169.254.169.254/latest/meta-data/iam/security-credentials/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://0.0.0.0:8080/",
+            "file:///etc/passwd",
+            "ftp://example.com/x",
+            "gopher://127.0.0.1:6379/_",
+            "not a url",
+        ] {
+            assert!(check_fetch_url(url).is_err(), "{url} must be refused");
+        }
+        for url in [
+            "file:///home/u/.ssh/id_rsa",
+            "chrome://settings",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "view-source:http://x.test",
+        ] {
+            assert!(check_navigate_url(url).is_err(), "{url} must be refused");
+        }
+    }
+
+    #[test]
+    fn public_and_local_dev_urls_are_allowed() {
+        for url in [
+            "https://93.184.215.14/",
+            "http://127.0.0.1:3000/",
+            "http://[::1]:8080/",
+            "http://192.168.1.10/",
+        ] {
+            assert!(check_fetch_url(url).is_ok(), "{url} must be allowed");
+        }
+        assert!(check_navigate_url("about:blank").is_ok());
+        assert!(check_navigate_url("http://localhost:5173/").is_ok());
+    }
 }

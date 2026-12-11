@@ -894,7 +894,7 @@ async fn main() -> anyhow::Result<()> {
                         let embedded_tools = parse_embedded_tools_cli(&full_response);
                         if !embedded_tools.is_empty() {
                             let security = match security::SecurityEngine::new(
-                                security::SecurityConfig::load().unwrap_or_default(),
+                                security::SecurityConfig::load_or_default_logged(),
                             ) {
                                 Ok(s) => s,
                                 Err(e) => {
@@ -1779,17 +1779,7 @@ pub fn debug_log(msg: &str) {
     let path = crate::paths::data_dir()
         .unwrap_or_else(|| std::path::PathBuf::from(".").join("openshield"))
         .join("openshield.log");
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        use std::io::Write;
-        let _ = writeln!(f, "[{}] {}", chrono::Utc::now().to_rfc3339(), msg);
-    }
+    crate::paths::append_private_log(&path, msg);
 }
 
 fn gateway_channels_hint(config: &Config) -> bool {

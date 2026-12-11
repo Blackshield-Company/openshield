@@ -597,8 +597,32 @@ pub fn looks_like_sqlite(path: &Path) -> bool {
     false
 }
 
-/// Default output path for a share pack.
+/// A session id reduced to `[A-Za-z0-9_-]` (max 64 chars) for use in a
+/// file name. Session ids come from clients, so `/`, `\\`, `..`, `:` and
+/// anything else that could leave the sessions directory is replaced.
+pub fn file_safe_session_id(session_id: &str) -> String {
+    let safe: String = session_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if safe.is_empty() {
+        "session".to_string()
+    } else {
+        safe
+    }
+}
+
+/// Default output path for a share pack, always directly inside
+/// [`sessions_dir`].
 pub fn default_export_path(session_id: &str, redacted: bool) -> PathBuf {
+    let session_id = file_safe_session_id(session_id);
     let stamp = Utc::now().format("%Y%m%d_%H%M%S");
     let name = if redacted {
         format!("openshield_session_{session_id}_{stamp}_redacted.json")
@@ -641,5 +665,31 @@ fn count_secrets(value: &serde_json::Value) -> usize {
             .map(|(_, v)| count_secrets(v))
             .sum(),
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn export_path_stays_in_sessions_dir_for_hostile_ids() {
+        for id in [
+            "x/../../../../tmp/pwn",
+            "..\\..\\windows",
+            "../",
+            "a:b",
+            "",
+            "ok-id_1",
+        ] {
+            let path = default_export_path(id, true);
+            assert_eq!(path.parent(), Some(sessions_dir().as_path()), "{id:?}");
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            assert!(!name.contains(".."), "{id:?} -> {name}");
+            assert!(!name.contains('/') && !name.contains('\\'), "{name}");
+        }
+        assert_eq!(file_safe_session_id("ok-id_1"), "ok-id_1");
+        assert_eq!(file_safe_session_id("../x"), "___x");
+        assert_eq!(file_safe_session_id(&"a".repeat(200)).len(), 64);
     }
 }

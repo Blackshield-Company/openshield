@@ -216,8 +216,10 @@ pub(crate) async fn run_harness_turn(
     let result = async {
         let memory = crate::memory::MemoryStore::new(&config.memory_db_path)?;
         let history = super::handlers::session_history_messages(&memory, &session_id, 40);
+        // A broken security.toml fails the turn instead of silently
+        // running with the default rules.
         let security = crate::security::SecurityEngine::new(
-            crate::security::SecurityConfig::load().unwrap_or_default(),
+            crate::security::SecurityConfig::load_effective()?,
         )?;
         let harness_config = crate::harness::HarnessConfig {
             primary_model: model,
@@ -291,13 +293,52 @@ enum ServerMessage {
 }
 
 /// GET /ws/v1/chat — upgrade to WebSocket for streaming chat.
-pub async fn ws_chat(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_chat_ws(socket, state))
+pub async fn ws_chat(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+) -> impl IntoResponse {
+    let auth = super::auth::SocketAuth::from_parts(state.auth.as_ref(), &headers, &uri);
+    ws.on_upgrade(move |socket| handle_chat_ws(socket, state, auth))
 }
 
 /// GET /ws/v1/agent — upgrade to WebSocket for streaming agent tasks.
-pub async fn ws_agent(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_agent_ws(socket, state))
+pub async fn ws_agent(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+) -> impl IntoResponse {
+    let auth = super::auth::SocketAuth::from_parts(state.auth.as_ref(), &headers, &uri);
+    ws.on_upgrade(move |socket| handle_agent_ws(socket, state, auth))
+}
+
+/// Error text sent before closing a socket whose credential expired.
+const SOCKET_AUTH_EXPIRED: &str = "unauthorized: token expired or revoked; reconnect";
+
+/// Pre-dispatch checks shared by both sockets. `Err` carries the error to
+/// send; `close` says whether to drop the connection afterwards.
+fn screen_frame(
+    state: &AppState,
+    auth: &super::auth::SocketAuth,
+    msg: &ClientMessage,
+) -> Result<(), (String, bool)> {
+    if !auth.still_valid(state.auth.as_ref()) {
+        return Err((SOCKET_AUTH_EXPIRED.to_string(), true));
+    }
+    match msg {
+        ClientMessage::Chat {
+            session: Some(id), ..
+        } if !super::valid_session_id(id) => Err((
+            "invalid session: use 1-128 characters from A-Z a-z 0-9 _ - . :".to_string(),
+            false,
+        )),
+        ClientMessage::Agent { yolo: true, .. } if !auth.master => {
+            Err(("forbidden: yolo needs the master token".to_string(), false))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn build_provider(
@@ -317,7 +358,7 @@ fn build_provider(
     Some((provider, name.clone()))
 }
 
-async fn handle_chat_ws(mut socket: WebSocket, state: AppState) {
+async fn handle_chat_ws(mut socket: WebSocket, state: AppState, auth: super::auth::SocketAuth) {
     // M3: connected-client count decides whether the High/Critical human
     // gate engages, and approval_req / approval_res events are forwarded to
     // every chat client (GUI dispatches by session + id).
@@ -349,6 +390,18 @@ async fn handle_chat_ws(mut socket: WebSocket, state: AppState) {
                         continue;
                     }
                 };
+
+                if let Err((message, close)) = screen_frame(&state, &auth, &client_msg) {
+                    let _ = send_json(
+                        &mut socket,
+                        &WsEvent::new("error", "", json!({ "message": message })),
+                    )
+                    .await;
+                    if close {
+                        break 'conn;
+                    }
+                    continue;
+                }
 
                 match client_msg {
                     ClientMessage::Ping => {
@@ -470,7 +523,7 @@ async fn handle_chat_ws(mut socket: WebSocket, state: AppState) {
     state.approvals.client_disconnected();
 }
 
-async fn handle_agent_ws(mut socket: WebSocket, state: AppState) {
+async fn handle_agent_ws(mut socket: WebSocket, state: AppState, auth: super::auth::SocketAuth) {
     while let Some(Ok(msg)) = socket.recv().await {
         let text = match msg {
             Message::Text(t) => t,
@@ -492,6 +545,14 @@ async fn handle_agent_ws(mut socket: WebSocket, state: AppState) {
             }
         };
 
+        if let Err((message, close)) = screen_frame(&state, &auth, &client_msg) {
+            let _ = send_json(&mut socket, &ServerMessage::Error { message }).await;
+            if close {
+                break;
+            }
+            continue;
+        }
+
         match client_msg {
             ClientMessage::Ping => {
                 let _ = send_json(&mut socket, &ServerMessage::Pong).await;
@@ -501,6 +562,7 @@ async fn handle_agent_ws(mut socket: WebSocket, state: AppState) {
                 yolo,
                 max_turns,
             } => {
+                let max_turns = max_turns.clamp(1, super::MAX_AGENT_TURNS);
                 let config = match state.reload_config() {
                     Ok(c) => c,
                     Err(e) => {
@@ -545,9 +607,9 @@ async fn handle_agent_ws(mut socket: WebSocket, state: AppState) {
                 };
 
                 let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
-                let security = match crate::security::SecurityEngine::new(
-                    crate::security::SecurityConfig::load().unwrap_or_default(),
-                ) {
+                let security = match crate::security::SecurityConfig::load_effective()
+                    .and_then(crate::security::SecurityEngine::new)
+                {
                     Ok(s) => s,
                     Err(e) => {
                         let _ = send_json(

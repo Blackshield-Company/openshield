@@ -232,7 +232,7 @@ impl HarnessEngine {
         );
 
         let security_engine =
-            SecurityEngine::new(crate::security::SecurityConfig::load().unwrap_or_default())?;
+            SecurityEngine::new(crate::security::SecurityConfig::load_or_default_logged())?;
 
         Self::new_with_security(harness_config, app_config, memory, security_engine)
     }
@@ -317,7 +317,7 @@ impl HarnessEngine {
             memory,
             session_id,
             initial_messages,
-            SecurityEngine::new(crate::security::SecurityConfig::load().unwrap_or_default())?,
+            SecurityEngine::new(crate::security::SecurityConfig::load_or_default_logged())?,
         )
     }
 
@@ -1294,11 +1294,23 @@ impl HarnessEngine {
                     self.security_engine
                         .record_session_approval(tool_name, args);
                 } else if self.config.require_tool_approval {
+                    self.audit_and_persist(
+                        tool_name,
+                        args,
+                        false,
+                        risk_level.clone(),
+                        &format!("{} (no approver attached: not run)", reason),
+                    );
                     return Ok(ToolExecutionResult {
                         tool_call_id: tool_call.id.clone(),
                         tool_name: tool_name.clone(),
                         args: args.clone(),
-                        result: format!("Approval required: {} (risk: {:?})", reason, risk_level),
+                        result: format!(
+                            "Approval required: {} (risk: {:?}). The call was not run; \
+                             ask the user to run it themselves or approve it from a client \
+                             with an approval prompt.",
+                            reason, risk_level
+                        ),
                         success: false,
                         execution_time_ms: start.elapsed().as_millis() as u64,
                     });
@@ -1668,12 +1680,12 @@ mod tests {
     async fn test_approval_gate_approve_resumes_execution() {
         let mut engine = gate_test_engine();
         // An approving gate lets the held call proceed: the tool actually
-        // executes ("format" trips the Critical pattern; `echo` is harmless).
+        // executes ("mkfs" trips the Critical pattern; `echo` is harmless).
         let gate: ApprovalGate = std::sync::Arc::new(|_req| Box::pin(async { true }));
         engine.set_approval_gate(Some(gate));
 
         let result = engine
-            .execute_tool_call(&critical_tool_call("echo format ok"))
+            .execute_tool_call(&critical_tool_call("echo mkfs ok"))
             .await
             .expect("tool call result");
         assert!(

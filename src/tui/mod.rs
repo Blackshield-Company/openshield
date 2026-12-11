@@ -516,7 +516,7 @@ impl App {
         };
 
         let security_engine = crate::security::SecurityEngine::new(
-            crate::security::SecurityConfig::load().unwrap_or_default(),
+            crate::security::SecurityConfig::load_or_default_logged(),
         )?;
 
         // Resolve the mascot sprite from config. "none" disables it;
@@ -5163,7 +5163,13 @@ async fn stream_model_response_task(
             let harness_config = crate::harness::HarnessConfig {
                 primary_model: model_for_blocking,
                 max_tool_loops: 10,
-                require_tool_approval: false,
+                // The TUI attaches no approval gate to the harness, so a
+                // RequireApproval decision (Critical risk, sudo, sensitive
+                // paths, sandbox escapes) must be refused here rather than
+                // executed unprompted. Yolo mode already turns everything
+                // except sudo/sensitive paths into Allow, which keeps
+                // those two "never bypassed" as documented.
+                require_tool_approval: true,
                 multi_model_enabled: false,
                 memory_context_limit: 5,
                 skills_enabled: true,
@@ -5306,7 +5312,7 @@ async fn stream_model_response_task_legacy(
 
     // Create security engine for this task
     let security_engine = match crate::security::SecurityEngine::new(
-        crate::security::SecurityConfig::load().unwrap_or_default(),
+        crate::security::SecurityConfig::load_or_default_logged(),
     ) {
         Ok(engine) => engine,
         Err(e) => {

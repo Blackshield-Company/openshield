@@ -140,7 +140,7 @@ impl Agent {
         );
 
         let security_engine = crate::security::SecurityEngine::new(
-            crate::security::SecurityConfig::load().unwrap_or_default(),
+            crate::security::SecurityConfig::load_or_default_logged(),
         )?;
 
         memory.create_session(&session_id, model_name, "agentic")?;

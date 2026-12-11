@@ -12,7 +12,17 @@ jobs:
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
+      # Run the checker from the base branch, so a PR cannot edit the script
+      # that judges it.
+      - name: Check out the base branch's checker
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .base
+          sparse-checkout: scripts
       - name: Check PR commit emails
-        run: bash scripts/check-noreply.sh "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
-      - name: Test the check
+        env:
+          RANGE: ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}
+        run: bash .base/scripts/check-noreply.sh "$RANGE"
+      - name: Test the check (PR version)
         run: bash scripts/test-check-noreply.sh

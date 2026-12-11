@@ -52,16 +52,17 @@ fn error(status: StatusCode, message: impl Into<String>) -> ApiErr {
 }
 
 fn require_master(state: &AppState, headers: &HeaderMap) -> Result<(), ApiErr> {
-    if let Some(auth) = &state.auth {
-        let presented = super::auth::bearer_from_headers(headers).unwrap_or("");
-        if !auth.is_master(presented) {
-            return Err(error(
-                StatusCode::FORBIDDEN,
-                "forbidden: master token required",
-            ));
-        }
+    match super::auth::check_master(state.auth.as_ref(), headers) {
+        Ok(()) => Ok(()),
+        Err(super::auth::MasterDenied::NoAuthState) => Err(error(
+            StatusCode::UNAUTHORIZED,
+            super::auth::MISSING_AUTH_STATE_ERROR,
+        )),
+        Err(super::auth::MasterDenied::NotMaster) => Err(error(
+            StatusCode::FORBIDDEN,
+            "forbidden: master token required",
+        )),
     }
-    Ok(())
 }
 
 fn load(state: &AppState) -> Result<Config, ApiErr> {

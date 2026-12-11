@@ -60,7 +60,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: shellcheck install.sh
+      - run: shellcheck install.sh tests/shell/*.sh
+      - name: install.sh checksum tests
+        run: bash tests/shell/install_checksum_test.sh
       - name: install.sh dry run
         run: DRY_RUN=1 bash install.sh
 

@@ -1239,7 +1239,7 @@ Use `/help` for the full slash command list.
 
         // Security gate — apply security checks before executing any tool
         let security = match crate::security::SecurityEngine::new(
-            crate::security::SecurityConfig::load().unwrap_or_default(),
+            crate::security::SecurityConfig::load_or_default_logged(),
         ) {
             Ok(s) => s,
             Err(e) => {

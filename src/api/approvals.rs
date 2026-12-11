@@ -100,8 +100,10 @@ pub struct ApprovalsState {
     /// Number of connected human surfaces (`/ws/v1/chat` clients and the
     /// channel supervisor). The human gate only engages when this is non-zero.
     ws_clients: AtomicUsize,
-    /// Tools blessed by an `approve_always` decision.
-    approved_always: Mutex<HashSet<String>>,
+    /// `(session, tool)` pairs blessed by an `approve_always` decision. An
+    /// "always" covers that tool in that session only, never every session
+    /// on the server.
+    approved_always: Mutex<HashSet<(String, String)>>,
     /// Approval window before the request defaults to deny.
     timeout: Duration,
     /// When set, every resolved decision (human or timeout) is written to
@@ -170,11 +172,11 @@ impl ApprovalsState {
         self.ws_clients.load(Ordering::SeqCst)
     }
 
-    fn is_approved_always(&self, tool: &str) -> bool {
+    fn is_approved_always(&self, session: &str, tool: &str) -> bool {
         self.approved_always
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(tool)
+            .contains(&(session.to_string(), tool.to_string()))
     }
 
     /// Snapshot of all pending requests, newest first.
@@ -228,7 +230,7 @@ impl ApprovalsState {
         tracing::info!(
             "approval requested: {} '{}' (risk {}) — awaiting human decision ({}s)",
             req.tool_name,
-            req.args,
+            log_safe_args(&req.args),
             risk,
             self.timeout.as_secs()
         );
@@ -279,7 +281,7 @@ impl ApprovalsState {
             self.approved_always
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(req.tool_name.clone());
+                .insert((session.clone(), req.tool_name.clone()));
         }
 
         let decision_str = decision.as_str();
@@ -322,10 +324,11 @@ impl Default for ApprovalsState {
 ///
 /// Engagement rules (design doc §3.1/§4):
 /// - Only High/Critical risk requests reach the human.
-/// - Only when at least one human surface is connected (`/ws/v1/chat` or a
-///   running channel supervisor) — otherwise the engine's existing behavior
-///   applies unchanged (no weakening, no new blocking surfaces).
-/// - `approve_always` decisions short-circuit per tool.
+/// - The gate is only installed for turns started by a human surface. If no
+///   surface (`/ws/v1/chat` client or channel supervisor) is connected when
+///   a High/Critical call arrives — the user closed the app mid-turn — the
+///   call is denied: nobody is there to approve it.
+/// - `approve_always` decisions short-circuit per (session, tool).
 pub fn make_gate(approvals: Arc<ApprovalsState>, session: String) -> ApprovalGate {
     Arc::new(move |req| {
         let approvals = approvals.clone();
@@ -336,14 +339,30 @@ pub fn make_gate(approvals: Arc<ApprovalsState>, session: String) -> ApprovalGat
                 return true;
             }
             if approvals.connected_count() == 0 {
-                return true;
+                tracing::warn!(
+                    "denied {} (risk {:?}): no approval client is connected",
+                    req.tool_name,
+                    req.risk
+                );
+                return false;
             }
-            if approvals.is_approved_always(&req.tool_name) {
+            if approvals.is_approved_always(&session, &req.tool_name) {
                 return true;
             }
             approvals.request(session, req).await
         })
     })
+}
+
+/// Tool arguments for a log line: secrets redacted, at most 200 characters.
+fn log_safe_args(args: &str) -> String {
+    let redacted = crate::security::redact_secrets(args);
+    if redacted.chars().count() > 200 {
+        let head: String = redacted.chars().take(200).collect();
+        format!("{head}…")
+    } else {
+        redacted
+    }
 }
 
 /// Request body for POST /api/v1/approvals/:id.
@@ -481,7 +500,8 @@ mod tests {
     #[tokio::test]
     async fn test_gate_passthrough_without_ws_clients_or_lower_risk() {
         let state = Arc::new(ApprovalsState::with_timeout(Duration::from_secs(5)));
-        // No WS clients connected → gate never blocks.
+        // No approval client connected (closed mid-turn) → deny, never
+        // auto-approve.
         let gate = make_gate(state.clone(), "sess-3".to_string());
         let allowed = gate(ApprovalRequest {
             tool_name: "terminal".to_string(),
@@ -490,7 +510,8 @@ mod tests {
             reason: "Critical".to_string(),
         })
         .await;
-        assert!(allowed, "no WS client — existing behavior unchanged");
+        assert!(!allowed, "no approval client must deny, not fail open");
+        assert!(state.pending_list().is_empty());
 
         // Medium risk → auto-passthrough even with clients connected.
         state.client_connected();
@@ -543,6 +564,37 @@ mod tests {
         .await;
         assert!(allowed);
         assert!(state.pending_list().is_empty());
+
+        // Another session is NOT covered by sess-4's "always".
+        let other = make_gate(state.clone(), "sess-5".to_string());
+        let other_call = tokio::spawn(async move {
+            other(ApprovalRequest {
+                tool_name: "terminal".to_string(),
+                args: "curl http://example.com/3".to_string(),
+                risk: crate::security::RiskLevel::High,
+                reason: "High".to_string(),
+            })
+            .await
+        });
+        for _ in 0..50 {
+            if !state.pending_list().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let pending = state.pending_list();
+        assert_eq!(pending.len(), 1, "other session must ask again");
+        assert_eq!(pending[0].session, "sess-5");
+        assert!(state.resolve(&pending[0].id, ApprovalDecision::Reject));
+        assert!(!other_call.await.unwrap());
+    }
+
+    #[test]
+    fn test_log_safe_args_redacts_and_truncates() {
+        let key = format!("sk-{}", "a".repeat(48));
+        let line = log_safe_args(&format!("curl -H 'Authorization: {key}'"));
+        assert!(!line.contains(&key), "{line}");
+        assert!(log_safe_args(&"x".repeat(1000)).chars().count() <= 201);
     }
 
     #[tokio::test]

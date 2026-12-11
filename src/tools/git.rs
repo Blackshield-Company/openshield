@@ -48,7 +48,34 @@ fn split_git_args(input: &str) -> std::result::Result<Vec<String>, String> {
     if started {
         args.push(current);
     }
+    if let Some(bad) = args.iter().find(|a| is_unsafe_git_option(a)) {
+        return Err(format!(
+            "The git option '{bad}' is not allowed here (it writes files, reads outside the \
+             repository or runs programs); use terminal if you really need it."
+        ));
+    }
     Ok(args)
+}
+
+/// Options of `git diff`/`git log` that turn a read-only query into a file
+/// write (`--output`), a read outside the repo (`--no-index`), or program
+/// execution (`--ext-diff`, `--textconv`, `-c`, `--exec-path`,
+/// `--upload-pack`, `--config-env`).
+fn is_unsafe_git_option(arg: &str) -> bool {
+    let name = arg.split('=').next().unwrap_or(arg);
+    matches!(
+        name,
+        "--output"
+            | "-o"
+            | "--no-index"
+            | "--ext-diff"
+            | "--textconv"
+            | "--exec-path"
+            | "--upload-pack"
+            | "--receive-pack"
+            | "--config-env"
+            | "-c"
+    ) || (name.starts_with("--output") && name.len() > "--output".len())
 }
 
 impl Tool for GitTool {
@@ -316,6 +343,25 @@ impl GitTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsafe_git_options_are_refused() {
+        for args in [
+            "--output=/home/u/.bashrc",
+            "--output /tmp/x",
+            "--no-index /dev/null /home/u/.ssh/id_rsa",
+            "--ext-diff HEAD",
+            "--textconv HEAD",
+            "-c core.pager=sh HEAD",
+        ] {
+            assert!(split_git_args(args).is_err(), "{args} must be refused");
+        }
+        assert_eq!(
+            split_git_args("--stat HEAD~1 -- src").unwrap(),
+            ["--stat", "HEAD~1", "--", "src"]
+        );
+        assert!(split_git_args("--format=%H -n 3").is_ok());
+    }
     use std::fs;
     use std::process::Command;
 
