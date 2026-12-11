@@ -1727,6 +1727,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn write_private_is_owner_only_even_for_existing_files() {
         use std::os::unix::fs::PermissionsExt;

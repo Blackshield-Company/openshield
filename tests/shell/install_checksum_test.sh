@@ -24,7 +24,7 @@ printf 'binary' > "${work}/a.tar.gz"
 good="$(if command -v sha256sum > /dev/null 2>&1; then sha256sum "${work}/a.tar.gz"; else shasum -a 256 "${work}/a.tar.gz"; fi | awk '{print $1}')"
 
 # Stub download: copies a prepared checksum file, or fails when absent.
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329
 download() { [ -f "${work}/published.sha256" ] && cp "${work}/published.sha256" "$2"; }
 
 rm -f "${work}/published.sha256"
@@ -42,7 +42,7 @@ printf '%s  a.tar.gz\n' "$good" > "${work}/published.sha256"
 verify_checksum "https://x/a.tar.gz.sha256" "${work}/a.tar.gz" > /dev/null 2>&1
 check "matching checksum passes" 0 $?
 
-# shellcheck disable=SC2317
+# shellcheck disable=SC2317,SC2329
 sha256_of() { echo ""; }
 verify_checksum "https://x/a.tar.gz.sha256" "${work}/a.tar.gz" > /dev/null 2>&1
 check "no sha256 tool fails closed" 1 $?
