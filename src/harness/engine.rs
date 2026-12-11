@@ -232,7 +232,7 @@ impl HarnessEngine {
         );
 
         let security_engine =
-            SecurityEngine::new(crate::security::SecurityConfig::load().unwrap_or_default())?;
+            SecurityEngine::new(crate::security::SecurityConfig::load_or_default_logged())?;
 
         Self::new_with_security(harness_config, app_config, memory, security_engine)
     }
@@ -317,7 +317,7 @@ impl HarnessEngine {
             memory,
             session_id,
             initial_messages,
-            SecurityEngine::new(crate::security::SecurityConfig::load().unwrap_or_default())?,
+            SecurityEngine::new(crate::security::SecurityConfig::load_or_default_logged())?,
         )
     }
 

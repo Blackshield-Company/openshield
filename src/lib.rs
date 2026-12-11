@@ -66,17 +66,7 @@ pub fn debug_log(msg: &str) {
     let path = crate::paths::data_dir()
         .unwrap_or_else(|| std::path::PathBuf::from(".").join("openshield"))
         .join("openshield.log");
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        use std::io::Write;
-        let _ = writeln!(f, "[{}] {}", chrono::Utc::now().to_rfc3339(), msg);
-    }
+    crate::paths::append_private_log(&path, msg);
 }
 
 /// File name of the bearer token used by [`serve_in_process`], inside the

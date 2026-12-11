@@ -230,6 +230,41 @@ impl SecurityConfig {
         Ok(config)
     }
 
+    /// Load `security.toml` for a server path that must not silently lose
+    /// the user's rules.
+    ///
+    /// No config directory (embedded hosts) gives the defaults. A file that
+    /// exists but cannot be read or parsed is an error, so the caller can
+    /// refuse the request instead of running with weaker default rules.
+    pub fn load_effective() -> Result<Self> {
+        if crate::paths::config_dir().is_none() {
+            return Ok(Self::default());
+        }
+        Self::load()
+    }
+
+    /// For front ends that cannot refuse to start (TUI, CLI, channels): like
+    /// [`SecurityConfig::load_effective`], but a broken `security.toml` is
+    /// logged as an error (and printed once) before falling back to the
+    /// defaults, instead of being swallowed.
+    pub fn load_or_default_logged() -> Self {
+        match Self::load_effective() {
+            Ok(config) => config,
+            Err(e) => {
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                tracing::error!("security.toml could not be loaded, using defaults: {e:#}");
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!(
+                        "⚠ security.toml could not be loaded ({e:#}); your custom security \
+                         rules are NOT in effect until it is fixed"
+                    );
+                }
+                Self::default()
+            }
+        }
+    }
+
     pub fn save(&self) -> Result<()> {
         let config_dir = crate::paths::config_dir().context("No config directory found")?;
         std::fs::create_dir_all(&config_dir)?;
@@ -242,7 +277,8 @@ impl SecurityConfig {
         }
         let content =
             toml::to_string_pretty(&config).context("Failed to serialize security config")?;
-        std::fs::write(&path, content)
+        // Owner-only: the policy file decides what the agent may run.
+        crate::config::write_private(&path, content)
             .with_context(|| format!("Failed to write {}", path.display()))?;
         Ok(())
     }
@@ -868,6 +904,19 @@ pub fn redact_secrets(text: &str) -> String {
 
     // API keys
     let patterns = [
+        // Prefixed provider keys first, so the generic `sk-` rule below
+        // does not leave half a key behind.
+        (r"sk-ant-[A-Za-z0-9_\-]{20,}", "sk-ant-***"),
+        (r"sk-proj-[A-Za-z0-9_\-]{20,}", "sk-proj-***"),
+        (r"sk-[A-Za-z0-9_\-]{32,}", "sk-***"),
+        (r"github_pat_[A-Za-z0-9_]{22,}", "github_pat_***"),
+        (r"gh[pousr]_[A-Za-z0-9]{36,}", "gh*_***"),
+        (r"xox[abposr]-[A-Za-z0-9\-]{10,}", "xox*-***"),
+        (r"AIza[0-9A-Za-z_\-]{35}", "AIza***"),
+        (
+            r"(?i)(authorization:\s*bearer\s+)[A-Za-z0-9._~+/=\-]{16,}",
+            "${1}***",
+        ),
         (r"sk-[a-zA-Z0-9]{48}", "sk-***"),
         (r"ghp_[a-zA-Z0-9]{36}", "ghp_***"),
         (r"gho_[a-zA-Z0-9]{36}", "gho_***"),
@@ -1049,6 +1098,25 @@ mod tests {
         assert!(!redacted.contains("sk-abc123"));
         assert!(!redacted.contains("ghp_token123"));
         assert!(redacted.contains("API_KEY=***") || redacted.contains("=***"));
+    }
+
+    #[test]
+    fn test_redact_modern_key_formats() {
+        let keys = [
+            format!("sk-proj-{}", "A1b2_C3d4-".repeat(5)),
+            format!("sk-ant-api03-{}", "x".repeat(40)),
+            format!("github_pat_{}", "1".repeat(40)),
+            format!("ghs_{}", "a".repeat(36)),
+            format!("xoxb-{}", "123-456-abc".repeat(2)),
+            format!("AIza{}", "z".repeat(35)),
+        ];
+        for key in &keys {
+            let out = redact_secrets(&format!("key={key} done"));
+            assert!(!out.contains(key.as_str()), "{key} leaked: {out}");
+        }
+        let out = redact_secrets("Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345");
+        assert!(!out.contains("abcdefghijklmnop"), "{out}");
+        assert_eq!(redact_secrets("plain text"), "plain text");
     }
 
     #[test]

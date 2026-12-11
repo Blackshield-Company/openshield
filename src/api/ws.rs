@@ -216,8 +216,10 @@ pub(crate) async fn run_harness_turn(
     let result = async {
         let memory = crate::memory::MemoryStore::new(&config.memory_db_path)?;
         let history = super::handlers::session_history_messages(&memory, &session_id, 40);
+        // A broken security.toml fails the turn instead of silently
+        // running with the default rules.
         let security = crate::security::SecurityEngine::new(
-            crate::security::SecurityConfig::load().unwrap_or_default(),
+            crate::security::SecurityConfig::load_effective()?,
         )?;
         let harness_config = crate::harness::HarnessConfig {
             primary_model: model,
@@ -605,9 +607,9 @@ async fn handle_agent_ws(mut socket: WebSocket, state: AppState, auth: super::au
                 };
 
                 let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
-                let security = match crate::security::SecurityEngine::new(
-                    crate::security::SecurityConfig::load().unwrap_or_default(),
-                ) {
+                let security = match crate::security::SecurityConfig::load_effective()
+                    .and_then(crate::security::SecurityEngine::new)
+                {
                     Ok(s) => s,
                     Err(e) => {
                         let _ = send_json(

@@ -516,7 +516,7 @@ impl App {
         };
 
         let security_engine = crate::security::SecurityEngine::new(
-            crate::security::SecurityConfig::load().unwrap_or_default(),
+            crate::security::SecurityConfig::load_or_default_logged(),
         )?;
 
         // Resolve the mascot sprite from config. "none" disables it;
@@ -5312,7 +5312,7 @@ async fn stream_model_response_task_legacy(
 
     // Create security engine for this task
     let security_engine = match crate::security::SecurityEngine::new(
-        crate::security::SecurityConfig::load().unwrap_or_default(),
+        crate::security::SecurityConfig::load_or_default_logged(),
     ) {
         Ok(engine) => engine,
         Err(e) => {

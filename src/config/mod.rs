@@ -1162,28 +1162,62 @@ fn original_for(value: &str) -> Option<String> {
     RESOLVED_SECRETS.get()?.lock().ok()?.get(value).cloned()
 }
 
-/// Write `content` to `path`, owner-only (0600) on Unix: config.toml can
-/// hold literal API keys.
+/// Write `content` to `path` owner-only (0600 on Unix), atomically:
+/// config.toml can hold literal API keys.
+///
+/// The bytes go to a private temporary file in the same directory, are
+/// synced, and then renamed over `path`, so a concurrent reader (the serve
+/// config watcher reloads config.toml every 2 seconds) never sees an empty
+/// or half-written file. If `path` is a symlink (dotfile managers), the
+/// link is kept and its target is replaced.
 pub fn write_private(path: &std::path::Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write;
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path)?,
+        _ => path.to_path_buf(),
+    };
+    let dir = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    let tmp = dir.join(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        // An existing file keeps its old mode on open; tighten it.
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = (|| {
+        let mut f = options.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // The umask may have masked bits off; 0600 is what we want.
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         f.write_all(content.as_ref())?;
-        f.sync_all()
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &target)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return written;
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, content)
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(&dir) {
+        let _ = d.sync_all();
     }
+    Ok(())
 }
 
 /// Resolve a gateway token from env var if it uses ${VAR} syntax.
@@ -1656,6 +1690,43 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn write_private_is_atomic_and_keeps_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "openshield-write-private-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        let target = dir.join("real").join("config.toml");
+        std::fs::write(&target, "old").unwrap();
+        let link = dir.join("config.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        write_private(&link, "new = 1\n").unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new = 1\n");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // No temporary files are left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.join("real"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+        // A failed write (missing directory) leaves nothing and errors.
+        assert!(write_private(&dir.join("missing").join("x.toml"), "x").is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn write_private_is_owner_only_even_for_existing_files() {
         use std::os::unix::fs::PermissionsExt;

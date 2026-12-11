@@ -311,9 +311,9 @@ pub async fn list_tools() -> Json<serde_json::Value> {
 
 /// POST /api/v1/tools/:name
 pub async fn execute_tool(Path(name): Path<String>, body: Json<ToolRequest>) -> impl IntoResponse {
-    let security = match crate::security::SecurityEngine::new(
-        crate::security::SecurityConfig::load().unwrap_or_default(),
-    ) {
+    let security = match crate::security::SecurityConfig::load_effective()
+        .and_then(crate::security::SecurityEngine::new)
+    {
         Ok(s) => s,
         Err(e) => {
             return (
@@ -1050,9 +1050,9 @@ pub async fn start_agent_task(
             stream_retry_base_delay: None,
         };
 
-        let security = match crate::security::SecurityEngine::new(
-            crate::security::SecurityConfig::load().unwrap_or_default(),
-        ) {
+        let security = match crate::security::SecurityConfig::load_effective()
+            .and_then(crate::security::SecurityEngine::new)
+        {
             Ok(s) => s,
             Err(e) => {
                 let mut tasks = state_clone.running_tasks.write().await;
