@@ -39,7 +39,8 @@
 //! | POST   | /api/v1/swarm/start | Idempotent swarm start (`{seed, roles, max_agents}` optional) |
 //! | POST   | /api/v1/swarm/stop | Idempotent swarm stop |
 //! | POST   | /api/v1/chat | Send a chat message (non-streaming) |
-//! | POST   | /api/v1/agent | Run agent task (returns task ID) |
+//! | GET    | /api/v1/agent | Agent tasks, newest first (+ running count and limits) |
+//! | POST   | /api/v1/agent | Run agent task (returns task ID); `yolo` needs the master token |
 //! | GET    | /api/v1/agent/:id | Get agent task status |
 //! | GET    | /api/v1/replay/status | Replay module status (compiled/enabled) |
 //! | GET    | /api/v1/replay/sessions | List recorded sessions (plus token cost estimates) |
@@ -274,6 +275,30 @@ pub struct ToolResponse {
     pub success: bool,
 }
 
+/// Most agent tasks that may run at once on one server.
+pub const MAX_CONCURRENT_AGENT_TASKS: usize = 4;
+/// Most agent task records kept (finished ones are evicted oldest first).
+pub const MAX_TRACKED_AGENT_TASKS: usize = 100;
+/// Upper bound on a client-supplied agent `timeout_secs`.
+pub const MAX_AGENT_TIMEOUT_SECS: u64 = 3600;
+/// Upper bound on a client-supplied agent `max_turns`.
+pub const MAX_AGENT_TURNS: usize = 200;
+/// Longest accepted agent task text, in bytes.
+pub const MAX_AGENT_TASK_BYTES: usize = 32 * 1024;
+
+/// Whether a client-supplied session id is acceptable: 1–128 characters
+/// from `[A-Za-z0-9_.:-]`, and no `..`. Session ids end up in database rows,
+/// replay export file names and logs, so separators and traversal are
+/// refused at the edge.
+pub fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
 /// Generic API error.
 #[derive(Debug, Serialize)]
 pub struct ApiError {
@@ -285,6 +310,7 @@ pub fn build_router(state: AppState) -> Router {
     let origins = state.config.desktop.allowed_origins.clone();
     let auth_state = state.clone();
     let host_state = state.clone();
+    let origin_state = state.clone();
     #[allow(unused_mut)]
     let mut router = Router::new()
         // Health
@@ -358,7 +384,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/swarm/start", post(swarm::start_swarm))
         .route("/api/v1/swarm/stop", post(swarm::stop_swarm))
         // Agent
-        .route("/api/v1/agent", post(handlers::start_agent_task))
+        .route(
+            "/api/v1/agent",
+            get(handlers::list_agent_tasks).post(handlers::start_agent_task),
+        )
         .route("/api/v1/agent/{id}", get(handlers::get_agent_task))
         // WebSocket
         .route("/ws/v1/chat", get(ws::ws_chat))
@@ -375,6 +404,13 @@ pub fn build_router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(
             auth_state,
             auth::require_bearer,
+        ))
+        // A browser request from a foreign Origin is refused outright, so
+        // cross-site form posts and WebSocket upgrades (which CORS does not
+        // cover) never reach a handler.
+        .layer(middleware::from_fn_with_state(
+            origin_state,
+            auth::require_allowed_origin,
         ))
         // DNS-rebinding: Host must be loopback, the bind address, or an
         // explicit allowlist entry. Inside CORS so preflight is answered first.

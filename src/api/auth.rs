@@ -203,13 +203,54 @@ fn query_token(query: &str) -> Option<&str> {
 }
 
 fn presented_token(req: &Request) -> Option<String> {
-    if let Some(token) = bearer_from_headers(req.headers()) {
+    presented_token_parts(req.headers(), req.uri())
+}
+
+/// The bearer token a request presents: the `Authorization` header, or
+/// `?token=` on `/ws/…` paths only.
+pub(crate) fn presented_token_parts(headers: &HeaderMap, uri: &axum::http::Uri) -> Option<String> {
+    if let Some(token) = bearer_from_headers(headers) {
         return Some(token.to_string());
     }
-    if req.uri().path().starts_with("/ws/") {
-        req.uri().query().and_then(query_token).map(str::to_string)
+    if uri.path().starts_with("/ws/") {
+        uri.query().and_then(query_token).map(str::to_string)
     } else {
         None
+    }
+}
+
+/// What a WebSocket connection was authorised with at upgrade time.
+/// Long-lived sockets re-check it before each inbound frame, so a socket
+/// opened with a short-lived pairing token stops working when it expires.
+#[derive(Clone, Debug)]
+pub struct SocketAuth {
+    token: Option<String>,
+    /// Upgrade presented the master token (or auth is explicitly disabled).
+    pub master: bool,
+}
+
+impl SocketAuth {
+    pub fn from_parts(
+        auth: Option<&Arc<AuthState>>,
+        headers: &HeaderMap,
+        uri: &axum::http::Uri,
+    ) -> Self {
+        let token = presented_token_parts(headers, uri);
+        let master = match auth {
+            Some(a) if a.is_disabled() => true,
+            Some(a) => token.as_deref().is_some_and(|t| a.is_master(t)),
+            None => false,
+        };
+        Self { token, master }
+    }
+
+    /// Whether the credential is still accepted right now.
+    pub fn still_valid(&self, auth: Option<&Arc<AuthState>>) -> bool {
+        match auth {
+            Some(a) if a.is_disabled() => true,
+            Some(a) => self.token.as_deref().is_some_and(|t| a.accepts(t)),
+            None => false,
+        }
     }
 }
 
@@ -406,6 +447,32 @@ pub async fn require_allowed_host(
             Json(json!({ "error": "misdirected request: Host not allowed" })),
         )
             .into_response();
+    }
+    next.run(req).await
+}
+
+/// Reject any request whose `Origin` header is present but not on the CORS
+/// allowlist (403). Requests without `Origin` (CLI clients, native apps)
+/// pass. CORS only stops a browser from *reading* a response; this stops
+/// cross-site form posts and WebSocket upgrades from *acting*, which matters
+/// most when bearer auth is explicitly disabled.
+pub async fn require_allowed_origin(
+    State(state): State<crate::api::AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Some(origin) = req.headers().get(header::ORIGIN) {
+        let allowed = origin
+            .to_str()
+            .ok()
+            .is_some_and(|o| allowed_origin(o, &state.config.desktop.allowed_origins));
+        if !allowed {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": "forbidden: Origin not allowed" })),
+            )
+                .into_response();
+        }
     }
     next.run(req).await
 }
@@ -1099,5 +1166,261 @@ mod tests {
                 "{addr} must be refused with auth disabled"
             );
         }
+    }
+
+    async fn send(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        origin: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> Response {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:9310");
+        if let Some(t) = token {
+            b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+        }
+        if let Some(o) = origin {
+            b = b.header(header::ORIGIN, o);
+        }
+        let body = match body {
+            Some(v) => {
+                b = b.header(header::CONTENT_TYPE, "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        app.clone().oneshot(b.body(body).unwrap()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_foreign_origin_is_refused_even_with_auth_disabled() {
+        for auth in [
+            AuthState::new("master".into(), true),
+            AuthState::insecure_disabled("test"),
+        ] {
+            let app = crate::api::build_router(state_with(auth));
+            // Cross-site form post / fetch from a web page.
+            let res = send(
+                &app,
+                "POST",
+                "/api/v1/sessions",
+                Some("master"),
+                Some("https://evil.example"),
+                None,
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+            // WebSocket upgrade from a web page (CORS does not cover WS).
+            let ws = Request::builder()
+                .uri("/ws/v1/agent?token=master")
+                .header(header::HOST, "127.0.0.1:9310")
+                .header(header::ORIGIN, "http://attacker.test")
+                .header(header::CONNECTION, "upgrade")
+                .header(header::UPGRADE, "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(ws).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+            // `Origin: null` (sandboxed iframe, file://) is foreign too.
+            let res = send(
+                &app,
+                "GET",
+                "/api/v1/health",
+                Some("master"),
+                Some("null"),
+                None,
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+            // The desktop app's own origin and origin-less clients pass.
+            let res = send(
+                &app,
+                "GET",
+                "/api/v1/health",
+                Some("master"),
+                Some("tauri://localhost"),
+                None,
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::OK);
+            let res = send(&app, "GET", "/api/v1/health", Some("master"), None, None).await;
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_agent_yolo_needs_master_token() {
+        let auth = AuthState::new("master".into(), true);
+        auth.store_pair_token(
+            "pairing".into(),
+            chrono::Utc::now() + chrono::Duration::seconds(120),
+        );
+        let app = crate::api::build_router(state_with(auth));
+        let body = serde_json::json!({ "task": "do it", "yolo": true });
+        let res = send(
+            &app,
+            "POST",
+            "/api/v1/agent",
+            Some("pairing"),
+            None,
+            Some(body),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert!(
+            body_json(res).await["error"]
+                .as_str()
+                .unwrap()
+                .contains("master")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_agent_task_input_is_validated() {
+        let app = crate::api::build_router(app_state("master", true));
+        let res = send(
+            &app,
+            "POST",
+            "/api/v1/agent",
+            Some("master"),
+            None,
+            Some(serde_json::json!({ "task": "   " })),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let huge = "x".repeat(crate::api::MAX_AGENT_TASK_BYTES + 1);
+        let res = send(
+            &app,
+            "POST",
+            "/api/v1/agent",
+            Some("master"),
+            None,
+            Some(serde_json::json!({ "task": huge })),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn test_agent_concurrency_cap_and_list() {
+        let state = app_state("master", true);
+        {
+            let mut tasks = state.running_tasks.write().await;
+            for i in 0..crate::api::MAX_CONCURRENT_AGENT_TASKS {
+                tasks.push(crate::api::AgentTask {
+                    id: format!("t{i}"),
+                    task: "busy".into(),
+                    status: crate::api::AgentTaskStatus::Running,
+                    result: None,
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                    updated_at: chrono::Utc::now().to_rfc3339(),
+                });
+            }
+        }
+        let app = crate::api::build_router(state);
+        let res = send(
+            &app,
+            "POST",
+            "/api/v1/agent",
+            Some("master"),
+            None,
+            Some(serde_json::json!({ "task": "one more" })),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let res = send(&app, "GET", "/api/v1/agent", Some("master"), None, None).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await;
+        assert_eq!(body["running"], crate::api::MAX_CONCURRENT_AGENT_TASKS);
+        let tasks = body["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), crate::api::MAX_CONCURRENT_AGENT_TASKS);
+        // Newest first.
+        assert_eq!(
+            tasks[0]["id"],
+            format!("t{}", crate::api::MAX_CONCURRENT_AGENT_TASKS - 1)
+        );
+        assert_eq!(
+            body["limits"]["max_concurrent"],
+            crate::api::MAX_CONCURRENT_AGENT_TASKS
+        );
+        // Listing needs a token like everything else.
+        let res = send(&app, "GET", "/api/v1/agent", None, None, None).await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn test_evict_finished_tasks_keeps_running() {
+        use crate::api::{AgentTask, AgentTaskStatus};
+        let mk = |id: &str, status: AgentTaskStatus| AgentTask {
+            id: id.into(),
+            task: String::new(),
+            status,
+            result: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let mut tasks = vec![
+            mk("run-old", AgentTaskStatus::Running),
+            mk("done-1", AgentTaskStatus::Completed),
+            mk("fail-2", AgentTaskStatus::Failed),
+            mk("done-3", AgentTaskStatus::Completed),
+        ];
+        crate::api::handlers::evict_finished_tasks(&mut tasks, 2);
+        let ids: Vec<_> = tasks.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["run-old", "done-3"]);
+    }
+
+    #[tokio::test]
+    async fn test_chat_rejects_traversal_session_ids() {
+        let app = crate::api::build_router(app_state("master", true));
+        for id in ["x/../../tmp/pwn", "..", "a/b", "a\\b", ""] {
+            let res = send(
+                &app,
+                "POST",
+                "/api/v1/chat",
+                Some("master"),
+                None,
+                Some(serde_json::json!({ "message": "hi", "session_id": id })),
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{id:?}");
+        }
+        assert!(crate::api::valid_session_id("3f2a-uuid_1.2:tg"));
+        assert!(!crate::api::valid_session_id(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn test_socket_auth_expires_with_pairing_token() {
+        let auth = AuthState::new("master".into(), true);
+        auth.store_pair_token(
+            "pairing".into(),
+            chrono::Utc::now() + chrono::Duration::milliseconds(30),
+        );
+        let uri: axum::http::Uri = "/ws/v1/chat?token=pairing".parse().unwrap();
+        let sock = SocketAuth::from_parts(Some(&auth), &HeaderMap::new(), &uri);
+        assert!(!sock.master);
+        assert!(sock.still_valid(Some(&auth)));
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(
+            !sock.still_valid(Some(&auth)),
+            "expired pairing token must stop the socket"
+        );
+
+        let uri: axum::http::Uri = "/ws/v1/chat?token=master".parse().unwrap();
+        let sock = SocketAuth::from_parts(Some(&auth), &HeaderMap::new(), &uri);
+        assert!(sock.master && sock.still_valid(Some(&auth)));
+        assert!(!sock.still_valid(None));
+        let off = AuthState::insecure_disabled("t");
+        let sock = SocketAuth::from_parts(Some(&off), &HeaderMap::new(), &uri);
+        assert!(sock.master && sock.still_valid(Some(&off)));
     }
 }

@@ -839,6 +839,16 @@ pub async fn chat(State(state): State<AppState>, body: Json<ApiChatRequest>) -> 
         .session_id
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if !super::valid_session_id(&session_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ApiError {
+                error: "invalid session_id: use 1-128 characters from A-Z a-z 0-9 _ - . :"
+                    .to_string(),
+            }),
+        )
+            .into_response();
+    }
 
     // Route to the provider that owns the requested model. Unlisted models
     // (proxies, passthroughs) only fall back when one provider is configured.
@@ -913,16 +923,44 @@ pub async fn chat(State(state): State<AppState>, body: Json<ApiChatRequest>) -> 
 }
 
 /// POST /api/v1/agent
+///
+/// `yolo: true` skips the approval checks for the whole run, so it needs the
+/// master token (pairing tokens get 403). `timeout_secs` and `max_turns` are
+/// clamped, at most [`super::MAX_CONCURRENT_AGENT_TASKS`] run at once (429
+/// beyond that), and only the newest [`super::MAX_TRACKED_AGENT_TASKS`]
+/// records are kept.
 pub async fn start_agent_task(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     body: Json<super::AgentTaskRequest>,
 ) -> impl IntoResponse {
+    let task_text = body.task.trim().to_string();
+    if task_text.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "task must not be empty" })),
+        )
+            .into_response();
+    }
+    if task_text.len() > super::MAX_AGENT_TASK_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({ "error": format!("task is longer than {} bytes", super::MAX_AGENT_TASK_BYTES) })),
+        )
+            .into_response();
+    }
+    if body.yolo
+        && let Err(denied) = super::auth::check_master(state.auth.as_ref(), &headers)
+    {
+        return master_denied_response(denied, StatusCode::FORBIDDEN);
+    }
+
     let task_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now().to_rfc3339();
 
     let task = AgentTask {
         id: task_id.clone(),
-        task: body.task.clone(),
+        task: task_text.clone(),
         status: AgentTaskStatus::Running,
         result: None,
         created_at: now.clone(),
@@ -931,16 +969,33 @@ pub async fn start_agent_task(
 
     {
         let mut tasks = state.running_tasks.write().await;
+        let running = tasks
+            .iter()
+            .filter(|t| t.status == AgentTaskStatus::Running)
+            .count();
+        if running >= super::MAX_CONCURRENT_AGENT_TASKS {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": format!(
+                        "{} agent tasks are already running; wait for one to finish",
+                        running
+                    )
+                })),
+            )
+                .into_response();
+        }
         tasks.push(task);
+        evict_finished_tasks(&mut tasks, super::MAX_TRACKED_AGENT_TASKS);
     }
 
     // Spawn the headless agent in the background and update the task when done
     let state_clone = state.clone();
     let task_id_clone = task_id.clone();
-    let task_str = body.task.clone();
+    let task_str = task_text;
     let model_override = body.model.clone();
-    let timeout_secs = body.timeout_secs;
-    let max_turns = body.max_turns;
+    let timeout_secs = body.timeout_secs.clamp(1, super::MAX_AGENT_TIMEOUT_SECS);
+    let max_turns = body.max_turns.clamp(1, super::MAX_AGENT_TURNS);
     let yolo = body.yolo;
     tokio::spawn(async move {
         let config = match state_clone.reload_config() {
@@ -1029,7 +1084,43 @@ pub async fn start_agent_task(
         }
     });
 
-    (StatusCode::ACCEPTED, Json(json!({ "task_id": task_id })))
+    (StatusCode::ACCEPTED, Json(json!({ "task_id": task_id }))).into_response()
+}
+
+/// Drop the oldest finished tasks until at most `cap` remain. Running tasks
+/// are never dropped (their count is bounded separately).
+pub(crate) fn evict_finished_tasks(tasks: &mut Vec<AgentTask>, cap: usize) {
+    while tasks.len() > cap {
+        match tasks
+            .iter()
+            .position(|t| t.status != AgentTaskStatus::Running)
+        {
+            Some(i) => {
+                tasks.remove(i);
+            }
+            None => break,
+        }
+    }
+}
+
+/// GET /api/v1/agent — every tracked agent task, newest first, with the
+/// running count and the server's limits.
+pub async fn list_agent_tasks(State(state): State<AppState>) -> impl IntoResponse {
+    let tasks = state.running_tasks.read().await;
+    let running = tasks
+        .iter()
+        .filter(|t| t.status == AgentTaskStatus::Running)
+        .count();
+    let list: Vec<&AgentTask> = tasks.iter().rev().collect();
+    Json(json!({
+        "tasks": list,
+        "running": running,
+        "limits": {
+            "max_concurrent": super::MAX_CONCURRENT_AGENT_TASKS,
+            "max_timeout_secs": super::MAX_AGENT_TIMEOUT_SECS,
+            "max_turns": super::MAX_AGENT_TURNS,
+        },
+    }))
 }
 
 /// GET /api/v1/agent/:id
