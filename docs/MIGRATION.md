@@ -64,7 +64,7 @@ What you get:
   and every response carries `x-openshield-auth: disabled`.
 - Master-only routes (doctor fix, config writes) accept any caller.
 - `POST /api/v1/pair` returns `409 Conflict`: there is no token to pair with.
-- `Host` (DNS-rebinding) and CORS origin checks still apply.
+- `Host` (DNS-rebinding) checks, the `Origin` check and CORS still apply.
 - The legacy HTTP gateway (`openshield server`, port 9876) has no opt-out and
   keeps rejecting every request without a valid token.
 
@@ -79,3 +79,37 @@ What you get:
   desktop app's tool, plugin, MCP and agent switches failed their preflight.
 - An existing token file shorter than 32 characters is still used but logs a
   warning; delete it to generate a new 64-character token.
+
+## Behaviour changes clients may notice (unreleased)
+
+- **Browser origins.** A request (or WebSocket upgrade) carrying an `Origin`
+  header that is not an allowed desktop origin gets `403`, including
+  `Origin: null`. Requests without `Origin` (CLI, native apps, curl) are
+  unaffected. A host with its own WebView origin adds it to
+  `[desktop] allowed_origins` in `config.toml`.
+- **Open sockets re-check their token.** Each WebSocket frame is checked
+  against the current token set; when a pairing token expires or is revoked,
+  the socket gets an error frame and is closed. Reconnect with a valid token.
+- **Approvals fail closed.** When no approval client (desktop app, channel)
+  is connected, a tool call that needs approval is denied instead of waiting.
+  `approve_always` now covers one tool in one session, not the tool
+  everywhere. The TUI refuses approval-needing calls with an explanation
+  instead of running them.
+- **Auto-approve needs the master token.** `yolo: true` on
+  `POST /api/v1/agent` or `/ws/v1/agent` returns `403` for pairing tokens.
+- **Agent run limits.** `POST /api/v1/agent` allows 4 concurrent runs (`429`
+  beyond that), tasks up to 32 KB (`413`), and clamps `timeout_secs` to
+  1-3600 and `max_turns` to 1-200. `GET /api/v1/agent` lists runs and these
+  limits.
+- **Session ids.** Chat session ids must be 1-128 characters from
+  `A-Z a-z 0-9 _ . : -` with no `..`; others get `400`.
+- **`security.toml` errors are not ignored.** A file that does not parse makes
+  API tool calls fail with the parse error (it used to fall back to the
+  permissive defaults silently). Fix or remove the file.
+- **Tools refuse some targets.** Web fetch and browser tools refuse
+  non-http(s) URLs and metadata/link-local addresses; the git tool refuses
+  options that write files or run programs (`--output`, `-c`, `--ext-diff`,
+  `--upload-pack` and similar).
+- **Cargo features.** `slack` and `matrix` no longer pull in `slack-morphism`
+  or `matrix-sdk` (they were unused). Code that imported those crates through
+  OpenShield must depend on them directly.
