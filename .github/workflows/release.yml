@@ -9,8 +9,11 @@ on:
         description: Existing tag to (re)build
         required: true
 
+# Read-only by default. Only the jobs that write to the GitHub release get
+# contents: write; the build job (which runs every dependency's build script)
+# cannot touch release assets.
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -19,6 +22,8 @@ env:
 jobs:
   create-release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -75,22 +80,33 @@ jobs:
           (cd dist && 7z a -tzip "../$name.zip" "$name" > /dev/null)
           sha256sum "$name.zip" > "$name.zip.sha256"
           echo "ASSETS=$name.zip $name.zip.sha256" >> "$GITHUB_ENV"
-      - name: Upload to release
+      - name: Stage assets
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" $ASSETS --clobber
+        run: mkdir -p out && mv $ASSETS out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: out/*
+          if-no-files-found: error
 
-  checksums:
+  # Uploads the build outputs and SHA256SUMS. Separate from `build` so only
+  # this short job, which runs no project code, holds a writable token.
+  publish:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Aggregate SHA256SUMS
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Upload assets and SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir sums && cd sums
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*.sha256'
+          cd dist
           cat *.sha256 | sed 's/ \*/  /' | sort -k2 > SHA256SUMS
           cat SHA256SUMS
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" SHA256SUMS --clobber
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" ./* --clobber
