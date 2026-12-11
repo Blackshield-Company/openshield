@@ -21,7 +21,7 @@ check() { # name expected-status actual-status
 }
 
 printf 'binary' > "${work}/a.tar.gz"
-good="$(sha256_of "${work}/a.tar.gz")"
+good="$(if command -v sha256sum > /dev/null 2>&1; then sha256sum "${work}/a.tar.gz"; else shasum -a 256 "${work}/a.tar.gz"; fi | awk '{print $1}')"
 
 # Stub download: copies a prepared checksum file, or fails when absent.
 # shellcheck disable=SC2317
