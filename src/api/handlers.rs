@@ -291,7 +291,11 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "active_model": config.default_model,
         "theme": config.theme,
         "lan_mode": config.desktop.lan_mode,
-        "auth_required": state.auth.as_ref().is_some_and(|a| a.enforce),
+        "auth_required": state.auth.as_ref().is_none_or(|a| !a.is_disabled()),
+        "auth": match state.auth.as_ref() {
+            Some(a) if a.is_disabled() => "disabled",
+            _ => "bearer",
+        },
         "uptime_secs": state.started.elapsed().as_secs(),
     }))
 }
@@ -519,6 +523,29 @@ pub async fn list_models(State(state): State<AppState>) -> Json<serde_json::Valu
     }))
 }
 
+/// Render a refused master-only call. `not_master` is the status for a
+/// missing/wrong/pairing token (401 for pair, 403 elsewhere).
+pub(crate) fn master_denied_response(
+    denied: super::auth::MasterDenied,
+    not_master: StatusCode,
+) -> axum::response::Response {
+    match denied {
+        super::auth::MasterDenied::NoAuthState => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": super::auth::MISSING_AUTH_STATE_ERROR })),
+        )
+            .into_response(),
+        super::auth::MasterDenied::NotMaster => {
+            let error = if not_master == StatusCode::UNAUTHORIZED {
+                "unauthorized: master token required"
+            } else {
+                "forbidden: master token required"
+            };
+            (not_master, Json(json!({ "error": error }))).into_response()
+        }
+    }
+}
+
 /// GET /api/v1/doctor — doctor report, reusing `openshield doctor`'s checks.
 pub async fn doctor() -> impl IntoResponse {
     doctor_report(false).await
@@ -533,15 +560,8 @@ pub async fn doctor_fix(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
-    if let Some(auth) = &state.auth {
-        let presented = super::auth::bearer_from_headers(&headers).unwrap_or("");
-        if !auth.is_master(presented) {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(json!({ "error": "forbidden: master token required" })),
-            )
-                .into_response();
-        }
+    if let Err(denied) = super::auth::check_master(state.auth.as_ref(), &headers) {
+        return master_denied_response(denied, StatusCode::FORBIDDEN);
     }
     doctor_report(true).await
 }
@@ -610,22 +630,30 @@ pub async fn pair(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
-    if let Some(auth) = &state.auth {
-        let presented = super::auth::bearer_from_headers(&headers).unwrap_or("");
-        if !auth.is_master(presented) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": "unauthorized: master token required" })),
-            )
-                .into_response();
-        }
-        if !auth.allow_pair() {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({ "error": "rate limit exceeded" })),
-            )
-                .into_response();
-        }
+    if let Err(denied) = super::auth::check_master(state.auth.as_ref(), &headers) {
+        return master_denied_response(denied, StatusCode::UNAUTHORIZED);
+    }
+    let Some(auth) = state.auth.as_ref() else {
+        return master_denied_response(
+            super::auth::MasterDenied::NoAuthState,
+            StatusCode::UNAUTHORIZED,
+        );
+    };
+    if auth.is_disabled() {
+        // A pairing token means nothing when auth is off, and handing one
+        // out would suggest the server is protected.
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "pairing is unavailable: bearer auth is disabled on this server" })),
+        )
+            .into_response();
+    }
+    if !auth.allow_pair() {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "rate limit exceeded" })),
+        )
+            .into_response();
     }
 
     let desktop = &state.config.desktop;
@@ -637,9 +665,7 @@ pub async fn pair(
     );
     let expires = chrono::Utc::now() + chrono::Duration::seconds(ttl as i64);
 
-    if let Some(auth) = &state.auth {
-        auth.store_pair_token(token.clone(), expires);
-    }
+    auth.store_pair_token(token.clone(), expires);
 
     let host = pair_host(&desktop.bind);
     Json(json!({

@@ -56,7 +56,10 @@
 //! ## Auth
 //!
 //! `openshield serve` attaches bearer-token auth (see `auth`) and enforces it
-//! on every request, including loopback. The legacy TUI HTTP gateway
+//! on every request, including loopback. A router whose `AppState::auth` is
+//! `None` rejects every request (fail closed); embedders opt out only with
+//! `AuthState::insecure_disabled`, which is loopback-only and reported in
+//! `/api/v1/health` and an `x-openshield-auth: disabled` response header. The legacy TUI HTTP gateway
 //! (`openshield server`, port 9876) uses the same token. CORS is an origin
 //! allowlist; `Host` is validated.
 
@@ -82,9 +85,11 @@ pub struct AppState {
     /// `paths::config_dir()` is None. When set, per-request config reloads
     /// use `Config::load_from_dir` instead of `load_or_default`.
     pub config_dir: Option<std::path::PathBuf>,
-    /// Bearer-token auth state. Requests fail closed when this is `None`.
-    /// `openshield serve` always sets this and requires the token on every
-    /// request, including loopback.
+    /// Bearer-token auth state. Requests fail closed when this is `None`, and
+    /// [`serve`] refuses to start. `openshield serve` always sets an enforced
+    /// state and requires the token on every request, including loopback.
+    /// Embedders may opt out explicitly with
+    /// [`auth::AuthState::insecure_disabled`] (loopback only, loudly logged).
     pub auth: Option<Arc<auth::AuthState>>,
     /// Human-in-the-loop approval bridge (M3): pending High/Critical tool
     /// calls, the `/ws/v1/chat` approval event broadcast, and the WS client
@@ -381,8 +386,52 @@ pub fn build_router(state: AppState) -> Router {
         .layer(auth::cors_layer(origins))
 }
 
+/// Check that `state.auth` is usable for a listener on `addr`.
+///
+/// * `None` is refused with a migration message (it would only ever 401).
+/// * An explicitly disabled state is refused unless `addr` is a loopback
+///   socket address, and otherwise returns a warning to print.
+///
+/// Returns `Ok(Some(warning))` when auth is disabled.
+pub fn check_auth_for_bind(state: &AppState, addr: &str) -> anyhow::Result<Option<String>> {
+    let Some(auth) = state.auth.as_ref() else {
+        anyhow::bail!(
+            "refusing to start the API server: AppState::auth is None. \
+             Set it to AuthState::new(token, true) (see openshield::embedded_token), \
+             or opt out explicitly with AuthState::insecure_disabled(reason). \
+             See docs/MIGRATION.md."
+        );
+    };
+    let Some(reason) = auth.disabled_reason() else {
+        return Ok(None);
+    };
+    let loopback = addr
+        .parse::<std::net::SocketAddr>()
+        .map(|sock| sock.ip().is_loopback())
+        .unwrap_or(false);
+    if !loopback {
+        anyhow::bail!(
+            "refusing to start the API server on {addr} with bearer auth disabled: \
+             AuthState::insecure_disabled is only allowed on a loopback address \
+             (e.g. 127.0.0.1:9310)"
+        );
+    }
+    Ok(Some(format!(
+        "SECURITY WARNING: bearer auth is DISABLED on the OpenShield API at {addr} \
+         ({reason}). Any local process can drive the agent and its tools."
+    )))
+}
+
 /// Start the API server on the given address.
+///
+/// Fails before binding when `state.auth` is `None`, or when auth is
+/// explicitly disabled on a non-loopback address (see
+/// [`check_auth_for_bind`]).
 pub async fn serve(state: AppState, addr: &str) -> anyhow::Result<()> {
+    if let Some(warning) = check_auth_for_bind(&state, addr)? {
+        tracing::warn!("{warning}");
+        eprintln!("⚠ {warning}");
+    }
     let app = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("OpenShield API server listening on {}", addr);
