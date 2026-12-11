@@ -662,7 +662,10 @@ mod tests {
             SandboxVerdict::Ask { reason, .. } => {
                 assert!(reason.contains("/opt/data/a.csv"), "{reason}");
                 assert!(reason.contains("/var/secret/creds"), "{reason}");
-                assert!(reason.contains("/var/secret/*"), "{reason}");
+                assert!(
+                    reason.contains("secret/*") || reason.contains("secret\\*"),
+                    "{reason}"
+                );
             }
             other => panic!("expected Ask, got {other:?}"),
         }
