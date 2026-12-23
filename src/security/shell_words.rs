@@ -18,6 +18,21 @@ pub(super) struct Word {
     pub unclear: Option<String>,
     /// Commands run to build this word: `$(…)`, backticks, `<(…)`.
     pub commands: Vec<String>,
+    /// Plain `$name` and `${name}` uses of variables this reader has no
+    /// value for. Each one also makes the word unclear.
+    pub vars: Vec<VarUse>,
+    /// Unclear for another reason than the variables in `vars`.
+    pub other_unclear: bool,
+}
+
+/// One `$name` in a word.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct VarUse {
+    /// Where in [`Word::text`] the value belongs.
+    pub at: usize,
+    pub name: String,
+    /// Inside `"…"`: the value stays one word, whatever it holds.
+    pub quoted: bool,
 }
 
 /// [`Word::unclear`] for `$?`, `$$`, `$#`, `$!` and `$((…))`.
@@ -112,7 +127,9 @@ impl<'a> Reader<'a> {
     }
 
     fn mark_unclear(&mut self, what: impl Into<String>) {
-        self.word().unclear.get_or_insert(what.into());
+        let word = self.word();
+        word.unclear.get_or_insert(what.into());
+        word.other_unclear = true;
     }
 
     fn end_word(&mut self) {
@@ -127,14 +144,17 @@ impl<'a> Reader<'a> {
             if rest.contains('}') && (rest.contains(',') || rest.contains("..")) {
                 word.unclear
                     .get_or_insert_with(|| "a {a,b} expansion".to_string());
+                word.other_unclear = true;
             }
         }
-        // `$PWD/x` is `./x`, but `$PWD*` is not `.*`.
+        // `$PWD/x` is `./x`, but `$PWD*` is not `.*`, and neither is `$PWD$x`.
         if dots
             .iter()
             .any(|at| !matches!(word.text[at + 1..].chars().next(), None | Some('/' | ':')))
+            || (!dots.is_empty() && !word.vars.is_empty())
         {
             word.unclear.get_or_insert_with(|| "$PWD".to_string());
+            word.other_unclear = true;
         }
         match self.operand.take() {
             None => self.tokens.push(Token::Word(word)),
@@ -159,6 +179,8 @@ impl<'a> Reader<'a> {
                 text: "/dev/null".to_string(),
                 unclear: None,
                 glob: false,
+                vars: Vec::new(),
+                other_unclear: false,
                 ..word
             }));
         }
@@ -378,7 +400,7 @@ impl<'a> Reader<'a> {
                     return Err(format!("${{{name}}}"));
                 }
                 self.skip(len + 3);
-                self.variable(&name, format!("${{{name}}}"));
+                self.variable(&name, format!("${{{name}}}"), in_quotes);
             }
             Some(c) if c.is_ascii_alphabetic() || c == '_' => {
                 let name: String = self.chars[self.at + 1..]
@@ -386,7 +408,7 @@ impl<'a> Reader<'a> {
                     .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
                     .collect();
                 self.skip(name.len() + 1);
-                self.variable(&name, format!("${name}"));
+                self.variable(&name, format!("${name}"), in_quotes);
             }
             Some('?' | '#' | '$' | '!') => {
                 self.mark_unclear(NUMBER);
@@ -406,11 +428,24 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn variable(&mut self, name: &str, spelled: String) {
+    fn variable(&mut self, name: &str, spelled: String, quoted: bool) {
+        let plain = !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         match name {
             "HOME" => self.home(&spelled),
             "PWD" => self.working_dir(&spelled),
-            _ => self.mark_unclear(spelled),
+            // `${x:-y}`, `${#x}` and the like are more than a value.
+            _ if !plain => self.mark_unclear(spelled),
+            _ => {
+                let word = self.word();
+                word.unclear.get_or_insert(spelled);
+                word.vars.push(VarUse {
+                    at: word.text.len(),
+                    name: name.to_string(),
+                    quoted,
+                });
+            }
         }
     }
 

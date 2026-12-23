@@ -10,7 +10,7 @@
 //! earlier part of the same command unpacks is not there to be seen yet.
 //! Only the operating system can confine that.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use super::sandbox::{canonicalize_lenient, collect_paths_from_unknown_args};
@@ -532,17 +532,58 @@ impl Shell<'_> {
                     if matches!(w.raw.as_str(), "for" | "while" | "until" | "select" | "function"))
         });
 
-        let mut words = Vec::new();
+        // `for name in words; do … done`: inside the body, `$name` is one
+        // of the words.
+        let follows_loops = loops_can_be_followed(script, &tokens);
+        let mut pending: Option<Loop> = None;
+        let mut loops: Vec<Loop> = Vec::new();
+        let mut depth = 0usize;
+
+        let mut words: Vec<Word> = Vec::new();
         let mut before = "";
         for token in tokens.into_iter().chain([Token::Op("\n")]) {
             match token {
-                Token::Word(word) => words.push(word),
+                Token::Word(word) => {
+                    if words.is_empty() {
+                        // Only `do` right after the loop's head opens it.
+                        let head = pending.take();
+                        if word.raw == "do" {
+                            depth += 1;
+                            loops.extend(head.map(|head| Loop { depth, ..head }));
+                        }
+                    }
+                    // Any `done` closes a body: too early is safe, too late
+                    // is not.
+                    if word.text == "done" {
+                        depth = depth.saturating_sub(1);
+                        loops.retain(|open| open.depth <= depth);
+                    }
+                    words.push(word);
+                }
                 Token::Redirect(word) => {
                     self.run_inner(&word);
-                    self.argument(&word, |text| vec![text.to_string()]);
+                    match each_value(std::slice::from_ref(&word), &loops, false) {
+                        Some(variants) => {
+                            for variant in &variants {
+                                self.argument(&variant[0], |text| vec![text.to_string()]);
+                            }
+                        }
+                        None => self.argument(&word, |text| vec![text.to_string()]),
+                    }
                 }
                 Token::Op(op) => {
-                    self.command(&std::mem::take(&mut words), before, op);
+                    let words = std::mem::take(&mut words);
+                    match each_value(&words, &loops, true) {
+                        Some(variants) => {
+                            for variant in &variants {
+                                self.command(variant, before, op);
+                            }
+                        }
+                        None => self.command(&words, before, op),
+                    }
+                    if !words.is_empty() {
+                        pending = self.loop_head(script, &words).filter(|_| follows_loops);
+                    }
                     if !matches!(op, "&&" | "|" | "(") {
                         // From here on the list may have stopped early.
                         let earlier = std::mem::take(&mut self.earlier);
@@ -552,6 +593,38 @@ impl Shell<'_> {
                 }
             }
         }
+    }
+
+    /// `for name in a b c`, when `$name` in the body can only be one of the
+    /// words. An exported variable reaches the programs the body runs, so
+    /// its values count as paths here.
+    fn loop_head(&mut self, script: &str, words: &[Word]) -> Option<Loop> {
+        let at = words.iter().position(|w| {
+            !matches!(
+                w.raw.as_str(),
+                "do" | "then" | "else" | "{" | "!" | "time" | "if" | "elif" | "while" | "until"
+            )
+        })?;
+        let [head, name, word_in, values @ ..] = &words[at..] else {
+            return None;
+        };
+        if head.raw != "for" || word_in.raw != "in" {
+            return None;
+        }
+        if std::env::var_os(&name.raw).is_some() {
+            for value in values {
+                self.argument(value, |text| path_candidates(text, ""));
+            }
+            return None;
+        }
+        let known = values
+            .iter()
+            .all(|v| v.unclear.is_none() && v.commands.is_empty());
+        (known && is_loop_variable(script, &name.raw)).then(|| Loop {
+            name: name.raw.clone(),
+            values: values.to_vec(),
+            depth: 0,
+        })
     }
 
     /// A subshell: its `cd` does not reach the commands after it.
@@ -1121,6 +1194,256 @@ impl Shell<'_> {
     }
 }
 
+/// A `for` loop whose variable has one of a known list of words.
+#[derive(Clone)]
+struct Loop {
+    name: String,
+    values: Vec<Word>,
+    /// How many `do` were open when its body started, itself included.
+    depth: usize,
+}
+
+/// The most ways one command is read for the values of its loop variables.
+const MAX_LOOP_VARIANTS: usize = 64;
+
+fn without_quoting(script: &str) -> String {
+    script.replace(['\'', '"', '\\'], "")
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// False when the script has something that can give a variable a value
+/// without spelling `name=`: then no `$name` is taken for a loop's word.
+///
+/// The shell has many of these. A builtin can take the name from an
+/// expansion (`read $x`, `printf -v`, `export ?=…`), arithmetic can assign
+/// through the value of another variable (`[[ x -eq 0 ]]`, `a[x]=1`,
+/// `test -v 'a[x]'`), `${!x:=…}` and `${x:=…}` assign while they expand,
+/// `IFS` changes how a value is split, and an alias, a function, `case`,
+/// `eval` or `trap` can hide where a loop body really ends.
+fn loops_can_be_followed(script: &str, tokens: &[Token]) -> bool {
+    let plain = without_quoting(script);
+    if ["alias", "IFS", "((", "[[", "]="]
+        .iter()
+        .any(|part| plain.contains(part))
+    {
+        return false;
+    }
+    // Only `${name}` is a plain read.
+    for (at, _) in plain.match_indices("${") {
+        let rest = &plain[at + 2..];
+        let name = rest.chars().take_while(|c| is_name_char(*c)).count();
+        if name == 0 || !rest[name..].starts_with('}') {
+            return false;
+        }
+    }
+    let word = |token: &Token| match token {
+        Token::Word(word) => Some(word.clone()),
+        _ => None,
+    };
+    let has = |name: &str| {
+        tokens
+            .iter()
+            .any(|t| matches!(t, Token::Word(w) if w.text == name))
+    };
+    for (i, token) in tokens.iter().enumerate() {
+        match token {
+            // `name() { … }`
+            Token::Op("(") if matches!(tokens.get(i + 1), Some(Token::Op(")"))) => return false,
+            Token::Word(w) => match w.text.as_str() {
+                "case" | "select" | "function" | "eval" | "trap" | "read" | "mapfile"
+                | "readarray" | "getopts" | "declare" | "typeset" | "local" | "readonly"
+                | "let" | "unset" | "wait" | "coproc" | "enable" => return false,
+                "-v" if has("test") || has("[") => return false,
+                // `printf -v name`: the option comes first.
+                "printf" => {
+                    if let Some(first) = tokens.get(i + 1).and_then(word)
+                        && (first.unclear.is_some() || first.text.starts_with('-'))
+                    {
+                        return false;
+                    }
+                }
+                // With literal names it sets only what it spells.
+                "export" => {
+                    let args = tokens[i + 1..].iter().map_while(word);
+                    for arg in args {
+                        if arg.unclear.is_some() || arg.glob || arg.text.contains('[') {
+                            return false;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    true
+}
+
+/// True when the script spells `name` only to read it (`$name`, `${name}`),
+/// as the variable of one `for name in`, or as the option `-name`.
+///
+/// Names without a lower-case letter are left alone: the shell changes
+/// `RANDOM`, `SECONDS`, `LINENO`, `REPLY` and their like by itself.
+fn is_loop_variable(script: &str, name: &str) -> bool {
+    let valid = !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(is_name_char)
+        && name.chars().any(|c| c.is_ascii_lowercase());
+    if !valid {
+        return false;
+    }
+    let plain = without_quoting(script);
+    let mut heads = 0;
+    for (at, _) in plain.match_indices(name) {
+        let (before, after) = (&plain[..at], &plain[at + name.len()..]);
+        if before.ends_with(is_name_char) || after.starts_with(is_name_char) {
+            // Part of another name.
+            continue;
+        }
+        let ends = |text: &str| {
+            text.chars()
+                .next()
+                .is_none_or(|c| c.is_whitespace() || ";&|)".contains(c))
+        };
+        let spaced = before.trim_end();
+        let rest = after.trim_start();
+        if before.ends_with("${") {
+            if !after.starts_with('}') {
+                return false;
+            }
+        } else if before.ends_with('$') {
+            // A read.
+        } else if spaced.len() < before.len()
+            && spaced.ends_with("for")
+            && !spaced[..spaced.len() - 3].ends_with(is_name_char)
+            && rest.len() < after.len()
+            && rest.starts_with("in")
+            && ends(&rest[2..])
+        {
+            heads += 1;
+        } else if before.ends_with('-')
+            && before[..before.len() - 1]
+                .chars()
+                .next_back()
+                .is_none_or(char::is_whitespace)
+            && ends(after)
+        {
+            // An option such as `-f`.
+        } else {
+            return false;
+        }
+    }
+    heads == 1
+}
+
+/// The words of a command (or the one word of a redirection) once for each
+/// value its loop variables can have. `None` when it uses no variable, or
+/// when a use cannot be followed: the words are then read as they are, and
+/// stay unclear.
+fn each_value(words: &[Word], loops: &[Loop], command: bool) -> Option<Vec<Vec<Word>>> {
+    let mut names: Vec<&str> = Vec::new();
+    for word in words {
+        if word.vars.is_empty() {
+            continue;
+        }
+        if word.other_unclear {
+            return None;
+        }
+        for used in &word.vars {
+            if !names.contains(&used.name.as_str()) {
+                names.push(&used.name);
+            }
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    // A `cd` in a loop is not followed, whatever its directory.
+    if words
+        .iter()
+        .any(|w| matches!(w.text.as_str(), "cd" | "chdir" | "pushd" | "popd"))
+    {
+        return None;
+    }
+    // Which program runs is not left to a variable: the risk check reads
+    // the command as it is written.
+    let program = words.iter().find(|w| {
+        !matches!(
+            w.raw.as_str(),
+            "!" | "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "time" | "{"
+        ) && assigned_value(w).is_none()
+    });
+    if let Some(program) = program.filter(|_| command) {
+        let name = program.text.rsplit('/').next().unwrap_or("");
+        if !program.vars.is_empty() || is_wrapper(name) || is_shell(name) || name == "eval" {
+            return None;
+        }
+    }
+    let mut choices: Vec<HashMap<&str, &Word>> = vec![HashMap::new()];
+    for name in names {
+        let values = &loops.iter().rev().find(|open| open.name == name)?.values;
+        if values.is_empty() || choices.len() * values.len() > MAX_LOOP_VARIANTS {
+            return None;
+        }
+        choices = choices
+            .iter()
+            .flat_map(|chosen| {
+                values.iter().map(move |value| {
+                    let mut chosen = chosen.clone();
+                    chosen.insert(name, value);
+                    chosen
+                })
+            })
+            .collect();
+    }
+    choices
+        .iter()
+        .map(|chosen| words.iter().map(|word| with_values(word, chosen)).collect())
+        .collect()
+}
+
+/// `word` with the value of each variable written in.
+fn with_values(word: &Word, chosen: &HashMap<&str, &Word>) -> Option<Word> {
+    if word.vars.is_empty() {
+        return Some(word.clone());
+    }
+    let own_pattern = word.glob || word.text.contains(['*', '?', '[']);
+    let mut text = word.text.clone();
+    let mut glob = word.glob;
+    for used in word.vars.iter().rev() {
+        let value = chosen.get(used.name.as_str())?;
+        if value.glob {
+            // `"$f"` for `for f in src/*.rs` is one of the files the
+            // pattern finds. Unquoted, a name with a space in it would
+            // come apart into other paths.
+            if !used.quoted || own_pattern {
+                return None;
+            }
+            glob = true;
+        } else if !used.quoted {
+            // The shell splits and expands an unquoted value again.
+            let simple = !value.text.is_empty()
+                && value
+                    .text
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_./+:,@%-".contains(c));
+            if !simple {
+                return None;
+            }
+        }
+        text.insert_str(used.at, &value.text);
+    }
+    Some(Word {
+        text,
+        glob,
+        unclear: None,
+        vars: Vec::new(),
+        ..word.clone()
+    })
+}
+
 /// `NAME=value` as an assignment; `"NAME"=value` is a command.
 fn assigned_value(word: &Word) -> Option<&str> {
     let (name, _) = word.raw.split_once('=')?;
@@ -1478,6 +1801,34 @@ mod tests {
     }
 
     #[test]
+    fn a_loop_over_known_words_is_read_word_by_word() {
+        assert_all_escape(
+            "terminal",
+            &[
+                "for f in /etc/passwd; do cat \"$f\"; done",
+                "for f in a.txt ../x; do cat $f; done",
+                "for f in links/*; do cat \"$f\"; done",
+                "for f in l*; do cat \"$f/passwd\"; done",
+                "for d in src; do cat \"$d/../../x\"; done",
+                "for d in links; do cat $d/passwd; done",
+                "for f in a.txt; do cat < \"links/$f/../passwd\"; done",
+                "for f in x; do echo hi > \"../$f\"; done",
+                "for a in src links; do for b in deep etc; do ls \"$a/$b\"; done; done",
+                "for o in -C; do tar cf x.tar $o /etc .; done",
+                "for f in a.txt; do X=\"../$f\" make; done",
+            ],
+        );
+        // An exported variable is handed on to every program.
+        let p = project();
+        let path = reach("terminal", "for PATH in /opt/x; do ls; done", &p.root);
+        assert!(
+            path.paths.iter().any(|(_, real)| real.starts_with("/opt")),
+            "{:?}",
+            path.paths
+        );
+    }
+
+    #[test]
     fn what_it_cannot_tell_is_reported() {
         let p = project();
         for call in [
@@ -1488,6 +1839,41 @@ mod tests {
             "cat $1",
             "cat $(echo L2V0Yw | base64 -d)",
             "for f in *; do cat $f; done",
+            "for f in a.txt; do cat \"$g\"; done",
+            // Outside the body the variable may never have been set.
+            "cat \"$f\"; for f in a.txt; do :; done",
+            "for f in a.txt; do :; done; cat \"$f\"",
+            "if false; then for f in a.txt; do echo do; done; fi\ncat \"$f/..\"",
+            // Something else may give it another value.
+            "for f in a.txt; do f=/etc/passwd; cat \"$f\"; done",
+            "for f in a.txt; do read f; cat \"$f\"; done",
+            "for f in a.txt; do read ? < a.txt; cat \"$f\"; done",
+            "x=foo; for f in a.txt; do printf -v ${x:0:1} /etc/passwd; cat \"$f\"; done",
+            "x=foo; for f in a.txt; do printf -v \"$y\" /etc/passwd; cat \"$f\"; done",
+            "for f in a.txt; do : ${f:=/etc/passwd}; cat \"$f\"; done",
+            "for f in a.txt; do : $((f=1)); cat \"$f\"; done",
+            "for f in a.txt; do [[ x -eq 0 ]]; cat \"$f\"; done",
+            "for f in a.txt; do export $x=/etc/passwd; cat \"$f\"; done",
+            "for f in a.txt; do eval \"$x\"; cat \"$f\"; done",
+            "for f in a.txt; do trap 'read f' EXIT; cat \"$f\"; done",
+            "g() { for f in a.txt; do :; done; }; cat \"$f\"",
+            "alias E=done\nfor f in a.txt; do :; E\ncat \"$f/..\"",
+            "for f in a.txt; do case x in do) :;; esac; done; cat \"$f\"",
+            "for f in a.txt; do for f in /etc/passwd; do :; done; cat \"$f\"; done",
+            "IFS=x; for f in ..x; do ls $f; done",
+            "for RANDOM in a.txt; do cat \"$RANDOM\"; done",
+            // A matched name can hold spaces, or anything else.
+            "for f in src/*; do cat $f; done",
+            "for f in 'a b'; do cat $f; done",
+            "for f in src/*; do cat \"$f\"/[x]; done",
+            "for d in src; do cd \"$d\"; done",
+            "for f in a.txt; do cat \"${f%.txt}\"; done",
+            "for f in $(ls); do cat \"$f\"; done",
+            // Which program runs is not left to a variable.
+            "for c in ls; do $c; done",
+            "for c in ls; do env $c; done",
+            "for c in ls; do X=1 \"$c\" src; done",
+            "for c in ls; do sh -c \"$c\"; done",
             "$CMD x",
             "cat $'\\x2fetc/passwd'",
             "cat {a,b}",
@@ -1564,6 +1950,14 @@ mod tests {
                 "cat *.txt src/*",
                 "test -f a.txt && echo yes || echo no",
                 "for i in 1 2 3; do echo $i; done",
+                "for f in src/*.rs; do wc -l \"$f\"; done",
+                "for f in a.txt src/x.rs; do grep -c fn $f; done",
+                "for f in *.txt; do\n  cp \"$f\" \"src/$f.bak\"\ndone",
+                "for d in src src/deep; do ls -la $d; done | head",
+                "for d in src; do for f in a.txt; do echo \"$d/$f\" >> \"$d/list\"; done; done",
+                "for f in a.txt; do if [ -f \"$f\" ]; then rm -f \"${f}\"; fi; done",
+                "for t in build test; do cargo $t --quiet; done",
+                "while true; do for f in a.txt; do cat \"$f\"; done; break; done",
                 "if [ $? -eq 0 ]; then echo ok; fi",
                 "echo \"$(date)\" $USER",
                 "cat > src/x.rs <<'EOF'\nuse /etc/x; don't $(care)\nEOF\ncargo build",
