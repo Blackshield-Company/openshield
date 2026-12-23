@@ -16,6 +16,15 @@ impl Tool for FsTool {
     }
 
     fn execute(&self, args: &str) -> Result<String> {
+        // A path with a space cannot survive the space-separated text form,
+        // so such calls arrive as the original JSON and run from its fields.
+        if args.trim_start().starts_with('{')
+            && let Ok(serde_json::Value::Object(fields)) =
+                serde_json::from_str::<serde_json::Value>(args.trim())
+            && let Some(result) = execute_fields(&fields)
+        {
+            return result;
+        }
         let parts: Vec<&str> = args.splitn(2, ' ').collect();
         if parts.len() < 2 {
             return Ok(USAGE.to_string());
@@ -36,6 +45,29 @@ impl Tool for FsTool {
             _ => Ok(format!("Unknown fs command: {}\n{}", cmd, USAGE)),
         }
     }
+}
+
+fn execute_fields(fields: &serde_json::Map<String, serde_json::Value>) -> Option<Result<String>> {
+    let text = |key: &str| fields.get(key).and_then(|v| v.as_str());
+    let number = |key: &str| {
+        fields.get(key).and_then(|v| {
+            v.as_u64()
+                .map(|n| n as usize)
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        })
+    };
+    let path = text("path")?;
+    Some(match text("operation")? {
+        "read" | "cat" => read_file_window(
+            path,
+            number("offset").unwrap_or(0),
+            number("limit").unwrap_or(DEFAULT_READ_LIMIT),
+        ),
+        "write" => write_path(path, text("content")?),
+        "list" => cmd_list(path),
+        "stat" => cmd_stat(path),
+        _ => return None,
+    })
 }
 
 const USAGE: &str = r#"Filesystem tool usage:
@@ -73,8 +105,28 @@ fn cmd_cat(args: &str) -> Result<String> {
     read_file_window(tokens[0], offset, limit)
 }
 
+/// Largest file `fs read` loads.
+const MAX_READ_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 pub(crate) fn read_file_window(path_str: &str, offset: usize, limit: usize) -> Result<String> {
     let path = expand_path(path_str);
+    // A device or pipe never ends (`/dev/zero`) or never answers (a FIFO),
+    // and a huge file would be loaded whole just to show a window of it.
+    let meta = fs::metadata(&path).with_context(|| format!("Failed to read {}", path.display()))?;
+    if meta.is_dir() {
+        anyhow::bail!("{} is a directory; use `fs list`.", path.display());
+    }
+    if !meta.is_file() {
+        anyhow::bail!("{} is not a regular file.", path.display());
+    }
+    if meta.len() > MAX_READ_FILE_BYTES {
+        anyhow::bail!(
+            "{} is {} MB, over the {} MB limit for reading. Search it instead, or cut out the part you need with a terminal command.",
+            path.display(),
+            meta.len() / (1024 * 1024),
+            MAX_READ_FILE_BYTES / (1024 * 1024)
+        );
+    }
     let content =
         fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
     Ok(format_file_window(
@@ -119,7 +171,11 @@ fn cmd_write(args: &str) -> Result<String> {
     if write_parts.len() < 2 {
         return Ok("Usage: fs write <path> <content>".to_string());
     }
-    let path = expand_path(write_parts[0]);
+    write_path(write_parts[0], write_parts[1])
+}
+
+fn write_path(path_str: &str, content: &str) -> Result<String> {
+    let path = expand_path(path_str);
 
     // Auto-create parent directories if needed
     if let Some(parent) = path.parent() {
@@ -127,8 +183,7 @@ fn cmd_write(args: &str) -> Result<String> {
             .with_context(|| format!("Failed to create directory for {}", path.display()))?;
     }
 
-    fs::write(&path, write_parts[1])
-        .with_context(|| format!("Failed to write {}", path.display()))?;
+    fs::write(&path, content).with_context(|| format!("Failed to write {}", path.display()))?;
     Ok(format!("Written successfully to {}", path.display()))
 }
 
@@ -287,26 +342,45 @@ fn cmd_glob(pattern: &str) -> Result<String> {
     let mut results = Vec::new();
     const MAX_RESULTS: usize = 100;
 
-    // Simple glob: split into base dir and pattern
-    let (base, pat) = if let Some(last_slash) = expanded.rfind('/') {
-        let base = &expanded[..last_slash + 1];
-        let pat = &expanded[last_slash + 1..];
-        (base.to_string(), pat.to_string())
-    } else {
-        (".".to_string(), expanded.clone())
+    // The directory part before the first wildcard is where the walk
+    // starts; the rest is matched against each path below it.
+    let parts: Vec<&str> = expanded.split('/').collect();
+    let first_wild = parts
+        .iter()
+        .position(|part| part.contains(['*', '?']))
+        .unwrap_or(parts.len().saturating_sub(1));
+    let base = match parts[..first_wild].join("/") {
+        base if base.is_empty() && expanded.starts_with('/') => "/".to_string(),
+        base if base.is_empty() => ".".to_string(),
+        base => base,
     };
-
+    let pat = parts[first_wild..].join("/");
     let base_path = expand_path(&base);
-    let regex_pat = glob_to_regex(&pat);
-    let re = regex::Regex::new(&regex_pat)?;
+    // A bare name pattern (`*.rs`) matches that name at any depth, as before;
+    // a pattern with directories (`src/**/*.rs`, `*/mod.rs`) matches the path.
+    let by_path = pat.contains('/');
+    let re = regex::Regex::new(&if by_path {
+        glob_path_to_regex(&pat)
+    } else {
+        glob_to_regex(&pat)
+    })?;
 
     for entry in WalkDir::new(&base_path)
-        .max_depth(5)
+        .max_depth(if pat.contains("**") { 16 } else { 5 })
+        .sort_by_file_name()
         .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !is_bulk_dir(e))
         .filter_map(|e| e.ok())
     {
-        let name = entry.file_name().to_string_lossy();
-        if re.is_match(&name) {
+        let matched = if by_path {
+            entry
+                .path()
+                .strip_prefix(&base_path)
+                .is_ok_and(|rel| re.is_match(&rel.to_string_lossy().replace('\\', "/")))
+        } else {
+            re.is_match(&entry.file_name().to_string_lossy())
+        };
+        if matched {
             results.push(entry.path().display().to_string());
             if results.len() >= MAX_RESULTS {
                 break;
@@ -342,7 +416,9 @@ fn cmd_find(args: &str) -> Result<String> {
     let mut results = Vec::new();
     for entry in WalkDir::new(&path)
         .max_depth(5)
+        .sort_by_file_name()
         .into_iter()
+        .filter_entry(|e| e.depth() == 0 || !is_bulk_dir(e))
         .filter_map(|e| e.ok())
     {
         let entry_name = entry.file_name().to_string_lossy();
@@ -388,6 +464,43 @@ fn format_time(unix_secs: u64) -> String {
     dt.format("%Y-%m-%d %H:%M").to_string()
 }
 
+/// Version-control data and build output: thousands of entries that are
+/// never what a search is after and would use up the result limit.
+fn is_bulk_dir(entry: &walkdir::DirEntry) -> bool {
+    entry.file_type().is_dir()
+        && matches!(
+            entry.file_name().to_str(),
+            Some(".git" | "target" | "node_modules" | ".venv" | "__pycache__")
+        )
+}
+
+/// A glob with directories as a regex over a `/`-separated relative path:
+/// `**/` is any number of directories, `*` and `?` stay inside one name.
+fn glob_path_to_regex(pattern: &str) -> String {
+    let mut regex = String::from("^");
+    let mut rest = pattern;
+    while let Some(ch) = rest.chars().next() {
+        if let Some(after) = rest.strip_prefix("**/") {
+            regex.push_str("(?:.*/)?");
+            rest = after;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("**") {
+            regex.push_str(".*");
+            rest = after;
+            continue;
+        }
+        match ch {
+            '*' => regex.push_str("[^/]*"),
+            '?' => regex.push_str("[^/]"),
+            c => regex.push_str(&regex::escape(&c.to_string())),
+        }
+        rest = &rest[ch.len_utf8()..];
+    }
+    regex.push('$');
+    regex
+}
+
 fn glob_to_regex(pattern: &str) -> String {
     let mut regex = String::from("^");
     for ch in pattern.chars() {
@@ -410,6 +523,33 @@ fn glob_to_regex(pattern: &str) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn glob_with_directories_matches_paths_and_skips_build_output() {
+        let dir = std::env::temp_dir().join(format!("openshield_glob_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for file in [
+            "src/a.rs",
+            "src/deep/er/b.rs",
+            "src/notes.md",
+            "target/debug/c.rs",
+        ] {
+            let path = dir.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "x").unwrap();
+        }
+        let root = dir.to_string_lossy();
+
+        let out = cmd_glob(&format!("{root}/src/**/*.rs")).unwrap();
+        assert!(out.contains("a.rs") && out.contains("b.rs"), "{out}");
+        assert!(!out.contains("notes.md"), "{out}");
+
+        // A bare name still matches at any depth, but not inside target/.
+        let out = cmd_glob(&format!("{root}/*.rs")).unwrap();
+        assert!(out.contains("b.rs"), "{out}");
+        assert!(!out.contains("c.rs"), "{out}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     fn temp_dir() -> String {
         use std::sync::atomic::{AtomicU64, Ordering};

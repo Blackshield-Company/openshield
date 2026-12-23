@@ -115,11 +115,20 @@ impl ResponseCache {
                 .inner
                 .lock()
                 .map_err(|e| anyhow::anyhow!("Cache lock poisoned: {}", e))?;
-            // Evict oldest entries if we're at the limit (simple FIFO: remove first key)
+            // At the limit: drop what has expired, then whatever expires
+            // soonest. (A HashMap has no "first" entry to drop.)
             if map.len() >= MAX_CACHE_ENTRIES && !map.contains_key(key) {
-                let first_key = map.keys().next().cloned();
-                if let Some(k) = first_key {
-                    map.remove(&k);
+                let now = current_timestamp_secs();
+                map.retain(|_, cached| cached.expires_at > now);
+                while map.len() >= MAX_CACHE_ENTRIES {
+                    let soonest = map
+                        .iter()
+                        .min_by_key(|(_, cached)| cached.expires_at)
+                        .map(|(k, _)| k.clone());
+                    match soonest {
+                        Some(k) => map.remove(&k),
+                        None => break,
+                    };
                 }
             }
             map.insert(key.to_string(), entry);
@@ -140,11 +149,13 @@ impl ResponseCache {
         let map = inner
             .lock()
             .map_err(|e| anyhow::anyhow!("Cache lock poisoned: {}", e))?;
-        let json =
-            serde_json::to_string_pretty(&*map).with_context(|| "Failed to serialize cache")?;
+        let json = serde_json::to_string(&*map).with_context(|| "Failed to serialize cache")?;
         let cache_file = cache_file.to_path_buf();
         drop(map);
-        fs::write(&cache_file, json)
+        // Model replies can quote anything the session saw: owner-only, and
+        // written to a temp file then renamed so a reader in another process
+        // never sees half a file.
+        crate::config::write_private(&cache_file, json)
             .with_context(|| format!("Failed to write cache file: {:?}", cache_file))?;
         Ok(())
     }

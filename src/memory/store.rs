@@ -107,12 +107,51 @@ fn map_audit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditRecord> {
     })
 }
 
+/// `%text%` for a LIKE search, with the user's own `%`, `_` and `\\` taken
+/// literally (queries use `ESCAPE '\\'`).
+fn like_pattern(query: &str) -> String {
+    let mut pattern = String::with_capacity(query.len() + 2);
+    pattern.push('%');
+    for ch in query.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    pattern
+}
+
+/// Best-effort chmod 600 of a data file and SQLite's side files.
+fn restrict_to_owner(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if path.to_str() == Some(":memory:") {
+            return;
+        }
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            let file = std::path::PathBuf::from(name);
+            if file.is_file() {
+                let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 impl MemoryStore {
     pub fn new(db_path: &Path) -> Result<Self> {
         std::fs::create_dir_all(db_path.parent().unwrap_or(Path::new(".")))
             .context("Failed to create memory directory")?;
 
         let conn = Connection::open(db_path).context("Failed to open memory database")?;
+        // Prompts, tool arguments and tool output live here, some of it
+        // secret: keep the file to its owner, like config.toml and the log.
+        restrict_to_owner(db_path);
 
         let store = Self { conn };
         store.init_tables()?;
@@ -389,12 +428,12 @@ impl MemoryStore {
         project_path: &str,
         limit: usize,
     ) -> Result<Vec<Message>> {
-        let pattern = format!("%{}%", query);
+        let pattern = like_pattern(query);
         let mut stmt = self.conn.prepare(
             "SELECT m.id, m.session_id, m.role, m.content, m.created_at, m.tokens_used
              FROM messages m
              JOIN sessions s ON m.session_id = s.id
-             WHERE m.content LIKE ?1 AND s.project_path = ?2
+             WHERE m.content LIKE ?1 ESCAPE '\\' AND s.project_path = ?2
              ORDER BY m.created_at DESC
              LIMIT ?3",
         )?;
@@ -604,11 +643,11 @@ impl MemoryStore {
     }
 
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<Message>> {
-        let pattern = format!("%{query}%");
+        let pattern = like_pattern(query);
         let mut stmt = self.conn.prepare(
             "SELECT id, session_id, role, content, created_at, tokens_used 
              FROM messages 
-             WHERE content LIKE ?1 
+             WHERE content LIKE ?1 ESCAPE '\\' 
              ORDER BY created_at DESC 
              LIMIT ?2",
         )?;
@@ -1146,13 +1185,23 @@ impl MemoryStore {
             "SELECT
                 s.model,
                 COUNT(DISTINCT s.id) as session_count,
-                COUNT(m.id) as message_count,
-                COALESCE(SUM(m.tokens_used), 0) as total_tokens,
-                COUNT(tc.id) as tool_call_count,
-                SUM(CASE WHEN tc.success = 1 THEN 1 ELSE 0 END) as successful_tool_calls
+                COALESCE(SUM(m.message_count), 0) as message_count,
+                COALESCE(SUM(m.total_tokens), 0) as total_tokens,
+                COALESCE(SUM(tc.tool_call_count), 0) as tool_call_count,
+                COALESCE(SUM(tc.successful), 0) as successful_tool_calls
              FROM sessions s
-             LEFT JOIN messages m ON s.id = m.session_id
-             LEFT JOIN tool_calls tc ON s.id = tc.session_id
+             LEFT JOIN (
+                SELECT session_id,
+                       COUNT(*) as message_count,
+                       COALESCE(SUM(tokens_used), 0) as total_tokens
+                FROM messages GROUP BY session_id
+             ) m ON s.id = m.session_id
+             LEFT JOIN (
+                SELECT session_id,
+                       COUNT(*) as tool_call_count,
+                       SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END) as successful
+                FROM tool_calls GROUP BY session_id
+             ) tc ON s.id = tc.session_id
              GROUP BY s.model
              ORDER BY session_count DESC",
         )?;
@@ -1354,6 +1403,56 @@ fn calculate_p95(values: &[u64]) -> u64 {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn search_takes_percent_and_underscore_literally() {
+        let store = create_test_store();
+        store.create_session("s", "m", "general").unwrap();
+        store
+            .save_message(&create_test_message(
+                "s",
+                "1",
+                "user",
+                "progress is 100% today",
+            ))
+            .unwrap();
+        store
+            .save_message(&create_test_message(
+                "s",
+                "2",
+                "user",
+                "progress is 1000 today",
+            ))
+            .unwrap();
+        let hits = store.search_messages("100%", 10).unwrap();
+        assert_eq!(hits.len(), 1, "% must not act as a wildcard");
+        assert_eq!(hits[0].id, "1");
+    }
+
+    #[test]
+    fn model_usage_counts_each_message_and_tool_call_once() {
+        let store = create_test_store();
+        store.create_session("s", "model-x", "general").unwrap();
+        for id in ["1", "2", "3"] {
+            store
+                .save_message(&create_test_message("s", id, "user", "hello"))
+                .unwrap();
+        }
+        for n in 0..2 {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO tool_calls (id, session_id, tool_name, args, result, success, created_at)
+                     VALUES (?1, 's', 'fs', '', '', 1, '2026-01-01T00:00:00Z')",
+                    params![format!("t{n}")],
+                )
+                .unwrap();
+        }
+        let stats = store.get_model_usage_stats().unwrap();
+        let row = stats.iter().find(|s| s.model == "model-x").unwrap();
+        // The old three-way join reported 6 messages and 6 tool calls.
+        assert_eq!((row.message_count, row.tool_call_count), (3, 2));
+    }
 
     fn create_test_store() -> MemoryStore {
         static COUNTER: AtomicU64 = AtomicU64::new(0);

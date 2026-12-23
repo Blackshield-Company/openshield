@@ -38,6 +38,21 @@ pub struct SkillRegistry {
     skills_dir: PathBuf,
 }
 
+/// True when `trigger` occurs in `text` as whole words: "git" must not fire
+/// on "digit", nor "test" on "latest". An empty trigger never matches.
+fn contains_word(text: &str, trigger: &str) -> bool {
+    let trigger = trigger.trim();
+    if trigger.is_empty() {
+        return false;
+    }
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(trigger).any(|(start, found)| {
+        let before = text[..start].chars().next_back();
+        let after = text[start + found.len()..].chars().next();
+        !before.is_some_and(is_word) && !after.is_some_and(is_word)
+    })
+}
+
 impl SkillRegistry {
     /// Create a new skill registry and load all skills from disk.
     pub fn new(skills_dir: PathBuf) -> Result<Self> {
@@ -118,7 +133,7 @@ impl SkillRegistry {
         let mut seen = std::collections::HashSet::new();
 
         for (trigger, indices) in &self.trigger_index {
-            if query_lower.contains(trigger) {
+            if contains_word(&query_lower, trigger) {
                 for &idx in indices {
                     if seen.insert(idx) {
                         triggered.push(&self.skills[idx]);
@@ -127,6 +142,9 @@ impl SkillRegistry {
             }
         }
 
+        // The index is a hash map; without a fixed order the injected skills,
+        // and with them the system prompt, would change from run to run.
+        triggered.sort_by(|a, b| a.name.cmp(&b.name));
         triggered
     }
 
@@ -217,6 +235,17 @@ pub fn format_skills_prompt(skills: &[&Skill]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn triggers_match_whole_words_only() {
+        assert!(contains_word("please run git status", "git"));
+        assert!(contains_word("git", "git"));
+        assert!(contains_word("fix the code review, now", "code review"));
+        assert!(!contains_word("the last digit is wrong", "git"));
+        assert!(!contains_word("the latest build", "test"));
+        assert!(!contains_word("anything", ""));
+        assert!(!contains_word("anything", "  "));
+    }
 
     #[test]
     fn test_parse_frontmatter_valid() {

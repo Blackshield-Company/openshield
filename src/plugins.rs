@@ -39,24 +39,24 @@ impl crate::tools::Tool for PluginTool {
         })?;
         let mut cmd = std::process::Command::new(interpreter);
         cmd.arg(&self.path);
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("Failed to spawn plugin '{}'", self.name))?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            stdin
-                .write_all(args.as_bytes())
-                .with_context(|| format!("Failed to write to plugin '{}'", self.name))?;
-        }
-
-        let output = child
-            .wait_with_output()
-            .with_context(|| format!("Plugin '{}' failed", self.name))?;
+        // Tracked and time-limited like every other tool process: a hook
+        // that hangs must not wedge the turn or outlive it.
+        let output = crate::process::output_with_input(
+            &mut cmd,
+            args.as_bytes().to_vec(),
+            Some(PLUGIN_TIMEOUT),
+        )
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                anyhow::anyhow!(
+                    "Plugin '{}' stopped: no result after {}s",
+                    self.name,
+                    PLUGIN_TIMEOUT.as_secs()
+                )
+            } else {
+                anyhow::Error::new(e).context(format!("Plugin '{}' failed", self.name))
+            }
+        })?;
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
@@ -72,6 +72,9 @@ impl crate::tools::Tool for PluginTool {
         Ok(stdout)
     }
 }
+
+/// Longest a plugin hook may run.
+const PLUGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Registry of loaded plugins.
 #[derive(Debug, Default)]

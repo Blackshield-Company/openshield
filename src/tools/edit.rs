@@ -426,6 +426,32 @@ fn replacement_match_error(path: &str, content: &str, old: &str, kind: &str) -> 
     None
 }
 
+/// Join edited lines the way `original` was written: its line ending (CRLF
+/// or LF) and its final newline, if it had one.
+fn join_lines_like<S: AsRef<str>>(original: &str, lines: &[S]) -> String {
+    let eol = if original.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut out = String::with_capacity(original.len());
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            out.push_str(eol);
+        }
+        out.push_str(line.as_ref());
+    }
+    if !lines.is_empty() && (original.ends_with('\n') || original.is_empty()) {
+        out.push_str(eol);
+    }
+    out
+}
+
+/// `~/x` as a path under the home directory, like the fs tool reads it.
+fn expand_user_path(path: &str) -> String {
+    shellexpand::tilde(path).into_owned()
+}
+
 pub struct EditTool;
 
 impl Tool for EditTool {
@@ -439,6 +465,14 @@ impl Tool for EditTool {
 
     fn execute(&self, args: &str) -> Result<String> {
         if args.trim_start().starts_with('{') {
+            // Arguments the text form cannot carry (a path with a space, text
+            // containing the ` ||| ` separator) arrive as the original JSON.
+            if let Ok(serde_json::Value::Object(fields)) =
+                serde_json::from_str::<serde_json::Value>(args.trim())
+                && let Some(result) = self.execute_fields(&fields)
+            {
+                return result;
+            }
             return Ok("Invalid edit arguments: provide operation and file; write requires new_string, while replace/patch require old_string and new_string. Use fs for reads.".to_string());
         }
         let parts: Vec<&str> = args.splitn(2, ' ').collect();
@@ -463,6 +497,35 @@ impl Tool for EditTool {
 }
 
 impl EditTool {
+    /// Run from the named fields of a tool call, with no text splitting.
+    fn execute_fields(
+        &self,
+        fields: &serde_json::Map<String, serde_json::Value>,
+    ) -> Option<Result<String>> {
+        let text = |key: &str| fields.get(key).and_then(|v| v.as_str());
+        let file = text("file").or_else(|| text("path"))?;
+        let old = text("old_string").or_else(|| text("old_lines"));
+        let new = text("new_string")
+            .or_else(|| text("content"))
+            .or_else(|| text("new_lines"));
+        let operation = text("operation").unwrap_or(match (old, new) {
+            (Some(_), _) => "replace",
+            (None, Some(_)) => "write",
+            (None, None) => "read",
+        });
+        match operation {
+            "read" => Some(super::fs::read_file_window(
+                file,
+                0,
+                super::fs::DEFAULT_READ_LIMIT,
+            )),
+            "write" => Some(self.write_to(file, new?)),
+            "replace" => Some(self.replace_exact(file, old?, new?, "String", "Replaced in")),
+            "patch" => Some(self.replace_exact(file, old?, new?, "Patch context", "Patched")),
+            _ => None,
+        }
+    }
+
     fn read_file(&self, args: &str) -> Result<String> {
         let tokens: Vec<&str> = args.split_whitespace().collect();
         let Some(path) = tokens.first() else {
@@ -485,8 +548,11 @@ impl EditTool {
             return Ok("Usage: edit write <path> <content>".to_string());
         }
 
-        let path = parts[0];
-        let content = parts[1];
+        self.write_to(parts[0], parts[1])
+    }
+
+    fn write_to(&self, path: &str, content: &str) -> Result<String> {
+        let path = &expand_user_path(path);
 
         // Create parent dirs if needed
         if let Some(parent) = Path::new(path).parent() {
@@ -522,23 +588,38 @@ impl EditTool {
             return Ok("Usage: edit replace <path> <old_string> ||| <new_string>".to_string());
         }
 
-        let path = path_parts[0];
-        let old_str = path_parts[1];
-        let new_str = parts[1];
+        self.replace_exact(
+            path_parts[0],
+            path_parts[1],
+            parts[1],
+            "String",
+            "Replaced in",
+        )
+    }
 
+    /// Replace the single occurrence of `old` in `path` with `new`.
+    fn replace_exact(
+        &self,
+        path: &str,
+        old: &str,
+        new: &str,
+        kind: &str,
+        done: &str,
+    ) -> Result<String> {
+        let path = &expand_user_path(path);
         let content =
             fs::read_to_string(path).with_context(|| format!("Failed to read {}", path))?;
 
-        if let Some(error) = replacement_match_error(path, &content, old_str, "String") {
+        if let Some(error) = replacement_match_error(path, &content, old, kind) {
             return Ok(error);
         }
 
         backup_before_edit(Path::new(path))?;
 
-        let new_content = content.replacen(old_str, new_str, 1);
+        let new_content = content.replacen(old, new, 1);
         fs::write(path, new_content).with_context(|| format!("Failed to write {}", path))?;
 
-        Ok(format!("Replaced in {}", path))
+        Ok(format!("{} {}", done, path))
     }
 
     fn apply_patch(&self, args: &str) -> Result<String> {
@@ -558,23 +639,13 @@ impl EditTool {
             return Ok("Usage: edit patch <path> <old_lines> ||| <new_lines>".to_string());
         }
 
-        let path = path_parts[0];
-        let old_lines = path_parts[1];
-        let new_lines = parts[1];
-
-        let content =
-            fs::read_to_string(path).with_context(|| format!("Failed to read {}", path))?;
-
-        if let Some(error) = replacement_match_error(path, &content, old_lines, "Patch context") {
-            return Ok(error);
-        }
-
-        backup_before_edit(Path::new(path))?;
-
-        let new_content = content.replacen(old_lines, new_lines, 1);
-        fs::write(path, new_content).with_context(|| format!("Failed to write {}", path))?;
-
-        Ok(format!("Patched {}", path))
+        self.replace_exact(
+            path_parts[0],
+            path_parts[1],
+            parts[1],
+            "Patch context",
+            "Patched",
+        )
     }
 
     /// Apply a unified diff (git diff format) to a file.
@@ -648,6 +719,36 @@ impl EditTool {
             );
         }
 
+        // Every context and removed line must be what the file holds at that
+        // place. A hunk made against an older copy would otherwise delete
+        // whatever now sits at those line numbers.
+        for (old_start, _new_start, hunk_body) in &hunks {
+            let mut at = old_start.saturating_sub(1);
+            for hunk_line in hunk_body {
+                let expected = if let Some(rest) = hunk_line.strip_prefix('-') {
+                    rest
+                } else if let Some(rest) = hunk_line.strip_prefix(' ') {
+                    rest
+                } else if hunk_line.is_empty() {
+                    // A blank context line whose leading space was trimmed.
+                    ""
+                } else {
+                    continue;
+                };
+                let found = file_lines.get(at).copied();
+                if found.map(|line| line.trim_end_matches('\r')) != Some(expected) {
+                    return Ok(format!(
+                        "Diff does not match {} at line {}: expected `{}`, found `{}`. No edit was made; read the file again and rebuild the diff.",
+                        path,
+                        at + 1,
+                        expected,
+                        found.unwrap_or("<end of file>")
+                    ));
+                }
+                at += 1;
+            }
+        }
+
         // Process hunks in reverse order (by old_start descending) so line numbers don't shift
         hunks.sort_by_key(|b| std::cmp::Reverse(b.0));
 
@@ -667,7 +768,7 @@ impl EditTool {
                     // Insert after current position
                     result_lines.insert(idx, rest.to_string());
                     offset += 1; // we added a line, so advance
-                } else if hunk_line.starts_with(' ') {
+                } else if hunk_line.starts_with(' ') || hunk_line.is_empty() {
                     // Context line — just advance
                     offset += 1;
                 }
@@ -676,7 +777,7 @@ impl EditTool {
 
         backup_before_edit(Path::new(path))?;
 
-        let new_content = result_lines.join("\n");
+        let new_content = join_lines_like(&file_content, &result_lines);
         fs::write(path, new_content).with_context(|| format!("Failed to write {}", path))?;
 
         Ok(format!("Applied diff to {} ({} hunks)", path, hunk_count))
@@ -689,13 +790,23 @@ impl EditTool {
     /// <new content>
     fn rewrite_file(&self, args: &str) -> Result<String> {
         // First line is path, rest is content
-        let mut lines = args.lines();
-        let path = lines.next().unwrap_or("").trim();
+        let path = args.lines().next().unwrap_or("").trim();
         if path.is_empty() {
             return Ok("Usage: edit rewrite <path>\n<new content>".to_string());
         }
 
-        let content: String = lines.collect::<Vec<_>>().join("\n");
+        // Everything after the path line, as given. A text file ends with a
+        // newline unless the one being replaced did not.
+        let mut content = args
+            .split_once('\n')
+            .map(|(_, rest)| rest)
+            .unwrap_or("")
+            .to_string();
+        let keep_bare_end =
+            fs::read_to_string(path).is_ok_and(|old| !old.is_empty() && !old.ends_with('\n'));
+        if !content.is_empty() && !content.ends_with('\n') && !keep_bare_end {
+            content.push('\n');
+        }
 
         // Create parent dirs if needed
         if let Some(parent) = Path::new(path).parent() {
@@ -777,7 +888,7 @@ impl EditTool {
         let new_lines_vec: Vec<&str> = new_lines.lines().collect();
         file_lines.splice(start_idx..=end_idx.min(file_lines.len() - 1), new_lines_vec);
 
-        let new_content = file_lines.join("\n");
+        let new_content = join_lines_like(&content, &file_lines);
         fs::write(path, new_content).with_context(|| format!("Failed to write {}", path))?;
 
         Ok(format!(
@@ -861,6 +972,88 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, vec![b'x'; size]).unwrap();
         path
+    }
+
+    #[test]
+    fn json_calls_keep_paths_with_spaces_and_separator_text_whole() {
+        let dir = temp_dir();
+        let file = format!("{}/My Notes.md", dir);
+        let call = |value: serde_json::Value| {
+            let raw = value.to_string();
+            EditTool
+                .execute(&crate::tools::normalize_tool_args("edit", &raw))
+                .expect("edit runs")
+        };
+
+        call(serde_json::json!({"operation": "write", "file": file, "new_string": "a ||| b\n"}));
+        assert_eq!(fs::read_to_string(&file).expect("written"), "a ||| b\n");
+        assert!(!Path::new(&format!("{}/My", dir)).exists());
+
+        // The separator inside old_string must not split the call.
+        call(serde_json::json!({
+            "operation": "replace", "file": file,
+            "old_string": "a ||| b", "new_string": "c"
+        }));
+        assert_eq!(fs::read_to_string(&file).expect("replaced"), "c\n");
+
+        let read = crate::tools::fs::FsTool
+            .execute(&crate::tools::normalize_tool_args(
+                "fs",
+                &serde_json::json!({"operation": "read", "path": file, "offset": 0, "limit": 5})
+                    .to_string(),
+            ))
+            .expect("fs reads");
+        assert!(read.contains("| c"), "{read}");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn line_edits_keep_line_endings_and_final_newline() {
+        let dir = temp_dir();
+        let unix = format!("{}/unix.txt", dir);
+        fs::write(&unix, "a\nb\nc\n").unwrap();
+        EditTool
+            .execute(&format!("lines {} 2-2 ||| B", unix))
+            .unwrap();
+        assert_eq!(fs::read_to_string(&unix).unwrap(), "a\nB\nc\n");
+
+        let dos = format!("{}/dos.txt", dir);
+        fs::write(&dos, "a\r\nb\r\nc\r\n").unwrap();
+        EditTool
+            .execute(&format!("lines {} 2-2 ||| B", dos))
+            .unwrap();
+        assert_eq!(fs::read_to_string(&dos).unwrap(), "a\r\nB\r\nc\r\n");
+
+        let fresh = format!("{}/fresh.txt", dir);
+        EditTool
+            .execute(&format!("rewrite {}\nline one\nline two", fresh))
+            .unwrap();
+        assert_eq!(fs::read_to_string(&fresh).unwrap(), "line one\nline two\n");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn stale_diff_is_refused_without_editing() {
+        let dir = temp_dir();
+        let file = format!("{}/f.txt", dir);
+        let original = "one\ntwo\nthree\nfour\n";
+        fs::write(&file, original).unwrap();
+        // The hunk claims line 2 is "three": made against another version.
+        let out = EditTool
+            .execute(&format!("diff {}\n@@ -2,1 +2,1 @@\n-three\n+THREE", file))
+            .unwrap();
+        assert!(out.contains("does not match"), "{out}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+
+        let out = EditTool
+            .execute(&format!("diff {}\n@@ -3,1 +3,1 @@\n-three\n+THREE", file))
+            .unwrap();
+        assert!(out.contains("Applied diff"), "{out}");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "one\ntwo\nTHREE\nfour\n"
+        );
+        cleanup(&dir);
     }
 
     #[test]
@@ -1080,7 +1273,7 @@ mod tests {
 
         assert!(result.contains("Rewrote"));
         let content = fs::read_to_string(&path).unwrap();
-        assert_eq!(content, "brand new content");
+        assert_eq!(content, "brand new content\n");
         cleanup(&dir);
     }
 

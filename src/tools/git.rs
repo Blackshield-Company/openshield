@@ -73,6 +73,7 @@ fn is_unsafe_git_option(arg: &str) -> bool {
             | "--exec-path"
             | "--upload-pack"
             | "--receive-pack"
+            | "--exec"
             | "--config-env"
             | "-c"
     ) || (name.starts_with("--output") && name.len() > "--output".len())
@@ -166,8 +167,20 @@ impl Tool for GitTool {
                 if rest.is_empty() {
                     return Ok("Usage: git checkout <branch>".to_string());
                 }
+                // `checkout <branch>` or `checkout -- <file>`; no options,
+                // so `-f` and `.` cannot throw the working tree away unseen.
+                let args = match split_git_args(rest) {
+                    Ok(args) => args,
+                    Err(error) => return Ok(error),
+                };
+                if args.iter().any(|a| a.starts_with('-') && a != "--") || args[..] == ["."] {
+                    return Ok(
+                        "Usage: git checkout <branch> | git checkout -- <file>. Options and `.` are not accepted here."
+                            .to_string(),
+                    );
+                }
                 let mut command = Self::git_cmd(&work_dir);
-                command.args(["checkout", rest]);
+                command.arg("checkout").args(args);
                 command
             }
             "commit" => {
@@ -191,8 +204,12 @@ impl Tool for GitTool {
                 command
             }
             "show" => {
+                let args = match split_git_args(rest) {
+                    Ok(args) => args,
+                    Err(error) => return Ok(error),
+                };
                 let mut command = Self::git_cmd(&work_dir);
-                command.args(["show", "--stat", rest]);
+                command.args(["show", "--stat"]).args(args);
                 command
             }
             "stage-all" => {
@@ -203,9 +220,10 @@ impl Tool for GitTool {
             "push" => {
                 let mut command = Self::git_cmd(&work_dir);
                 command.arg("push");
-                if !rest.is_empty() {
-                    command.args(rest.split_whitespace());
-                }
+                match split_git_args(rest) {
+                    Ok(args) => command.args(args),
+                    Err(error) => return Ok(error),
+                };
                 command
             }
             "branch-create" => {
@@ -244,6 +262,9 @@ impl GitTool {
     fn git_cmd(dir: &std::path::Path) -> Command {
         let mut c = Command::new("git");
         c.current_dir(dir);
+        // Nobody can answer a credential or passphrase prompt here; without
+        // this an HTTPS push waits on the terminal until the tool times out.
+        c.env("GIT_TERMINAL_PROMPT", "0");
         c
     }
 
@@ -343,6 +364,22 @@ impl GitTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn options_that_run_programs_are_refused_for_push_and_show() {
+        for args in [
+            "--output=/tmp/x HEAD",
+            "--receive-pack=sh origin",
+            "--exec=sh origin",
+            "--upload-pack sh origin",
+        ] {
+            assert!(split_git_args(args).is_err(), "{args} must be refused");
+        }
+        assert_eq!(
+            split_git_args("origin feature/x").unwrap(),
+            ["origin", "feature/x"]
+        );
+    }
 
     #[test]
     fn unsafe_git_options_are_refused() {

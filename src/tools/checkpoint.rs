@@ -129,14 +129,19 @@ impl CheckpointStack {
     }
 }
 
-/// Create a git stash checkpoint.
-/// Returns the stash ref (e.g. "stash@{0}") on success.
+fn git(args: &[&str]) -> Result<std::process::Output> {
+    Command::new("git")
+        .args(args)
+        .output()
+        .with_context(|| format!("Failed to run git {}", args.join(" ")))
+}
+
+/// Create a git stash checkpoint and leave the working tree as it was.
+/// Returns the stash commit (stable while other stashes come and go), or
+/// "clean" when there was nothing to save.
 pub fn stash_checkpoint(name: &str) -> Result<String> {
     let msg = format!("openshield-checkpoint: {}", name);
-    let output = Command::new("git")
-        .args(["stash", "push", "-m", &msg, "--include-untracked"])
-        .output()
-        .context("Failed to run git stash push")?;
+    let output = git(&["stash", "push", "-m", &msg, "--include-untracked"])?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     // Git returns success (0) but prints "No local changes to save" to stdout when clean.
@@ -149,62 +154,76 @@ pub fn stash_checkpoint(name: &str) -> Result<String> {
         anyhow::bail!("git stash failed: {}", stderr);
     }
 
-    // Get the stash ref we just created
-    let list = Command::new("git")
-        .args(["stash", "list"])
-        .output()
-        .context("Failed to list stashes")?;
-
-    let list_str = String::from_utf8_lossy(&list.stdout);
-    // Find the first stash with our message
-    for line in list_str.lines() {
-        if line.contains(&msg)
-            && let Some(ref_part) = line.split(':').next()
-        {
-            return Ok(ref_part.trim().to_string());
-        }
-    }
-
-    // Fallback
-    Ok("stash@{0}".to_string())
-}
-
-/// Restore from a stash ref.
-pub fn restore_stash(stash_ref: &str) -> Result<String> {
-    if stash_ref == "clean" {
-        // Just reset to HEAD to discard any current changes
-        let output = Command::new("git")
-            .args(["reset", "--hard", "HEAD"])
-            .output()
-            .context("Failed to run git reset --hard")?;
-        if !output.status.success() {
-            anyhow::bail!(
-                "git reset failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        return Ok("Restored clean state".to_string());
-    }
-
-    // First reset hard to clear current changes
-    let _ = Command::new("git")
-        .args(["reset", "--hard", "HEAD"])
-        .output();
-
-    // Apply the stash
-    let output = Command::new("git")
-        .args(["stash", "apply", stash_ref])
-        .output()
-        .context("Failed to run git stash apply")?;
-
-    if !output.status.success() {
+    let rev = git(&["rev-parse", "stash@{0}"])?;
+    let commit = String::from_utf8_lossy(&rev.stdout).trim().to_string();
+    if !rev.status.success() || commit.is_empty() {
         anyhow::bail!(
-            "git stash apply failed: {}",
-            String::from_utf8_lossy(&output.stderr)
+            "checkpoint saved as a stash, but its id could not be read; \
+             run `git stash pop` to get your changes back"
         );
     }
 
-    Ok(format!("Restored from {}", stash_ref))
+    // `stash push` also took the changes out of the tree. A checkpoint is a
+    // snapshot, so put them straight back; the stash entry stays as the copy.
+    let mut applied = git(&["stash", "apply", "--index", &commit])?;
+    if !applied.status.success() {
+        applied = git(&["stash", "apply", &commit])?;
+    }
+    if !applied.status.success() {
+        anyhow::bail!(
+            "checkpoint saved, but your changes could not be put back: {}\n\
+             They are safe in the stash; run `git stash pop` to restore them.",
+            String::from_utf8_lossy(&applied.stderr).trim()
+        );
+    }
+    Ok(commit)
+}
+
+/// Restore from a checkpoint. Whatever is in the tree now is stashed first
+/// ("openshield-before-restore"), never thrown away.
+pub fn restore_stash(stash_ref: &str) -> Result<String> {
+    let aside = git(&[
+        "stash",
+        "push",
+        "-m",
+        "openshield-before-restore",
+        "--include-untracked",
+    ])?;
+    if !aside.status.success() {
+        anyhow::bail!(
+            "could not set the current changes aside, nothing was restored: {}",
+            String::from_utf8_lossy(&aside.stderr).trim()
+        );
+    }
+    let had_changes = !String::from_utf8_lossy(&aside.stdout).contains("No local changes");
+    let note = if had_changes {
+        " (what was in the tree is in `git stash list` as openshield-before-restore)"
+    } else {
+        ""
+    };
+
+    if stash_ref == "clean" {
+        return Ok(format!("Restored clean state{note}"));
+    }
+
+    let mut output = git(&["stash", "apply", "--index", stash_ref])?;
+    if !output.status.success() {
+        output = git(&["stash", "apply", stash_ref])?;
+    }
+    if !output.status.success() {
+        // Put the tree back the way it was before giving up.
+        let _ = git(&["reset", "--hard", "HEAD"]);
+        let _ = git(&["clean", "-fd"]);
+        if had_changes {
+            let _ = git(&["stash", "pop", "--index"]);
+        }
+        anyhow::bail!(
+            "git stash apply failed, the tree is as it was: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    Ok(format!("Restored from {}{}", stash_ref, note))
 }
 
 /// Create a named checkpoint using a temp branch.
@@ -494,14 +513,21 @@ mod tests {
         let result = stash_checkpoint("test-changes");
         assert!(result.is_ok());
 
-        // File should be gone after stash
-        assert!(!std::path::Path::new(&format!("{}/changed.txt", dir)).exists());
+        // Saving a checkpoint leaves the work where it was.
+        let changed = format!("{}/changed.txt", dir);
+        assert_eq!(fs::read_to_string(&changed).unwrap(), "new content");
 
-        // Restore
+        // Later edits are set aside, not destroyed, when the checkpoint
+        // comes back.
+        fs::write(&changed, "later edit").unwrap();
+        fs::write(format!("{}/extra.txt", dir), "x").unwrap();
         let git_ref = result.unwrap();
         let restore_result = restore_stash(&git_ref);
-        assert!(restore_result.is_ok());
-        assert!(std::path::Path::new(&format!("{}/changed.txt", dir)).exists());
+        assert!(restore_result.is_ok(), "{restore_result:?}");
+        assert_eq!(fs::read_to_string(&changed).unwrap(), "new content");
+        assert!(!std::path::Path::new(&format!("{}/extra.txt", dir)).exists());
+        let stashes = String::from_utf8_lossy(&git(&["stash", "list"]).unwrap().stdout).to_string();
+        assert!(stashes.contains("openshield-before-restore"), "{stashes}");
 
         std::env::set_current_dir(original).unwrap();
         cleanup(&dir);

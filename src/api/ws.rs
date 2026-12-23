@@ -226,7 +226,6 @@ pub(crate) async fn run_harness_turn(
             max_tool_loops: 10,
             // The M3 human gate is installed on the engine below; this flag
             // keeps its legacy meaning (no interactive surface → don't block).
-            require_tool_approval: false,
             multi_model_enabled: false,
             memory_context_limit: 5,
             skills_enabled: true,
@@ -563,6 +562,21 @@ async fn handle_agent_ws(mut socket: WebSocket, state: AppState, auth: super::au
                 max_turns,
             } => {
                 let max_turns = max_turns.clamp(1, super::MAX_AGENT_TURNS);
+                // Same limits as POST /api/v1/agent: one task size, one
+                // shared count of running agents.
+                if task.len() > super::MAX_AGENT_TASK_BYTES {
+                    let _ = send_json(
+                        &mut socket,
+                        &ServerMessage::Error {
+                            message: format!(
+                                "task is longer than {} bytes",
+                                super::MAX_AGENT_TASK_BYTES
+                            ),
+                        },
+                    )
+                    .await;
+                    continue;
+                }
                 let config = match state.reload_config() {
                     Ok(c) => c,
                     Err(e) => {
@@ -623,21 +637,92 @@ async fn handle_agent_ws(mut socket: WebSocket, state: AppState, auth: super::au
                     }
                 };
 
-                // Spawn headless agent in background
+                let task_id = uuid::Uuid::new_v4().to_string();
+                {
+                    let mut tasks = state.running_tasks.write().await;
+                    let running = tasks
+                        .iter()
+                        .filter(|t| t.status == super::AgentTaskStatus::Running)
+                        .count();
+                    if running >= super::MAX_CONCURRENT_AGENT_TASKS {
+                        drop(tasks);
+                        let _ = send_json(
+                            &mut socket,
+                            &ServerMessage::Error {
+                                message: format!(
+                                    "{running} agent tasks are already running; wait for one to finish"
+                                ),
+                            },
+                        )
+                        .await;
+                        continue;
+                    }
+                    let now = chrono::Utc::now().to_rfc3339();
+                    tasks.push(super::AgentTask {
+                        id: task_id.clone(),
+                        task: task.clone(),
+                        status: super::AgentTaskStatus::Running,
+                        result: None,
+                        created_at: now.clone(),
+                        updated_at: now,
+                    });
+                }
+
+                // Spawn headless agent in background. A message on
+                // `cancel_tx` (the client went away) stops the run.
+                let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+                let tasks_state = state.clone();
+                let finished_id = task_id.clone();
                 tokio::spawn(async move {
-                    let result = crate::headless::run_headless(
+                    let result = crate::headless::run_headless_until(
                         headless_config,
                         provider,
                         model,
                         security,
                         Some(event_tx),
+                        async move {
+                            // Only an explicit send cancels; a dropped
+                            // sender (the run ended normally) does not.
+                            if cancel_rx.await.is_err() {
+                                std::future::pending::<()>().await;
+                            }
+                        },
                     )
                     .await;
-                    let _ = result;
+                    let mut tasks = tasks_state.running_tasks.write().await;
+                    if let Some(t) = tasks.iter_mut().find(|t| t.id == finished_id) {
+                        match result {
+                            Ok(summary) => {
+                                t.status = super::AgentTaskStatus::Completed;
+                                t.result = Some(summary);
+                            }
+                            Err(e) => {
+                                t.status = super::AgentTaskStatus::Failed;
+                                t.result = Some(e.to_string());
+                            }
+                        }
+                        t.updated_at = chrono::Utc::now().to_rfc3339();
+                    }
                 });
 
                 // Forward events to WebSocket client
-                while let Some(event) = event_rx.recv().await {
+                let mut client_gone = false;
+                loop {
+                    let event = tokio::select! {
+                        event = event_rx.recv() => match event {
+                            Some(event) => event,
+                            None => break,
+                        },
+                        frame = socket.recv() => match frame {
+                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                                client_gone = true;
+                                break;
+                            }
+                            // Frames sent while a run is in progress are
+                            // not queued.
+                            Some(Ok(_)) => continue,
+                        },
+                    };
                     let server_msg = match event {
                         crate::headless::HeadlessEvent::Start { .. } => ServerMessage::Thinking {
                             content: "Agent started".to_string(),
@@ -681,8 +766,14 @@ async fn handle_agent_ws(mut socket: WebSocket, state: AppState, auth: super::au
                     };
 
                     if send_json(&mut socket, &server_msg).await.is_err() {
+                        client_gone = true;
                         break;
                     }
+                }
+                if client_gone {
+                    // Nobody is left to read the result: stop the run.
+                    let _ = cancel_tx.send(());
+                    break;
                 }
             }
             ClientMessage::Chat { .. } => {

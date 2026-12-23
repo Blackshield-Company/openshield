@@ -92,7 +92,9 @@ impl SessionExport {
     pub fn save_to_file(&self, path: impl AsRef<Path>) -> Result<()> {
         let json =
             serde_json::to_string_pretty(self).context("Failed to serialize session export")?;
-        std::fs::write(path, json).context("Failed to write session export file")?;
+        // A session export holds the whole conversation: owner-only.
+        crate::config::write_private(path.as_ref(), json)
+            .context("Failed to write session export file")?;
         Ok(())
     }
 

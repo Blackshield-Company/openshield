@@ -148,8 +148,33 @@ impl Default for DoctorReport {
     }
 }
 
-/// Run all health checks and return a report.
+/// Run all health checks and return a report. With `auto_fix`, the checks
+/// are run again after the repairs, so the report shows the state the user
+/// is left in rather than the one before.
 pub async fn run_checks(auto_fix: bool) -> Result<DoctorReport> {
+    let mut report = collect_checks(auto_fix).await?;
+    if auto_fix && !report.fixes_applied.is_empty() {
+        let fixes = std::mem::take(&mut report.fixes_applied);
+        report = collect_checks(false).await?;
+        report.fixes_applied = fixes;
+    }
+    Ok(report)
+}
+
+impl DoctorReport {
+    /// Keep only the checks whose component name contains `filter`
+    /// (case-insensitive). An empty filter keeps everything.
+    pub fn only(mut self, filter: &str) -> Self {
+        let filter = filter.trim().to_lowercase();
+        if !filter.is_empty() {
+            self.checks
+                .retain(|check| check.component.to_lowercase().contains(&filter));
+        }
+        self
+    }
+}
+
+async fn collect_checks(auto_fix: bool) -> Result<DoctorReport> {
     let mut report = DoctorReport::new();
 
     // Check 1: Config file
@@ -229,39 +254,81 @@ async fn check_config() -> CheckResult {
 }
 
 async fn check_providers() -> CheckResult {
-    let config_dir = crate::paths::config_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from(".").join("openshield"));
-
-    let env_files = ["kimi.env", "openai.env", "zai.env", "fal.env"];
-    let mut found = 0;
-    let mut total = 0;
-
-    for file in &env_files {
-        total += 1;
-        let path = config_dir.join(file);
-        if path.exists() {
-            found += 1;
-        }
-    }
-
-    if found == 0 {
+    // Judge the providers the config actually defines, with their keys
+    // resolved the way every other command resolves them. (A broken config is
+    // the Config check's finding, not this one's.)
+    let Ok(config) = crate::config::Config::load_or_default() else {
+        return CheckResult::warning("Providers", "Not checked: the config does not load", false);
+    };
+    if config.providers.is_empty() {
         return CheckResult::warning(
             "Providers",
-            "No API key env files found. Add keys to ~/.config/openshield/*.env",
+            "No providers configured. Run `openshield setup`.",
             false,
         );
     }
-
-    CheckResult::healthy(
-        "Providers",
-        format!("{}/{} API key files present", found, total),
-    )
+    let mut names: Vec<&String> = config.providers.keys().collect();
+    names.sort();
+    let is_local = |url: &str| {
+        ["localhost", "127.0.0.1", "[::1]", "0.0.0.0"]
+            .iter()
+            .any(|host| url.contains(host))
+    };
+    let missing: Vec<&str> = names
+        .iter()
+        .filter(|name| {
+            let provider = &config.providers[**name];
+            let key = provider.api_key.trim();
+            (key.is_empty() || key.starts_with("${")) && !is_local(&provider.base_url)
+        })
+        .map(|name| name.as_str())
+        .collect();
+    let default_owner = config
+        .require_provider_for_model(&config.default_model)
+        .is_ok();
+    if !default_owner {
+        return CheckResult::warning(
+            "Providers",
+            format!(
+                "Default model '{}' has no provider to serve it",
+                config.default_model
+            ),
+            false,
+        );
+    }
+    if missing.len() == names.len() {
+        return CheckResult::warning(
+            "Providers",
+            format!("No API key set for any provider ({})", missing.join(", ")),
+            false,
+        );
+    }
+    if missing.is_empty() {
+        CheckResult::healthy(
+            "Providers",
+            format!("{} provider(s) configured with keys", names.len()),
+        )
+    } else {
+        CheckResult::healthy(
+            "Providers",
+            format!(
+                "{} of {} provider(s) have keys (none for: {})",
+                names.len() - missing.len(),
+                names.len(),
+                missing.join(", ")
+            ),
+        )
+    }
 }
 
 async fn check_memory_db() -> CheckResult {
-    let data_dir = crate::paths::data_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from(".").join("openshield"));
-    let db_path = data_dir.join("memory.db");
+    // The database the config points at, which need not be the default one.
+    let db_path = match crate::config::Config::load_or_default() {
+        Ok(config) => config.memory_db_path,
+        Err(_) => crate::paths::data_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from(".").join("openshield"))
+            .join("memory.db"),
+    };
 
     if !db_path.exists() {
         return CheckResult::warning(

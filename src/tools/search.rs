@@ -95,7 +95,9 @@ impl Tool for SearchTool {
         if let Some(e) = ext {
             cmd.arg("--type").arg(e);
         }
-        cmd.arg(&pattern).arg(path);
+        // `--regexp` and `--` keep a pattern or path that starts with '-' from
+        // being read as a ripgrep flag (`--pre=<cmd>` would run a program).
+        cmd.arg("--regexp").arg(&pattern).arg("--").arg(path);
 
         let output = match crate::process::output(&mut cmd, None) {
             Ok(o) => o,

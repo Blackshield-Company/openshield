@@ -73,22 +73,9 @@ impl ManagedChild {
 
     fn wait_with_output(mut self, timeout: Option<Duration>) -> std::io::Result<Output> {
         let child = self.child.as_mut().expect("managed child is present");
-        let mut stdout = child.stdout.take();
-        let mut stderr = child.stderr.take();
-        let stdout_reader = thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(ref mut pipe) = stdout {
-                let _ = pipe.read_to_end(&mut bytes);
-            }
-            bytes
-        });
-        let stderr_reader = thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(ref mut pipe) = stderr {
-                let _ = pipe.read_to_end(&mut bytes);
-            }
-            bytes
-        });
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let stdout = collect_pipe(child.stdout.take(), done_tx.clone());
+        let stderr = collect_pipe(child.stderr.take(), done_tx);
 
         let start = Instant::now();
         let status = loop {
@@ -119,8 +106,22 @@ impl ManagedChild {
             self.child.take();
         }
 
-        let stdout = stdout_reader.join().unwrap_or_default();
-        let stderr = stderr_reader.join().unwrap_or_default();
+        // The pipes close when the last process holding them exits. A job
+        // the command left in the background (`server &`) keeps them open
+        // long after the command itself has returned, so wait only briefly
+        // and hand back what has arrived.
+        let grace = Instant::now() + PIPE_GRACE;
+        for _ in 0..2 {
+            let left = grace.saturating_duration_since(Instant::now());
+            if done_rx.recv_timeout(left).is_err() {
+                break;
+            }
+        }
+        let take = |buffer: &Mutex<Vec<u8>>| {
+            std::mem::take(&mut *buffer.lock().unwrap_or_else(|err| err.into_inner()))
+        };
+        let stdout = take(&stdout);
+        let stderr = take(&stderr);
         let status = status?;
         Ok(Output {
             status,
@@ -130,6 +131,41 @@ impl ManagedChild {
     }
 }
 
+/// How long to wait for output after the command itself has exited.
+const PIPE_GRACE: Duration = Duration::from_secs(2);
+/// Most output kept from one stream. The rest is read and thrown away so the
+/// child never blocks on a full pipe and a runaway command cannot exhaust
+/// memory; callers cut what they show far below this.
+const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read a pipe to its end on a thread, keeping at most `MAX_CAPTURE_BYTES`.
+fn collect_pipe<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    done: std::sync::mpsc::Sender<()>,
+) -> std::sync::Arc<Mutex<Vec<u8>>> {
+    let buffer = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let shared = buffer.clone();
+    thread::spawn(move || {
+        if let Some(mut pipe) = pipe {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut kept = shared.lock().unwrap_or_else(|err| err.into_inner());
+                        let room = MAX_CAPTURE_BYTES.saturating_sub(kept.len());
+                        kept.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                    Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        let _ = done.send(());
+    });
+    buffer
+}
+
 impl Drop for ManagedChild {
     fn drop(&mut self) {
         self.terminate();
@@ -137,12 +173,16 @@ impl Drop for ManagedChild {
 }
 
 pub fn spawn(command: &mut Command) -> std::io::Result<ManagedChild> {
+    spawn_with_stdin(command, Stdio::null())
+}
+
+fn spawn_with_stdin(command: &mut Command, stdin: Stdio) -> std::io::Result<ManagedChild> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    command.stdin(Stdio::null());
+    command.stdin(stdin);
     let child = command.spawn()?;
     let pid = child.id();
     track(pid, current_owner());
@@ -155,6 +195,25 @@ pub fn spawn(command: &mut Command) -> std::io::Result<ManagedChild> {
 pub fn output(command: &mut Command, timeout: Option<Duration>) -> std::io::Result<Output> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     spawn(command)?.wait_with_output(timeout)
+}
+
+/// Like [`output`], with `input` fed to the child's stdin from another
+/// thread, so a child that fills its output pipe before reading cannot
+/// deadlock against the write.
+pub fn output_with_input(
+    command: &mut Command,
+    input: Vec<u8>,
+    timeout: Option<Duration>,
+) -> std::io::Result<Output> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut managed = spawn_with_stdin(command, Stdio::piped())?;
+    if let Some(mut stdin) = managed.child.as_mut().and_then(|child| child.stdin.take()) {
+        thread::spawn(move || {
+            use std::io::Write;
+            let _ = stdin.write_all(&input);
+        });
+    }
+    managed.wait_with_output(timeout)
 }
 
 pub fn kill_owner(owner: ProcessOwner) {
@@ -239,6 +298,29 @@ fn signal_tree(pid: u32, _signal: Signal) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_background_child_holding_the_pipe_does_not_hang_the_caller() {
+        // The shell exits at once; its child keeps stdout open a while longer.
+        let mut command = Command::new("sh");
+        command.args(["-c", "(sleep 20 &) ; echo started"]);
+        let began = std::time::Instant::now();
+        let out = output(&mut command, Some(Duration::from_secs(30))).unwrap();
+        assert!(
+            began.elapsed() < Duration::from_secs(12),
+            "returned after {:?}",
+            began.elapsed()
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("started"));
+    }
+
+    #[test]
+    fn input_reaches_the_child() {
+        let mut cat = Command::new("cat");
+        let out =
+            output_with_input(&mut cat, b"hello".to_vec(), Some(Duration::from_secs(10))).unwrap();
+        assert_eq!(out.stdout, b"hello");
+    }
 
     #[test]
     fn output_captures_stdout_and_stderr() {

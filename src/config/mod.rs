@@ -512,15 +512,33 @@ impl Config {
 
     /// Resolve env vars and env files for provider API keys and gateway tokens.
     fn resolve_env_keys(&mut self) -> Result<()> {
-        for provider in self.providers.values_mut() {
+        for (provider_name, provider) in self.providers.iter_mut() {
             // If api_key looks like ${VAR}, resolve from env
             let original_key = provider.api_key.clone();
-            if provider.api_key.starts_with("${") && provider.api_key.ends_with("}") {
-                let var_name = &provider.api_key[2..provider.api_key.len() - 1];
-                if let Ok(val) = std::env::var(var_name) {
-                    provider.api_key = val;
-                }
+            let placeholder_var = original_key
+                .strip_prefix("${")
+                .and_then(|rest| rest.strip_suffix('}'))
+                .map(str::to_string);
+            let mut from_environment = false;
+            if let Some(var_name) = &placeholder_var
+                && let Ok(val) = std::env::var(var_name)
+            {
+                provider.api_key = val;
+                from_environment = true;
             }
+            // Which line of an env file is this provider's key: the variable
+            // its `${VAR}` names, else `<PROVIDER>_API_KEY`. A file holding
+            // several vendors' keys must not hand one vendor's secret to
+            // another's endpoint.
+            let wanted_key = placeholder_var.clone().unwrap_or_else(|| {
+                format!(
+                    "{}_API_KEY",
+                    provider_name.to_ascii_uppercase().replace(['-', '.'], "_")
+                )
+            });
+            let mut fallback_key: Option<String> = None;
+            let mut api_keys_in_file = 0usize;
+            let mut matched_wanted = false;
 
             // If env_file is specified, load it
             if let Some(env_file) = &provider.env_file {
@@ -543,8 +561,17 @@ impl Config {
                         if let Some((key, val)) = line.split_once('=') {
                             let key = key.trim();
                             let val = val.trim().trim_matches('"').trim_matches('\'');
-                            if key == "OPENAI_API_KEY" || key.ends_with("_API_KEY") {
-                                provider.api_key = val.to_string();
+                            if key.ends_with("_API_KEY") {
+                                api_keys_in_file += 1;
+                                if key == wanted_key {
+                                    matched_wanted = true;
+                                    // An exported variable wins over the file.
+                                    if !from_environment {
+                                        provider.api_key = val.to_string();
+                                    }
+                                } else {
+                                    fallback_key = Some(val.to_string());
+                                }
                             }
                             // Also insert into headers if they reference env vars
                             for hval in provider.headers.values_mut() {
@@ -557,6 +584,15 @@ impl Config {
                         }
                     }
                 }
+            }
+            // A file with exactly one key is that provider's key whatever the
+            // variable is called (the documented single-key layout).
+            if !matched_wanted
+                && !from_environment
+                && api_keys_in_file == 1
+                && let Some(only) = fallback_key
+            {
+                provider.api_key = only;
             }
             remember_secret(&provider.api_key, &original_key);
         }

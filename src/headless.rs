@@ -146,6 +146,28 @@ pub async fn run_headless(
     security: SecurityEngine,
     event_tx: Option<mpsc::UnboundedSender<HeadlessEvent>>,
 ) -> Result<String> {
+    run_headless_until(
+        config,
+        provider,
+        model,
+        security,
+        event_tx,
+        std::future::pending(),
+    )
+    .await
+}
+
+/// [`run_headless`], stopped early when `cancel` resolves (the client that
+/// asked for the run went away). The run's processes are killed and its MCP
+/// servers released exactly as at a normal end.
+pub async fn run_headless_until(
+    config: HeadlessConfig,
+    provider: crate::providers::Provider,
+    model: String,
+    security: SecurityEngine,
+    event_tx: Option<mpsc::UnboundedSender<HeadlessEvent>>,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Result<String> {
     let process_owner = crate::process::new_owner();
     let app_config = crate::config::Config::load_or_default().unwrap_or_default();
     let lease = crate::mcp::session::acquire(&app_config).await;
@@ -154,6 +176,7 @@ pub async fn run_headless(
     }
     let result = tokio::select! {
         result = run_headless_inner(config, provider, model, security, event_tx, process_owner) => result,
+        _ = cancel => Err(anyhow::anyhow!("Run cancelled")),
         signal = crate::mcp::session::termination_signal() => {
             crate::capabilities::web::close_browser_session();
             crate::process::kill_all();
@@ -177,6 +200,13 @@ async fn run_headless_inner(
 ) -> Result<String> {
     let start = Instant::now();
     let is_autonomous = config.autonomous || config.yolo;
+    // Unattended runs skip the risk prompts through the security engine, which
+    // still refuses sudo and sensitive paths. Nothing here can answer a prompt,
+    // so a call that still needs approval is not run.
+    if is_autonomous {
+        security.set_yolo_mode(true);
+        security.set_autonomous_mode(true);
+    }
     let now = || chrono::Utc::now().to_rfc3339();
 
     let app_config = crate::config::Config::load_or_default().unwrap_or_default();
@@ -214,7 +244,6 @@ async fn run_headless_inner(
             let harness_config = HarnessConfig {
                 primary_model: model_for_blocking.clone(),
                 max_tool_loops: config_blocking.max_turns,
-                require_tool_approval: !is_autonomous,
                 multi_model_enabled: false,
                 memory_context_limit: 0,
                 skills_enabled: false,
@@ -241,6 +270,7 @@ async fn run_headless_inner(
             // Set when the run is aborted because the model/provider kept failing.
             let mut fatal_error: Option<String> = None;
             let now = || chrono::Utc::now().to_rfc3339();
+            let mut completed = false;
 
             while turn < config_blocking.max_turns {
                 if start.elapsed() > Duration::from_secs(config_blocking.timeout_secs) {
@@ -396,10 +426,11 @@ async fn run_headless_inner(
                             fatal_error = Some(e.to_string());
                             break;
                         }
-                        user_message = format!(
-                            "The previous turn failed: {}. Please try again or use a different approach.",
-                            e
-                        );
+                        // A failed turn leaves nothing in the history, so the
+                        // message that was being answered goes out again as it
+                        // was. Replacing it with a note about the failure would
+                        // leave the model with no task at all.
+                        tokio::time::sleep(Duration::from_secs(consecutive_errors as u64)).await;
                         continue;
                     }
                 };
@@ -416,14 +447,21 @@ async fn run_headless_inner(
                 summary.push('\n');
 
                 if turn_content.contains("TASK_COMPLETE")
-                    || turn_content.contains("Done!")
-                    || turn_content.contains("All done")
                     || response.primary.finish_reason == Some("stop".to_string())
                 {
+                    completed = true;
                     break;
                 }
 
                 user_message = "Continue working on the task. If finished, respond with TASK_COMPLETE. If you need to use a tool, use the native tool_calls format.".to_string();
+            }
+            // Out of turns with the model still working is not success: a
+            // script or CI job reading the exit status must be able to tell.
+            if !completed && fatal_error.is_none() {
+                fatal_error = Some(format!(
+                    "stopped at the limit of {} turn(s) before the task was finished",
+                    config_blocking.max_turns
+                ));
             }
 
             let session = crate::providers::session_token_usage();
@@ -486,7 +524,11 @@ async fn run_headless_inner(
                         timestamp: now(),
                     },
                 );
-                final_error = Some(anyhow::anyhow!("model request failed: {}", err));
+                final_error = Some(if err.starts_with("stopped at the limit") {
+                    anyhow::anyhow!("{}", err)
+                } else {
+                    anyhow::anyhow!("model request failed: {}", err)
+                });
             }
             (
                 summary,
@@ -689,6 +731,8 @@ fn is_fatal_turn_error(e: &anyhow::Error) -> bool {
     let msg = format!("{:#}", e);
     e.downcast_ref::<crate::harness::engine::StalledStreamError>()
         .is_some()
+        || e.downcast_ref::<crate::harness::engine::InterruptedStreamError>()
+            .is_some()
         || crate::providers::is_context_overflow_error(&msg)
         || msg.contains("API key for provider")
         || msg.contains("No providers configured")

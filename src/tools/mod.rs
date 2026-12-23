@@ -1034,6 +1034,17 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
         "terminal" => get_str("command"),
         "fs" => {
             if let (Some(operation), Some(path)) = (get_str("operation"), get_str("path")) {
+                // The text form is split on spaces again by the tool: a path
+                // with a space would be cut, and the rest written into the
+                // wrong file. Such a call stays JSON and runs from its fields.
+                if path.contains(char::is_whitespace)
+                    && matches!(
+                        operation.as_str(),
+                        "read" | "cat" | "write" | "list" | "stat"
+                    )
+                {
+                    return args.to_string();
+                }
                 let offset = get_str("offset");
                 let limit = get_str("limit");
                 let operation = if operation == "read" && (offset.is_some() || limit.is_some()) {
@@ -1127,6 +1138,16 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
             // Emits the exact CLI syntax EditTool::execute expects,
             // including the " ||| " delimiter for replace.
             let file = get_str("file").or_else(|| get_str("path"))?;
+            // Same as fs: what the ` ||| `-separated text form would cut
+            // stays JSON (the tool reads the fields itself).
+            let ambiguous = file.contains(char::is_whitespace)
+                || file.starts_with('~')
+                || get_str("old_string")
+                    .or_else(|| get_str("old_lines"))
+                    .is_some_and(|old| old.contains(" ||| "));
+            if ambiguous {
+                return None;
+            }
             let operation = get_str("operation").unwrap_or_else(|| {
                 if get_str("old_string").is_some() {
                     "replace".to_string()

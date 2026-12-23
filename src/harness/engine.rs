@@ -84,6 +84,51 @@ impl std::fmt::Display for StalledStreamError {
 
 impl std::error::Error for StalledStreamError {}
 
+/// Give every tool call in a trailing assistant message a result. The tool
+/// loop stops at its cap with the model's last request still unanswered, and
+/// providers reject a history where a call has no matching tool message, which
+/// would break every later turn of the session.
+fn close_unanswered_tool_calls(messages: &mut Vec<Message>, max_tool_loops: usize) {
+    let Some(last) = messages.last() else { return };
+    if last.role != "assistant" {
+        return;
+    }
+    let Some(calls) = last.tool_calls.clone() else {
+        return;
+    };
+    for call in calls {
+        messages.push(Message {
+            role: "tool".to_string(),
+            content: format!(
+                "Not run: the limit of {max_tool_loops} tool rounds for one turn was reached. \
+                 Summarise what is done and what is left."
+            ),
+            images: None,
+            tool_call_id: Some(call.id),
+            tool_calls: None,
+            reasoning_content: None,
+        });
+    }
+}
+
+/// The model's reply was cut off by a dropped connection.
+#[derive(Debug)]
+pub(crate) struct InterruptedStreamError {
+    pub(crate) attempts: u32,
+}
+
+impl std::fmt::Display for InterruptedStreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "connection to the model dropped before the reply was complete ({} attempt(s) made)",
+            self.attempts
+        )
+    }
+}
+
+impl std::error::Error for InterruptedStreamError {}
+
 struct CollectedStream {
     content: String,
     reasoning: String,
@@ -127,7 +172,6 @@ pub struct HarnessConfig {
     /// Maximum tool calling loops per turn.
     pub max_tool_loops: usize,
     /// Whether to require user approval for tool calls.
-    pub require_tool_approval: bool,
     /// Whether to enable multi-model responses.
     pub multi_model_enabled: bool,
     /// Number of past messages to inject from memory.
@@ -148,7 +192,6 @@ impl Default for HarnessConfig {
     fn default() -> Self {
         Self {
             max_tool_loops: 10,
-            require_tool_approval: false,
             multi_model_enabled: false,
             memory_context_limit: 5,
             skills_enabled: true,
@@ -458,6 +501,7 @@ impl HarnessEngine {
             }
 
             // Update state messages with the full conversation
+            close_unanswered_tool_calls(&mut current_messages, self.config.max_tool_loops);
             messages = current_messages;
         } else {
             // No tool calls, just add the assistant response
@@ -543,6 +587,7 @@ impl HarnessEngine {
             let mut finish_reason = None;
             let mut pending_events = Vec::new();
             let mut stalled = None;
+            let mut interrupted = false;
             while let Some(chunk) = rx.recv().await {
                 match chunk {
                     StreamChunk::Reasoning(r) => {
@@ -586,6 +631,10 @@ impl HarnessEngine {
                             function: crate::providers::ToolCallFunction { name, arguments },
                         });
                     }
+                    StreamChunk::Finish(fr) if fr == crate::providers::FINISH_INTERRUPTED => {
+                        interrupted = true;
+                        break;
+                    }
                     StreamChunk::Finish(fr) => {
                         let terminal = matches!(
                             fr.as_str(),
@@ -606,6 +655,40 @@ impl HarnessEngine {
                         break;
                     }
                 }
+            }
+            if interrupted {
+                // A partial reply is not an answer, and a half-received tool
+                // call must never run. Nothing from this attempt was shown in
+                // headless mode, so it is safe to ask again.
+                let out_of_time = deadline.is_some_and(|end| tokio::time::Instant::now() >= end);
+                if attempt >= max_attempts || out_of_time {
+                    return Err(InterruptedStreamError { attempts: attempt }.into());
+                }
+                let delay = stall_backoff(
+                    attempt,
+                    base_delay,
+                    Duration::ZERO,
+                    deadline.map(|end| end.saturating_duration_since(tokio::time::Instant::now())),
+                );
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                attempt += 1;
+                continue;
+            }
+            if finish_reason.as_deref() == Some("error") {
+                // The provider reported a failure inside a 2xx stream. It is
+                // an error, not something the assistant said: keep it out of
+                // the history and let the caller decide whether to retry.
+                let detail = content.trim();
+                anyhow::bail!(
+                    "{}",
+                    if detail.is_empty() {
+                        "API error: the provider reported a failure mid-stream"
+                    } else {
+                        detail.trim_start_matches('[').trim_end_matches(']')
+                    }
+                );
             }
             if let Some(stall) = stalled {
                 if attempt >= max_attempts {
@@ -885,6 +968,7 @@ impl HarnessEngine {
                 current_tool_calls = follow_tool_calls;
             }
 
+            close_unanswered_tool_calls(&mut current_messages, self.config.max_tool_loops);
             messages = current_messages;
         } else {
             messages.push(Message {
@@ -1253,6 +1337,24 @@ impl HarnessEngine {
         let tool_name = &tool_call.function.name;
         let args = &tool_call.function.arguments;
 
+        // Arguments that open a JSON object but do not parse were cut off
+        // (output limit, dropped connection). Running them would write a
+        // truncated file or a half command, so hand the problem back.
+        if args.trim_start().starts_with('{')
+            && serde_json::from_str::<serde_json::Value>(args).is_err()
+        {
+            return Ok(ToolExecutionResult {
+                tool_call_id: tool_call.id.clone(),
+                tool_name: tool_name.clone(),
+                args: args.clone(),
+                result: "Not run: the arguments are not complete JSON, so the call was cut off \
+                         before it finished. Send it again; for a large file, write it in smaller parts."
+                    .to_string(),
+                success: false,
+                execution_time_ms: start.elapsed().as_millis() as u64,
+            });
+        }
+
         // Security check
         match self.security_engine.check_tool_call(tool_name, args) {
             SecurityDecision::Allow => {}
@@ -1293,7 +1395,10 @@ impl HarnessEngine {
                     // records the override.
                     self.security_engine
                         .record_session_approval(tool_name, args);
-                } else if self.config.require_tool_approval {
+                } else {
+                    // Nobody can answer: refuse. Unattended modes lower what
+                    // needs approval through the security engine (yolo,
+                    // autonomous); they never run a call it still flags.
                     self.audit_and_persist(
                         tool_name,
                         args,
@@ -1499,10 +1604,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tool_calls_left_open_at_the_loop_limit_get_an_answer() {
+        let call = |id: &str| crate::providers::ToolCallRequest {
+            id: id.to_string(),
+            r#type: "function".to_string(),
+            function: crate::providers::ToolCallFunction {
+                name: "fs".to_string(),
+                arguments: "{}".to_string(),
+            },
+        };
+        let mut messages = vec![Message {
+            role: "assistant".to_string(),
+            content: String::new(),
+            images: None,
+            tool_call_id: None,
+            tool_calls: Some(vec![call("one"), call("two")]),
+            reasoning_content: None,
+        }];
+        close_unanswered_tool_calls(&mut messages, 10);
+        // Every provider rejects a history where a tool call has no result.
+        let answered: Vec<_> = messages[1..]
+            .iter()
+            .map(|m| (m.role.as_str(), m.tool_call_id.clone().unwrap_or_default()))
+            .collect();
+        assert_eq!(
+            answered,
+            [("tool", "one".to_string()), ("tool", "two".to_string())]
+        );
+
+        // Nothing to close: the history is left alone.
+        let before = messages.len();
+        close_unanswered_tool_calls(&mut messages, 10);
+        assert_eq!(messages.len(), before);
+    }
+
+    #[test]
     fn test_harness_config_default() {
         let config = HarnessConfig::default();
         assert_eq!(config.max_tool_loops, 10);
-        assert!(!config.require_tool_approval);
         assert!(!config.multi_model_enabled);
         assert_eq!(config.memory_context_limit, 5);
         assert!(config.skills_enabled);
@@ -1696,11 +1835,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_no_gate_preserves_require_tool_approval_block() {
-        let mut engine = gate_test_engine();
-        engine.config.require_tool_approval = true;
-        // No gate installed: historical behavior — the call is refused with
-        // "Approval required" and never executes.
+    async fn test_no_gate_refuses_calls_that_need_approval() {
+        let engine = gate_test_engine();
+        // No gate installed: the call is refused with "Approval required"
+        // and never executes.
         let result = engine
             .execute_tool_call(&critical_tool_call(
                 "rm -rf /tmp/openshield-gate-test-never",

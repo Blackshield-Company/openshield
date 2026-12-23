@@ -582,6 +582,7 @@ fn extract_json(text: &str) -> String {
     // Try to find JSON object boundaries
     if let Some(start) = text.find('{')
         && let Some(end) = text.rfind('}')
+        && end > start
     {
         return text[start..=end].to_string();
     }
@@ -648,6 +649,13 @@ pub fn prompt_edit_plan(plan: &Plan) -> Result<Plan> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extract_json_survives_a_closing_brace_before_the_opening_one() {
+        // Used to slice with end < start and panic.
+        let _ = extract_json("done } and then { nothing closes");
+        assert_eq!(extract_json("note {\"a\": 1} end"), "{\"a\": 1}");
+    }
 
     #[test]
     fn test_extract_json_from_markdown() {

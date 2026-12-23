@@ -95,6 +95,12 @@ What you get:
   `approve_always` now covers one tool in one session, not the tool
   everywhere. The TUI refuses approval-needing calls with an explanation
   instead of running them.
+  The gate asks about every call the policy flags, whatever its risk (it
+  used to pass anything below High), and `approve_always` does not cover
+  Critical-risk calls. A `tool_permissions` entry of `ask` always asks.
+- **`HarnessConfig::require_tool_approval` is removed.** Delete the field
+  from struct literals. A harness without an approval gate now always refuses
+  calls that need approval; install a gate to let a human answer them.
 - **Auto-approve needs the master token.** `yolo: true` on
   `POST /api/v1/agent` or `/ws/v1/agent` returns `403` for pairing tokens.
 - **Agent run limits.** `POST /api/v1/agent` allows 4 concurrent runs (`429`

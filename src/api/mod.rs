@@ -472,9 +472,20 @@ pub async fn serve(state: AppState, addr: &str) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!("OpenShield API server listening on {}", addr);
     let watcher = state.start_background().await;
-    let result = axum::serve(listener, app).await;
+    // The server itself listens for Ctrl-C, SIGTERM and SIGHUP. Agent runs
+    // install handlers for these too, and once a run has ended nobody would
+    // be listening any more: the process then ignored every signal but KILL.
+    let result = tokio::select! {
+        result = axum::serve(listener, app) => result,
+        signal = crate::mcp::session::termination_signal() => {
+            tracing::info!("signal {signal}: shutting down");
+            crate::capabilities::web::close_browser_session();
+            crate::process::kill_all();
+            Ok(())
+        }
+    };
     watcher.abort();
-    state.mcp.release().await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), state.mcp.release()).await;
     result?;
     Ok(())
 }

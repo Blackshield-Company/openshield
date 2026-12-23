@@ -156,6 +156,14 @@ impl Default for SecurityConfig {
                 "~/.gnupg".to_string(),
                 "~/.config/openshield".to_string(),
                 "~/.hermes".to_string(),
+                "~/.aws".to_string(),
+                "~/.kube".to_string(),
+                "~/.docker/config.json".to_string(),
+                "~/.config/gh".to_string(),
+                "~/.netrc".to_string(),
+                "~/.git-credentials".to_string(),
+                "~/.npmrc".to_string(),
+                "~/.pypirc".to_string(),
             ],
             allowed_paths: vec![],
             sensitive_patterns: vec![
@@ -433,11 +441,8 @@ impl SecurityEngine {
                     reason: format!("Tool '{}' is disabled by security policy", tool_name),
                 };
             }
-            PermissionLevel::Ask => {
-                // Continue to risk assessment
-            }
-            PermissionLevel::Allow => {
-                // Still check for risky patterns
+            PermissionLevel::Ask | PermissionLevel::Allow => {
+                // Still checked for sudo, sensitive paths and risk below.
             }
         }
 
@@ -454,6 +459,15 @@ impl SecurityEngine {
         // L5: YOLO mode — auto-approve everything except sudo/sensitive (already checked above)
         if yolo_mode {
             return SecurityDecision::Allow;
+        }
+
+        // A tool the policy sets to "ask" is asked about on every call. A tool
+        // the policy does not list goes by its risk, as before.
+        if self.config.tool_permissions.get(tool_name) == Some(&PermissionLevel::Ask) {
+            return SecurityDecision::RequireApproval {
+                reason: format!("Tool '{}' is set to ask before each use", tool_name),
+                risk_level: self.assess_risk(tool_name, args).max(RiskLevel::Medium),
+            };
         }
 
         // L6: Assess risk level
@@ -631,10 +645,12 @@ impl SecurityEngine {
             let resolved = crate::paths::resolve_user_path(sensitive);
             let resolved = resolved.to_string_lossy().into_owned();
             let needles = [sensitive.as_str(), expanded.as_str(), resolved.as_str()];
-            if views
-                .iter()
-                .any(|view| needles.iter().any(|n| !n.is_empty() && view.contains(n)))
-            {
+            if views.iter().any(|view| {
+                needles.iter().any(|n| !n.is_empty() && view.contains(n))
+                    || path_tokens(view)
+                        .iter()
+                        .any(|token| token_reaches(token, Path::new(&resolved)))
+            }) {
                 return Some(SecurityDecision::RequireApproval {
                     reason: format!("Access to sensitive path '{}' requires approval", sensitive),
                     risk_level: RiskLevel::High,
@@ -709,6 +725,10 @@ impl SecurityEngine {
         let home = dirs::home_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
+        // An empty pattern matches between every character.
+        if home.is_empty() || home == "/" {
+            return output.to_string();
+        }
         output.replace(&home, "~")
     }
 
@@ -836,23 +856,193 @@ fn command_segments(text: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Basename of a command word (`/usr/bin/rm` → `rm`), skipping `env`,
-/// `command`, `exec`, `nohup`, `time` and `VAR=value` prefixes.
+/// Words that look like paths in a (deobfuscated) view of the arguments.
+fn path_tokens(view: &str) -> Vec<&str> {
+    view.split(|c: char| c.is_whitespace() || "=<>;|&(){},".contains(c))
+        .filter(|t| t.contains('/') || t.starts_with('~') || t.starts_with('.'))
+        .collect()
+}
+
+/// `~`, `~/x` and `~user/x` as an absolute path; anything else unchanged.
+fn expand_tilde_user(token: &str) -> PathBuf {
+    let Some(rest) = token.strip_prefix('~') else {
+        return PathBuf::from(token);
+    };
+    let Some(home) = dirs::home_dir() else {
+        return PathBuf::from(token);
+    };
+    let (user, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    let base = if user.is_empty() {
+        home
+    } else {
+        // Another account's home sits beside ours; our own name maps to ours.
+        home.parent().map(|p| p.join(user)).unwrap_or(home)
+    };
+    if tail.is_empty() {
+        base
+    } else {
+        base.join(tail)
+    }
+}
+
+/// Resolve `.` and `..` without touching the disk.
+fn normalize_components(path: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
+            std::path::Component::Normal(name) => out.push(name.to_string_lossy().into_owned()),
+        }
+    }
+    out
+}
+
+/// Shell wildcard match for one path component (`*`, `?`; a `[...]` class is
+/// treated as `*`, which can only over-match).
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    fn go(p: &[char], t: &[char]) -> bool {
+        match p.split_first() {
+            None => t.is_empty(),
+            Some((&'*', rest)) => (0..=t.len()).any(|skip| go(rest, &t[skip..])),
+            Some((&'[', rest)) => {
+                let after = rest
+                    .iter()
+                    .position(|&c| c == ']')
+                    .map_or(&[][..], |end| &rest[end + 1..]);
+                (0..=t.len()).any(|skip| go(after, &t[skip..]))
+            }
+            Some((&'?', rest)) => !t.is_empty() && go(rest, &t[1..]),
+            Some((c, rest)) => t.first() == Some(c) && go(rest, &t[1..]),
+        }
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    go(&p, &t)
+}
+
+/// True when a path-like word names `sensitive` or something under it, once
+/// `~user`, `..`, `/proc/self/root`, symlinks and shell wildcards are undone.
+/// A relative word is also matched against the part of `sensitive` below the
+/// home directory, because the command may have changed directory first.
+fn token_reaches(token: &str, sensitive: &Path) -> bool {
+    let target = normalize_components(sensitive);
+    if target.is_empty() {
+        return false;
+    }
+    let covers = |candidate: &[String], target: &[String]| {
+        candidate.len() >= target.len()
+            && target.iter().zip(candidate).all(|(want, have)| {
+                // As in a shell, a wildcard does not match a leading dot.
+                let hidden_ok = !want.starts_with('.') || have.starts_with('.');
+                have == want || (hidden_ok && wildcard_match(have, want))
+            })
+    };
+
+    let expanded = expand_tilde_user(token);
+    let mut parts = normalize_components(&expanded);
+    // `/proc/<pid>/root/...` is the filesystem root again.
+    if parts.len() >= 3 && parts[0] == "proc" && parts[2] == "root" {
+        parts.drain(..3);
+    }
+    if expanded.is_absolute() {
+        if covers(&parts, &target) {
+            return true;
+        }
+        // A symlink that points at the sensitive location.
+        if let Ok(real) = std::fs::canonicalize(&expanded) {
+            return real.starts_with(sensitive);
+        }
+        return false;
+    }
+    if let Ok(real) = std::fs::canonicalize(&expanded)
+        && real.starts_with(sensitive)
+    {
+        return true;
+    }
+    let home = dirs::home_dir().map(|h| normalize_components(&h));
+    match home {
+        Some(home) if target.len() > home.len() && target.starts_with(&home) => {
+            let below_home = &target[home.len()..];
+            // Only dot-directories are distinctive enough to match by name.
+            below_home[0].starts_with('.') && covers(&parts, below_home)
+        }
+        _ => false,
+    }
+}
+
+/// Programs that run the command given as their arguments.
+fn is_command_wrapper(base: &str) -> bool {
+    matches!(
+        base,
+        "env"
+            | "command"
+            | "exec"
+            | "nohup"
+            | "time"
+            | "nice"
+            | "ionice"
+            | "chrt"
+            | "taskset"
+            | "timeout"
+            | "setsid"
+            | "stdbuf"
+            | "unbuffer"
+            | "xargs"
+            | "watch"
+            | "builtin"
+            | "eval"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "dash"
+            | "ksh"
+            | "fish"
+            | "if"
+            | "then"
+            | "else"
+            | "elif"
+            | "do"
+            | "while"
+            | "until"
+            | "!"
+    )
+}
+
+/// Basename of the command a word list really runs (`/usr/bin/rm` → `rm`),
+/// looking past `VAR=value` prefixes and past wrappers such as `env -i`,
+/// `nice -n 19`, `timeout 9`, `xargs`, `sh -c` and shell keywords, together
+/// with their options.
 fn command_word(words: &[String]) -> Option<(usize, String)> {
+    let mut after_wrapper = false;
+    let mut fallback = None;
     for (i, word) in words.iter().enumerate() {
         if word.contains('=') && !word.starts_with('-') && i + 1 < words.len() {
             continue;
         }
+        if after_wrapper {
+            // The wrapper's own options and their numeric values.
+            let numeric = word
+                .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+                .parse::<f64>()
+                .is_ok();
+            if word.starts_with('-') || numeric {
+                continue;
+            }
+        }
         let base = word.rsplit('/').next().unwrap_or(word).to_ascii_lowercase();
-        if matches!(
-            base.as_str(),
-            "env" | "command" | "exec" | "nohup" | "time" | "nice"
-        ) {
+        if is_command_wrapper(&base) {
+            after_wrapper = true;
+            fallback = Some((i, base));
             continue;
         }
         return Some((i, base));
     }
-    None
+    // A wrapper with nothing after it is the command itself.
+    fallback
 }
 
 /// True when any view runs a privilege-escalation command as a command word.
@@ -921,13 +1111,29 @@ pub fn redact_secrets(text: &str) -> String {
         (r"ghp_[a-zA-Z0-9]{36}", "ghp_***"),
         (r"gho_[a-zA-Z0-9]{36}", "gho_***"),
         (r"AKIA[0-9A-Z]{16}", "AKIA***"),
-        (r"\b[a-zA-Z0-9+/=]{80,}\b", "***"), // Generic long base64-like token
     ];
 
     for (pattern, replacement) in &patterns {
         if let Ok(re) = regex::Regex::new(pattern) {
             result = re.replace_all(&result, *replacement).to_string();
         }
+    }
+
+    // Generic long base64-like token. A checksum (all hex) and a long path
+    // (short pieces between slashes) are not secrets and stay readable.
+    if let Ok(re) = regex::Regex::new(r"\b[a-zA-Z0-9+/=]{80,}\b") {
+        result = re
+            .replace_all(&result, |caps: &regex::Captures| {
+                let token = &caps[0];
+                let checksum = token.chars().all(|c| c.is_ascii_hexdigit());
+                let path_like = token.split('/').all(|piece| piece.len() < 40);
+                if checksum || path_like {
+                    token.to_string()
+                } else {
+                    "***".to_string()
+                }
+            })
+            .to_string();
     }
 
     // Redact env vars that look like secrets
@@ -954,6 +1160,113 @@ pub fn is_path_allowed(path: &Path, working_dir: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decision(engine: &SecurityEngine, tool: &str, args: &str) -> SecurityDecision {
+        engine.check_tool_call_with_mode(tool, args, false, false)
+    }
+
+    #[test]
+    fn sensitive_paths_are_caught_in_every_spelling() {
+        let engine = SecurityEngine::new(SecurityConfig::default()).expect("engine");
+        let user = dirs::home_dir()
+            .and_then(|h| h.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        let mut spellings = vec![
+            ("fs", "read ~/.config/../.ssh/id_rsa".to_string()),
+            ("terminal", "cat ~/.ss?/id_rsa".to_string()),
+            ("terminal", "cat ~/.s*/id_rsa".to_string()),
+            ("terminal", "cd ~ && cat .ssh/id_rsa".to_string()),
+            ("terminal", "cat /proc/self/root/etc/shadow".to_string()),
+            ("terminal", "cat ~/.aws/credentials".to_string()),
+            ("fs", "read ~/.netrc".to_string()),
+        ];
+        if !user.is_empty() {
+            spellings.push(("terminal", format!("cat ~{user}/.ssh/id_rsa")));
+        }
+        for (tool, args) in spellings {
+            assert!(
+                matches!(
+                    decision(&engine, tool, &args),
+                    SecurityDecision::RequireApproval { .. }
+                ),
+                "{tool} {args} must need approval"
+            );
+        }
+        // Ordinary work is not caught by the wider net.
+        for args in [
+            "ls *",
+            "cat src/main.rs",
+            "ls ~/projects",
+            "cat ./README.md",
+        ] {
+            assert!(
+                matches!(decision(&engine, "terminal", args), SecurityDecision::Allow),
+                "{args} must stay allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn wrappers_with_options_do_not_hide_the_command() {
+        let words = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        for (line, expected) in [
+            ("nice -n 19 rm -r x", "rm"),
+            ("env -i rm -r x", "rm"),
+            ("timeout 9 rm -r x", "rm"),
+            ("timeout 1.5s pkexec id", "pkexec"),
+            ("sh -c rm -fr x", "rm"),
+            ("xargs rm -r", "rm"),
+            ("then rm -r x", "rm"),
+            ("FOO=1 nohup /usr/bin/doas id", "doas"),
+            ("env", "env"),
+        ] {
+            assert_eq!(
+                command_word(&words(line)).map(|(_, cmd)| cmd).as_deref(),
+                Some(expected),
+                "{line}"
+            );
+        }
+        let views = |s: &str| vec![s.to_string()];
+        assert!(is_destructive_command(&views("nice -n 19 rm -r ~")));
+        assert!(is_destructive_command(&views("if :; then rm -r ~; fi")));
+        assert!(is_destructive_command(&views("ls | xargs rm -r")));
+        assert!(invokes_privilege_escalation(&views("timeout 1 pkexec id")));
+        assert!(!is_destructive_command(&views("nice -n 19 cargo build -r")));
+    }
+
+    #[test]
+    fn a_tool_set_to_ask_is_asked_about() {
+        let mut config = SecurityConfig::default();
+        config
+            .tool_permissions
+            .insert("search".to_string(), PermissionLevel::Ask);
+        let engine = SecurityEngine::new(config).expect("engine");
+        assert!(matches!(
+            decision(&engine, "search", "-- needle"),
+            SecurityDecision::RequireApproval { .. }
+        ));
+        // Yolo skips the prompt; an unlisted tool still goes by risk.
+        assert!(matches!(
+            engine.check_tool_call_with_mode("search", "-- needle", false, true),
+            SecurityDecision::Allow
+        ));
+        assert!(matches!(
+            decision(&engine, "some_unlisted_tool", "{}"),
+            SecurityDecision::Allow
+        ));
+    }
+
+    #[test]
+    fn redaction_keeps_checksums_and_long_paths() {
+        let checksum = "a3".repeat(64);
+        let path =
+            "/home/user/projects/some/deep/tree/with/many/short/parts/and/more/parts/src/lib.rs";
+        let token = format!("{}Zz9+{}", "Qk1".repeat(20), "xY7".repeat(10));
+        let out = redact_secrets(&format!("{checksum} {path} {token}"));
+        assert!(out.contains(&checksum));
+        assert!(out.contains(path));
+        assert!(!out.contains(&token));
+    }
 
     fn default_engine() -> SecurityEngine {
         SecurityEngine::new(SecurityConfig::default()).expect("engine")

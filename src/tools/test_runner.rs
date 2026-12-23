@@ -344,6 +344,25 @@ fn format_output(output: &std::process::Output) -> Result<String> {
 fn truncate_to_lines(text: &str, max_lines: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     if lines.len() <= max_lines {
+        // Few lines but still over the byte limit (minified or binary
+        // output): keep the start and the end.
+        if text.len() > MAX_OUTPUT_BYTES {
+            let half = MAX_OUTPUT_BYTES / 2;
+            let mut head = half;
+            while !text.is_char_boundary(head) {
+                head -= 1;
+            }
+            let mut tail = text.len() - half;
+            while !text.is_char_boundary(tail) {
+                tail += 1;
+            }
+            return format!(
+                "{}\n[... {} bytes omitted ...]\n{}",
+                &text[..head],
+                tail - head,
+                &text[tail..]
+            );
+        }
         return text.to_string();
     }
     let head = max_lines.div_ceil(2);
@@ -429,26 +448,29 @@ pub(crate) fn parse_test_output(raw: &str, framework: &TestFramework) -> TestRes
         }
     }
 
+    // The runner's own verdict wins over what could be read from the text: a
+    // build that does not compile, or a collection error, prints no failed
+    // test at all and must not count as a pass.
+    if raw.starts_with("Test run: FAILED") {
+        result.success = false;
+    }
     result.total = result.passed + result.failed + result.ignored;
     result
 }
 
 fn parse_cargo_output(raw: &str, result: &mut TestResultSet) {
-    // Parse lines like: "test result: ok. 420 passed; 0 failed; 3 ignored;"
-    for line in raw.lines() {
+    let panic_re =
+        regex::Regex::new(r"thread '([^']+)'(?: \(\d+\))? panicked at (.*)$").expect("valid regex");
+    let lines: Vec<&str> = raw.lines().collect();
+    for (index, line) in lines.iter().enumerate() {
+        // One "test result:" line per test binary and doc-test run: add them
+        // up, or the last (often "0 passed") would be the total.
+        // "test result: ok. 420 passed; 0 failed; 3 ignored;"
         if line.contains("test result:") {
-            if let Some(passed) = extract_count(line, "passed") {
-                result.passed = passed;
-            }
-            if let Some(failed) = extract_count(line, "failed") {
-                result.failed = failed;
-            }
-            if let Some(ignored) = extract_count(line, "ignored") {
-                result.ignored = ignored;
-            }
-            if line.contains("ok.") {
-                result.success = result.failed == 0;
-            } else {
+            result.passed += extract_count(line, "passed").unwrap_or(0);
+            result.failed += extract_count(line, "failed").unwrap_or(0);
+            result.ignored += extract_count(line, "ignored").unwrap_or(0);
+            if !line.contains("ok.") {
                 result.success = false;
             }
         }
@@ -457,55 +479,71 @@ fn parse_cargo_output(raw: &str, result: &mut TestResultSet) {
         if line.contains("... FAILED") || line.contains("...FAILED") {
             let name = line.split("...").next().unwrap_or("").trim();
             if !name.is_empty() && name != "test" {
-                result.failures.push(TestFailure {
-                    test_name: name.trim_start_matches("test ").to_string(),
-                    module: None,
-                    message: String::new(),
-                    file: None,
-                    line: None,
-                });
-            }
-        }
-
-        // Parse panic locations: "thread 'test_name' panicked at 'message', src/file.rs:42:5"
-        if line.contains("panicked at") {
-            let name_start = line.find("thread '").map(|i| i + 8);
-            let name_end = line.find("' panicked at");
-            if let (Some(s), Some(e)) = (name_start, name_end) {
-                let test_name = &line[s..e];
-                // Find the file:line
-                let rest = &line[e + "' panicked at ".len()..];
-                let file_line = rest.split(", ").nth(1).unwrap_or("");
-                // file_line is like "src/file.rs:42:5" — split from right to get file:line
-                let parts: Vec<&str> = file_line.rsplitn(3, ':').collect();
-                // parts: ["5", "42", "src/file.rs"] (reversed from right)
-                let line_num = parts.get(1).and_then(|l| l.trim().parse::<u32>().ok());
-                let file = parts
-                    .get(2)
-                    .map(|f| f.to_string())
-                    .or_else(|| parts.get(1).map(|f| f.to_string()));
-                let msg = rest.split("'").nth(1).unwrap_or("").to_string();
-
-                // Add or update failure
-                if let Some(failure) = result
-                    .failures
-                    .iter_mut()
-                    .find(|f| f.test_name == test_name)
-                {
-                    failure.message = msg;
-                    failure.file = file;
-                    failure.line = line_num;
-                } else {
+                let test_name = name.trim_start_matches("test ");
+                if !result.failures.iter().any(|f| f.test_name == test_name) {
                     result.failures.push(TestFailure {
                         test_name: test_name.to_string(),
                         module: None,
-                        message: msg,
-                        file,
-                        line: line_num,
+                        message: String::new(),
+                        file: None,
+                        line: None,
                     });
                 }
             }
         }
+
+        // Panic location, in both forms:
+        //   thread 'name' panicked at 'message', src/file.rs:42:5      (to 1.72)
+        //   thread 'name' (1234) panicked at src/file.rs:42:5:         (1.73 on)
+        //   message
+        if let Some(caps) = panic_re.captures(line) {
+            let test_name = caps[1].to_string();
+            let rest = caps[2].trim();
+            let (location, msg) = if let Some(quoted) = rest.strip_prefix('\'') {
+                let (msg, after) = quoted.rsplit_once("', ").unwrap_or((quoted, ""));
+                (after.to_string(), msg.to_string())
+            } else {
+                (
+                    rest.trim_end_matches(':').to_string(),
+                    lines
+                        .get(index + 1)
+                        .map(|l| l.trim().to_string())
+                        .unwrap_or_default(),
+                )
+            };
+            // "src/file.rs:42:5", split from the right.
+            let parts: Vec<&str> = location.rsplitn(3, ':').collect();
+            let (file, line_num) = match parts.as_slice() {
+                [_col, line, file] => (Some(file.to_string()), line.trim().parse::<u32>().ok()),
+                _ => (None, None),
+            };
+            // The harness names the thread after the test's full path.
+            let short = test_name
+                .rsplit("::")
+                .next()
+                .unwrap_or(&test_name)
+                .to_string();
+            if let Some(failure) = result
+                .failures
+                .iter_mut()
+                .find(|f| f.test_name == test_name || f.test_name == short)
+            {
+                failure.message = msg;
+                failure.file = file;
+                failure.line = line_num;
+            } else {
+                result.failures.push(TestFailure {
+                    test_name,
+                    module: None,
+                    message: msg,
+                    file,
+                    line: line_num,
+                });
+            }
+        }
+    }
+    if result.failed > 0 || !result.failures.is_empty() {
+        result.success = false;
     }
 }
 
@@ -660,6 +698,39 @@ pub fn run_tests_structured(path: &str) -> Result<TestResultSet> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn cargo_results_add_up_and_a_failed_build_is_not_a_pass() {
+        let raw = "Test run: PASSED\n\ntest result: ok. 40 passed; 0 failed; 2 ignored; 0 measured\n\
+                   test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured\n\
+                   test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured\n";
+        let parsed = parse_test_output(raw, &TestFramework::Cargo);
+        assert_eq!((parsed.passed, parsed.failed, parsed.ignored), (47, 0, 2));
+        assert!(parsed.success);
+
+        let broken = "Test run: FAILED\n\n[stderr]: error[E0425]: cannot find value `x`\n\
+                      error: could not compile `demo`\n";
+        let parsed = parse_test_output(broken, &TestFramework::Cargo);
+        assert!(!parsed.success, "a build error is a failure");
+
+        let collect = "Test run: FAILED\n\n=== 1 error in 0.50s ===\n";
+        assert!(!parse_test_output(collect, &TestFramework::Pytest).success);
+    }
+
+    #[test]
+    fn current_panic_format_gives_file_line_and_message() {
+        let raw = "test tools::tests::adds ... FAILED\n\n\
+                   thread 'tools::tests::adds' (871008) panicked at src/tools/edit.rs:1253:9:\n\
+                   assertion `left == right` failed\n\
+                   test result: FAILED. 1 passed; 1 failed; 0 ignored\n";
+        let parsed = parse_test_output(raw, &TestFramework::Cargo);
+        assert_eq!(parsed.failures.len(), 1);
+        let failure = &parsed.failures[0];
+        assert_eq!(failure.file.as_deref(), Some("src/tools/edit.rs"));
+        assert_eq!(failure.line, Some(1253));
+        assert_eq!(failure.message, "assertion `left == right` failed");
+        assert!(!parsed.success);
+    }
 
     fn temp_dir() -> String {
         use std::sync::atomic::{AtomicU64, Ordering};

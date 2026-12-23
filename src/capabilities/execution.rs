@@ -25,27 +25,26 @@ impl Tool for CodeExecutionTool {
             );
         }
 
-        // Extract timeout
+        // Options are read only from the end of the arguments, so the same
+        // words inside the program (`add_argument("--timeout")`) are code.
         let mut code = trimmed;
-        let mut _timeout_secs = 30;
-        let mut _venv = None;
-
-        if let Some(pos) = code.rfind("--timeout") {
-            let before = &code[..pos];
-            let after = &code[pos + 9..];
-            if let Some(secs) = after.split_whitespace().next()
-                && let Ok(s) = secs.parse::<u64>()
-            {
-                _timeout_secs = s;
+        let mut timeout_secs = 30u64;
+        let mut venv: Option<String> = None;
+        loop {
+            let mut words = code.rsplitn(3, char::is_whitespace);
+            let (Some(value), Some(flag)) = (words.next(), words.next()) else {
+                break;
+            };
+            let rest = words.next().unwrap_or("");
+            match flag {
+                "--timeout" => match value.parse::<u64>() {
+                    Ok(secs) => timeout_secs = secs.clamp(1, 3600),
+                    Err(_) => break,
+                },
+                "--venv" => venv = Some(value.to_string()),
+                _ => break,
             }
-            code = before.trim();
-        }
-
-        if let Some(pos) = code.rfind("--venv") {
-            let before = &code[..pos];
-            let after = &code[pos + 6..];
-            _venv = after.split_whitespace().next().map(|s| s.to_string());
-            code = before.trim();
+            code = rest.trim_end();
         }
 
         // Strip markdown code block wrappers if present
@@ -94,15 +93,38 @@ impl Tool for CodeExecutionTool {
         std::fs::write(&tmp_file, &code)
             .with_context(|| format!("Failed to write temp file: {:?}", tmp_file))?;
 
-        let output = std::process::Command::new("python3")
+        let python = match &venv {
+            Some(dir) => crate::paths::resolve_user_path(dir).join(if cfg!(windows) {
+                "Scripts/python.exe"
+            } else {
+                "bin/python3"
+            }),
+            None => std::path::PathBuf::from("python3"),
+        };
+        let mut command = std::process::Command::new(python);
+        command
             .arg(&tmp_file)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .with_context(|| "Failed to execute Python code")?;
+            .stderr(Stdio::piped());
+        // Through the tracked runner: the time limit is enforced and the
+        // whole process group dies with the turn.
+        let output = crate::process::output(
+            &mut command,
+            Some(std::time::Duration::from_secs(timeout_secs)),
+        );
 
         // Clean up temp file
         let _ = std::fs::remove_file(&tmp_file);
+        let output = match output {
+            Ok(output) => output,
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                return Ok(format!(
+                    "Python code stopped: it ran longer than {timeout_secs}s (raise it with --timeout <secs>)."
+                ));
+            }
+            Err(e) => return Err(e).with_context(|| "Failed to execute Python code"),
+        };
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);

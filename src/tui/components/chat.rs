@@ -119,6 +119,34 @@ pub fn draw_unified_feed(
 /// Format a single chat message into displayable strings with ANSI colors.
 /// When `is_selected` is true, the message header is highlighted to indicate
 /// it will be copied on Enter.
+/// Text from a model, a tool or a file, made safe to print: escape sequences
+/// and other control characters in it would otherwise be obeyed by the
+/// terminal (move the cursor, recolour or clear the screen, set the title,
+/// write the clipboard). Newlines stay, tabs become spaces, the rest is shown
+/// as a visible symbol.
+pub(crate) fn printable(text: &str) -> std::borrow::Cow<'_, str> {
+    let unsafe_char = |c: char| {
+        (c.is_control() && c != '\n')
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    if !text.chars().any(unsafe_char) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\t' => out.push_str("    "),
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\r' => out.push('\n'),
+            '\u{1b}' => out.push('␛'),
+            c if unsafe_char(c) => out.push('\u{fffd}'),
+            c => out.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 fn format_message(msg: &ChatMessage, width: usize, is_selected: bool) -> Vec<String> {
     let mut lines = Vec::new();
 
@@ -187,14 +215,15 @@ fn format_message(msg: &ChatMessage, width: usize, is_selected: bool) -> Vec<Str
 
     // Content lines (word-wrapped). Assistant messages get the visible
     // code-writing display: fenced blocks become bordered, highlighted panels.
+    let content = printable(&msg.content);
     if msg.role == "assistant" {
         lines.extend(render_content_lines(
-            &msg.content,
+            &content,
             width.saturating_sub(2),
             theme.fg,
         ));
     } else {
-        for content_line in msg.content.lines() {
+        for content_line in content.lines() {
             let wrapped = wrap_line(content_line, width.saturating_sub(2));
             for w in wrapped {
                 lines.push(format!("{}{}{}", ansi_fg(theme.fg), w, ansi_reset()));
@@ -224,6 +253,8 @@ fn format_message(msg: &ChatMessage, width: usize, is_selected: bool) -> Vec<Str
 }
 
 fn format_streaming_content(content: &str, width: usize) -> Vec<String> {
+    let content = printable(content);
+    let content = content.as_ref();
     let mut lines = Vec::new();
     let theme = current_theme();
     let header = format!(
@@ -245,6 +276,8 @@ fn format_streaming_content(content: &str, width: usize) -> Vec<String> {
 }
 
 fn format_reasoning_content(content: &str, width: usize) -> Vec<String> {
+    let content = printable(content);
+    let content = content.as_ref();
     let mut lines = Vec::new();
     let theme = current_theme();
     let header = format!(
@@ -430,4 +463,24 @@ pub fn draw_input_bar(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod printable_tests {
+    use super::*;
+
+    #[test]
+    fn control_sequences_in_content_are_not_sent_to_the_terminal() {
+        let hostile = "ok\u{1b}[2J\u{1b}]0;title\u{7}\tend\r\nnext";
+        let shown = printable(hostile);
+        assert!(
+            !shown.chars().any(|c| c.is_control() && c != '\n'),
+            "{shown:?}"
+        );
+        assert!(shown.contains("␛[2J") && shown.contains("end\nnext"));
+        assert!(matches!(
+            printable("plain\ntext"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
 }

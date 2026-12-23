@@ -24,6 +24,21 @@ pub struct Position {
     pub character: u32,
 }
 
+/// The tool's reply. The language server only computes the edits; this tool
+/// does not write them, and the reply has to say so or the model goes on as
+/// if the code had changed.
+fn report(result: &RefactorResult) -> Result<String> {
+    let json = serde_json::to_string_pretty(result)?;
+    Ok(if result.changes.is_empty() {
+        format!("No edits: nothing was changed.\n{json}")
+    } else {
+        format!(
+            "PROPOSED EDITS ONLY: no file was changed. Apply the {} edit(s) below with the edit tool.\n{json}",
+            result.changes.len()
+        )
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RefactorResult {
     pub success: bool,
@@ -141,7 +156,7 @@ impl RefactorTool {
             },
         };
 
-        Ok(serde_json::to_string_pretty(&refactor_result)?)
+        report(&refactor_result)
     }
 
     fn rename_symbol(&self, request: &RefactorRequest) -> Result<String> {
@@ -177,10 +192,10 @@ impl RefactorTool {
             success: !changes.is_empty(),
             operation: "rename_symbol".to_string(),
             changes,
-            message: format!("Renamed symbol to '{}'", new_name),
+            message: format!("Rename to '{}' computed", new_name),
         };
 
-        Ok(serde_json::to_string_pretty(&refactor_result)?)
+        report(&refactor_result)
     }
 
     fn inline_variable(&self, request: &RefactorRequest) -> Result<String> {
@@ -224,7 +239,7 @@ impl RefactorTool {
             },
         };
 
-        Ok(serde_json::to_string_pretty(&refactor_result)?)
+        report(&refactor_result)
     }
 }
 
@@ -395,7 +410,7 @@ impl AsyncTool for RefactorAsyncTool {
                         "Extract function computed".to_string()
                     },
                 };
-                Ok(serde_json::to_string_pretty(&refactor_result)?)
+                report(&refactor_result)
             }
             "rename_symbol" => {
                 let new_name =
@@ -407,14 +422,14 @@ impl AsyncTool for RefactorAsyncTool {
                 });
                 let result = server.request("textDocument/rename", params).await?;
                 let changes = parse_workspace_edit_async(&result, file_path)?;
-                let msg = format!("Renamed symbol to '{}'", new_name);
+                let msg = format!("Rename to '{}' computed", new_name);
                 let refactor_result = RefactorResult {
                     success: !changes.is_empty(),
                     operation: "rename_symbol".to_string(),
                     changes,
                     message: msg,
                 };
-                Ok(serde_json::to_string_pretty(&refactor_result)?)
+                report(&refactor_result)
             }
             "inline_variable" => {
                 let params = serde_json::json!({
@@ -434,7 +449,7 @@ impl AsyncTool for RefactorAsyncTool {
                         "Inline variable computed".to_string()
                     },
                 };
-                Ok(serde_json::to_string_pretty(&refactor_result)?)
+                report(&refactor_result)
             }
             _ => Ok(format!("Unknown refactor operation: {}", operation)),
         }

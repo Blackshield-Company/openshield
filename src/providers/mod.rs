@@ -444,12 +444,112 @@ pub fn format_api_error(status: reqwest::StatusCode, body: &str) -> String {
     }
 }
 
+/// Seconds from a `Retry-After` header, when the server sent a plain number.
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let secs: u64 = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(Duration::from_secs(secs))
+}
+
+/// Total time allowed for a non-streamed request, and the longest a stream
+/// may go without a single byte.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Finish reason sent when the connection failed before the provider said the
+/// reply was complete. Whatever arrived is partial.
+pub const FINISH_INTERRUPTED: &str = "interrupted";
+
 /// Accumulated tool call state for streaming fragments.
 #[derive(Debug, Clone, Default)]
 pub struct AccumulatedToolCall {
     pub id: String,
     pub name: String,
     pub arguments: String,
+}
+
+/// Tool calls being assembled from streamed fragments, kept in the order the
+/// model issued them.
+#[derive(Debug, Default)]
+struct PendingToolCalls {
+    /// Slot -> call. Slots are handed out in arrival order.
+    calls: std::collections::BTreeMap<u32, AccumulatedToolCall>,
+    /// Provider `index` -> the slot its fragments currently go to.
+    slots: HashMap<u64, u32>,
+    next_slot: u32,
+}
+
+impl PendingToolCalls {
+    /// Add one `tool_calls[]` delta. Returns true when it carried any text.
+    fn push_fragment(&mut self, tc: &serde_json::Value) -> bool {
+        let id = tc.get("id").and_then(|i| i.as_str()).unwrap_or("");
+        let function = tc.get("function");
+        let name = function
+            .and_then(|f| f.get("name"))
+            .and_then(|n| n.as_str())
+            .unwrap_or("");
+        let args = function
+            .and_then(|f| f.get("arguments"))
+            .and_then(|a| a.as_str())
+            .unwrap_or("");
+        // Providers that omit `index` send one call at a time.
+        let index = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(0);
+        if id.is_empty() && name.is_empty() && args.is_empty() {
+            return false;
+        }
+
+        let mut slot = self.slots.get(&index).copied();
+        // A different id on an index that already holds a call is a new call:
+        // some OpenAI-compatible servers send every parallel call as index 0.
+        if let Some(current) = slot
+            && !id.is_empty()
+            && self
+                .calls
+                .get(&current)
+                .is_some_and(|call| !call.id.is_empty() && call.id != id)
+        {
+            slot = None;
+        }
+        let slot = slot.unwrap_or_else(|| {
+            let slot = self.next_slot;
+            self.next_slot += 1;
+            self.slots.insert(index, slot);
+            slot
+        });
+        let call = self.calls.entry(slot).or_default();
+        // Id and name arrive whole; a server that repeats them on every delta
+        // must not get them concatenated.
+        if call.id.is_empty() {
+            call.id.push_str(id);
+        }
+        if call.name != name {
+            call.name.push_str(name);
+        }
+        call.arguments.push_str(args);
+        true
+    }
+
+    /// Hand over the finished calls in order and reset.
+    fn drain_chunks(&mut self) -> Vec<StreamChunk> {
+        self.slots.clear();
+        self.next_slot = 0;
+        std::mem::take(&mut self.calls)
+            .into_values()
+            .map(|call| StreamChunk::ToolCall {
+                id: if call.id.is_empty() {
+                    format!("call_{}", uuid::Uuid::new_v4().simple())
+                } else {
+                    call.id
+                },
+                name: call.name,
+                arguments: call.arguments,
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -634,7 +734,11 @@ impl Provider {
             .pool_max_idle_per_host(10)
             .pool_idle_timeout(std::time::Duration::from_secs(120))
             .tcp_keepalive(std::time::Duration::from_secs(30))
-            .timeout(std::time::Duration::from_secs(300))
+            // No total timeout on the client: it would cut every stream
+            // that runs longer, however lively. Idle connections still end
+            // after 300s without a byte, and non-streamed requests set their
+            // own total timeout.
+            .read_timeout(REQUEST_TIMEOUT)
             .connect_timeout(std::time::Duration::from_secs(30))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -661,7 +765,11 @@ impl Provider {
             .pool_max_idle_per_host(10)
             .pool_idle_timeout(std::time::Duration::from_secs(120))
             .tcp_keepalive(std::time::Duration::from_secs(30))
-            .timeout(std::time::Duration::from_secs(300))
+            // No total timeout on the client: it would cut every stream
+            // that runs longer, however lively. Idle connections still end
+            // after 300s without a byte, and non-streamed requests set their
+            // own total timeout.
+            .read_timeout(REQUEST_TIMEOUT)
             .connect_timeout(std::time::Duration::from_secs(30))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -1267,15 +1375,30 @@ impl Provider {
         }
     }
 
-    pub async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
-        let messages_json = serde_json::to_string(&request.messages)
-            .with_context(|| "Failed to serialize messages for cache key")?;
-        let cache_key = compute_cache_key(&request.model, &messages_json);
+    /// Cache key for a request: everything that shapes the reply (endpoint,
+    /// model, messages, sampling settings, tools) plus the stored format, so
+    /// a streamed entry is never read back as a whole response or the other
+    /// way round.
+    fn request_cache_key(&self, request: &ChatRequest, format: &str) -> String {
+        let body = self.build_chat_body(request);
+        compute_cache_key(
+            &format!("{format}|{}|{}", self.base_url, request.model),
+            &body.to_string(),
+        )
+    }
 
-        if let Some(ref cache) = self.cache
+    pub async fn chat(&self, request: ChatRequest) -> Result<ChatResponse> {
+        let cache_key = self.request_cache_key(&request, "chat");
+        let cacheable = request.tools.is_none();
+
+        // Replies to tool-using requests are never reused: the same words in
+        // a later turn must reach the model, not replay an old tool call. An
+        // entry that no longer parses is a miss.
+        if cacheable
+            && let Some(ref cache) = self.cache
             && let Some(cached) = cache.get(&cache_key)
+            && let Ok(chat_response) = self.parse_chat_response(&cached.response)
         {
-            let chat_response = self.parse_chat_response(&cached.response)?;
             return Ok(chat_response);
         }
 
@@ -1304,7 +1427,14 @@ impl Provider {
             track_usage(&cost);
         }
 
-        if let Some(ref cache) = self.cache {
+        let has_text = chat_response
+            .choices
+            .first()
+            .is_some_and(|choice| !choice.message.content.trim().is_empty());
+        if cacheable
+            && has_text
+            && let Some(ref cache) = self.cache
+        {
             let ttl_secs = if request.stream { 3600 } else { 86400 };
             let _ = cache.set(&cache_key, &body_text, ttl_secs);
         }
@@ -1333,6 +1463,7 @@ impl Provider {
             let mut builder = self
                 .build_request_builder(reqwest::Method::POST, self.chat_path())
                 .header("Content-Type", "application/json")
+                .timeout(REQUEST_TIMEOUT)
                 .json(&body);
             if self.kind == ProviderKind::OpenAiCodex {
                 builder = self.apply_codex_auth(builder, oauth_force_refresh).await?;
@@ -1390,17 +1521,14 @@ impl Provider {
 
     pub async fn chat_stream(&self, request: ChatRequest) -> Result<(Vec<String>, StreamMetrics)> {
         let start_time = Instant::now();
-        let messages_json = serde_json::to_string(&request.messages)
-            .with_context(|| "Failed to serialize messages for cache key")?;
-        let cache_key = compute_cache_key(&request.model, &messages_json);
+        let cache_key = self.request_cache_key(&request, "stream");
         let has_tools = request.tools.is_some();
 
         if !has_tools
             && let Some(ref cache) = self.cache
             && let Some(cached) = cache.get(&cache_key)
+            && let Ok(chunks) = serde_json::from_str::<Vec<String>>(&cached.response)
         {
-            let chunks: Vec<String> = serde_json::from_str(&cached.response)
-                .with_context(|| "Failed to parse cached stream response")?;
             let token_count = chunks.len() as u32;
             return Ok((
                 chunks,
@@ -1543,7 +1671,13 @@ impl Provider {
             .unwrap_or_default();
         let token_count = chunks.len() as u32;
 
-        if let Some(ref cache) = self.cache {
+        // Only a real, complete answer is worth replaying: not a tool
+        // request, an empty reply, or the stall notice.
+        let complete = !chunks.is_empty() && !chunks.iter().any(|c| c.starts_with("[⏱"));
+        if !has_tools
+            && complete
+            && let Some(ref cache) = self.cache
+        {
             let ttl_secs = 3600;
             if let Ok(body) = serde_json::to_string(&chunks) {
                 let _ = cache.set(&cache_key, &body, ttl_secs);
@@ -1609,18 +1743,29 @@ impl Provider {
         tokio::sync::mpsc::UnboundedReceiver<StreamChunk>,
         StreamMetrics,
     )> {
-        let (mut raw_rx, metrics, producer) = self.chat_stream_realtime_unwatched(request).await?;
+        let (mut raw_rx, metrics, producer, progress) =
+            self.chat_stream_realtime_unwatched(request).await?;
         let Some(timeout) = stall_timeout else {
             return Ok((raw_rx, metrics));
         };
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<StreamChunk>();
         tokio::spawn(async move {
             let mut last_progress = tokio::time::Instant::now();
+            // Tool-call arguments are assembled inside the producer and only
+            // surface as a chunk once complete, so it counts their fragments
+            // here: a long file being written through one call is progress.
+            let mut seen_fragments = progress.load(Ordering::Relaxed);
             loop {
                 let remaining = timeout.saturating_sub(tokio::time::Instant::now() - last_progress);
                 let next = match tokio::time::timeout(remaining, raw_rx.recv()).await {
                     Ok(next) => next,
                     Err(_) => {
+                        let fragments = progress.load(Ordering::Relaxed);
+                        if fragments != seen_fragments {
+                            seen_fragments = fragments;
+                            last_progress = tokio::time::Instant::now();
+                            continue;
+                        }
                         if let Some(handle) = &producer {
                             handle.abort();
                         }
@@ -1655,13 +1800,14 @@ impl Provider {
         tokio::sync::mpsc::UnboundedReceiver<StreamChunk>,
         StreamMetrics,
         Option<tokio::task::JoinHandle<()>>,
+        std::sync::Arc<AtomicU64>,
     )> {
         let _start_time = Instant::now();
-        let messages_json = serde_json::to_string(&request.messages)
-            .with_context(|| "Failed to serialize messages for cache key")?;
-        let cache_key = compute_cache_key(&request.model, &messages_json);
+        let cache_key = self.request_cache_key(&request, "stream");
 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<StreamChunk>();
+        let progress = std::sync::Arc::new(AtomicU64::new(0));
+        let producer_progress = progress.clone();
 
         // Check cache first — if cached, replay all chunks then return metrics
         // Skip caching for requests with tools to avoid replaying tool-call streams as plain content
@@ -1683,6 +1829,7 @@ impl Provider {
                     cached: true,
                 },
                 None,
+                progress,
             ));
         }
 
@@ -1745,10 +1892,41 @@ impl Provider {
             request_builder = request_builder.header(key, val);
         }
 
-        let response = request_builder
-            .send()
-            .await
-            .with_context(|| format!("Request to provider '{}' failed", self.name))?;
+        // Nothing has been shown or run yet, so a rate limit, a server error
+        // or a refused connection is safe to try again.
+        const OPEN_ATTEMPTS: u32 = 3;
+        let mut attempt = 1;
+        let response = loop {
+            let last = attempt >= OPEN_ATTEMPTS;
+            let Some(builder) = request_builder.try_clone() else {
+                break request_builder
+                    .send()
+                    .await
+                    .with_context(|| format!("Request to provider '{}' failed", self.name))?;
+            };
+            match builder.send().await {
+                Ok(response) => {
+                    let status = response.status();
+                    let transient = status.as_u16() == 429 || status.is_server_error();
+                    if !transient || last {
+                        break response;
+                    }
+                    let wait = retry_after(response.headers())
+                        .unwrap_or_else(|| Duration::from_secs(1 << attempt));
+                    tracing::warn!("provider returned {status}; retrying in {wait:?}");
+                    tokio::time::sleep(wait.min(Duration::from_secs(30))).await;
+                }
+                Err(e) if !last && (e.is_connect() || e.is_timeout()) => {
+                    tracing::warn!("provider request failed ({e}); retrying");
+                    tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("Request to provider '{}' failed", self.name));
+                }
+            }
+            attempt += 1;
+        };
 
         let status = response.status();
         if !status.is_success() {
@@ -1759,6 +1937,7 @@ impl Provider {
         let model = request.model.clone();
         // Spawn the streaming work in a background task so the caller can start receiving immediately
         let producer = tokio::spawn(async move {
+            let progress = producer_progress;
             let mut stream = response.bytes_stream();
             let mut first_token_time: Option<Instant> = None;
             // Raw bytes, split on '\n' before decoding: a multi-byte UTF-8
@@ -1776,18 +1955,22 @@ impl Provider {
             // (a plain JSON error or a non-streamed completion).
             let mut unparsed = String::new();
             // Accumulate tool call fragments across SSE chunks, keyed by index
-            let mut pending_tool_calls: HashMap<u32, AccumulatedToolCall> = HashMap::new();
+            let mut pending_tool_calls = PendingToolCalls::default();
+            // Set when the transport fails mid-response.
+            let mut interrupted: Option<String> = None;
 
             loop {
                 let next = stream.next().await;
                 match next {
                     Some(Ok(c)) => buffer.extend_from_slice(&c),
                     Some(Err(e)) => {
-                        // CRITICAL FIX: Log chunk error and continue instead of killing the stream.
-                        // Transient decode errors (malformed SSE boundaries, network hiccups)
-                        // should not abort the entire response.
-                        tracing::warn!("SSE chunk decode error (realtime): {}", e);
-                        continue;
+                        // A body error is final: reqwest keeps returning the
+                        // same error on every later poll, so polling again
+                        // only spins. Report the cut instead of passing a
+                        // half-received reply off as complete.
+                        tracing::warn!("provider stream interrupted: {}", e);
+                        interrupted = Some(e.to_string());
+                        break;
                     }
                     None => {
                         // Stream ended normally. Terminate a final line that
@@ -1892,62 +2075,8 @@ impl Provider {
                                     // or arguments that must be concatenated.
                                     if let Some(tcs) = tool_calls {
                                         for tc in tcs {
-                                            if let Some(idx) =
-                                                tc.get("index").and_then(|i| i.as_u64())
-                                            {
-                                                let idx_u32 = idx as u32;
-                                                let entry = pending_tool_calls
-                                                    .entry(idx_u32)
-                                                    .or_insert_with(|| AccumulatedToolCall {
-                                                        id: String::new(),
-                                                        name: String::new(),
-                                                        arguments: String::new(),
-                                                    });
-                                                if let Some(id) =
-                                                    tc.get("id").and_then(|i| i.as_str())
-                                                {
-                                                    entry.id.push_str(id);
-                                                }
-                                                if let Some(name) = tc
-                                                    .get("function")
-                                                    .and_then(|f| f.get("name"))
-                                                    .and_then(|n| n.as_str())
-                                                {
-                                                    entry.name.push_str(name);
-                                                }
-                                                if let Some(args) = tc
-                                                    .get("function")
-                                                    .and_then(|f| f.get("arguments"))
-                                                    .and_then(|a| a.as_str())
-                                                {
-                                                    entry.arguments.push_str(args);
-                                                }
-                                            } else if let Some(id) =
-                                                tc.get("id").and_then(|i| i.as_str())
-                                            {
-                                                // Fallback for providers that omit index
-                                                let entry = pending_tool_calls
-                                                    .entry(0)
-                                                    .or_insert_with(|| AccumulatedToolCall {
-                                                        id: String::new(),
-                                                        name: String::new(),
-                                                        arguments: String::new(),
-                                                    });
-                                                entry.id.push_str(id);
-                                                if let Some(name) = tc
-                                                    .get("function")
-                                                    .and_then(|f| f.get("name"))
-                                                    .and_then(|n| n.as_str())
-                                                {
-                                                    entry.name.push_str(name);
-                                                }
-                                                if let Some(args) = tc
-                                                    .get("function")
-                                                    .and_then(|f| f.get("arguments"))
-                                                    .and_then(|a| a.as_str())
-                                                {
-                                                    entry.arguments.push_str(args);
-                                                }
+                                            if pending_tool_calls.push_fragment(tc) {
+                                                progress.fetch_add(1, Ordering::Relaxed);
                                             }
                                         }
                                     }
@@ -1978,13 +2107,9 @@ impl Provider {
                                     {
                                         if fr == "tool_calls" {
                                             // Flush all accumulated tool calls
-                                            for (_idx, tc) in pending_tool_calls.drain() {
+                                            for chunk in pending_tool_calls.drain_chunks() {
                                                 emitted_output = true;
-                                                let _ = tx.send(StreamChunk::ToolCall {
-                                                    id: tc.id,
-                                                    name: tc.name,
-                                                    arguments: tc.arguments,
-                                                });
+                                                let _ = tx.send(chunk);
                                             }
                                             let _ = tx.send(StreamChunk::Finish(fr.to_string()));
                                         } else if fr == "stop"
@@ -1993,13 +2118,9 @@ impl Provider {
                                             || fr == "content_filter"
                                         {
                                             // Flush any remaining tool calls before sending stop
-                                            for (_idx, tc) in pending_tool_calls.drain() {
+                                            for chunk in pending_tool_calls.drain_chunks() {
                                                 emitted_output = true;
-                                                let _ = tx.send(StreamChunk::ToolCall {
-                                                    id: tc.id,
-                                                    name: tc.name,
-                                                    arguments: tc.arguments,
-                                                });
+                                                let _ = tx.send(chunk);
                                             }
                                             let _ = tx.send(StreamChunk::Finish(fr.to_string()));
                                         }
@@ -2048,6 +2169,9 @@ impl Provider {
                                     // JSON "type" field of each data payload.
                                     let event_type =
                                         event.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                                    if event_type.ends_with("arguments.delta") {
+                                        progress.fetch_add(1, Ordering::Relaxed);
+                                    }
                                     match event_type {
                                         "response.output_text.delta" => {
                                             if let Some(d) =
@@ -2140,13 +2264,17 @@ impl Provider {
             }
             // Stream ended normally — send Finish so the TUI knows we're done
             // Flush any remaining tool calls that weren't sent due to missing finish_reason
-            for (_idx, tc) in pending_tool_calls.drain() {
+            if let Some(cause) = interrupted {
+                // Calls still being assembled are incomplete: never run them.
+                let _ = tx.send(StreamChunk::Content(format!(
+                    "\n[Stream interrupted: {cause}]"
+                )));
+                let _ = tx.send(StreamChunk::Finish(FINISH_INTERRUPTED.to_string()));
+                return;
+            }
+            for chunk in pending_tool_calls.drain_chunks() {
                 emitted_output = true;
-                let _ = tx.send(StreamChunk::ToolCall {
-                    id: tc.id,
-                    name: tc.name,
-                    arguments: tc.arguments,
-                });
+                let _ = tx.send(chunk);
             }
             if matches!(
                 kind,
@@ -2175,6 +2303,7 @@ impl Provider {
                 cached: false,
             },
             Some(producer),
+            progress,
         ))
     }
 
@@ -2241,6 +2370,68 @@ impl Provider {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tool_call_fragments_assemble_into_whole_calls() {
+        use super::{PendingToolCalls, StreamChunk};
+        use serde_json::json;
+        let mut pending = PendingToolCalls::default();
+        // Two calls streamed in pieces; one provider repeats id and name on
+        // every fragment (they must be set, not appended).
+        pending.push_fragment(
+            &json!({"index": 0, "id": "a", "function": {"name": "fs", "arguments": "{\"pa"}}),
+        );
+        pending.push_fragment(
+            &json!({"index": 1, "id": "b", "function": {"name": "git", "arguments": ""}}),
+        );
+        pending.push_fragment(
+            &json!({"index": 0, "id": "a", "function": {"name": "fs", "arguments": "th\":1}"}}),
+        );
+        pending.push_fragment(&json!({"index": 1, "function": {"arguments": "{}"}}));
+        // A provider that reuses index 0 for a different call id.
+        pending.push_fragment(
+            &json!({"index": 0, "id": "c", "function": {"name": "search", "arguments": "{}"}}),
+        );
+        // No index and no id at all.
+        let mut bare = PendingToolCalls::default();
+        bare.push_fragment(&json!({"function": {"name": "terminal", "arguments": "{}"}}));
+
+        let calls: Vec<(String, String, String)> = pending
+            .drain_chunks()
+            .into_iter()
+            .filter_map(|chunk| match chunk {
+                StreamChunk::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                } => Some((id, name, arguments)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                (
+                    "a".to_string(),
+                    "fs".to_string(),
+                    "{\"path\":1}".to_string()
+                ),
+                ("b".to_string(), "git".to_string(), "{}".to_string()),
+                ("c".to_string(), "search".to_string(), "{}".to_string()),
+            ]
+        );
+        match &bare.drain_chunks()[..] {
+            [StreamChunk::ToolCall { id, name, .. }] => {
+                assert!(
+                    id.starts_with("call_"),
+                    "an id is made up when none came: {id}"
+                );
+                assert_eq!(name, "terminal");
+            }
+            other => panic!("expected one call, got {other:?}"),
+        }
+        assert!(pending.drain_chunks().is_empty(), "drained calls are gone");
+    }
+
     fn spawn_mock_server(status_line: &'static str, body: &'static str) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
