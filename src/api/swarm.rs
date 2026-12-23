@@ -261,11 +261,37 @@ fn validate_start(body: &SwarmStartRequest) -> Result<(), String> {
         if roles.len() > MAX_SWARM_AGENTS {
             return Err(format!("at most {MAX_SWARM_AGENTS} roles"));
         }
+        if roles.is_empty() {
+            return Err("roles must not be empty".to_string());
+        }
         if roles.iter().any(|r| r.trim().is_empty() || r.len() > 64) {
             return Err("role names must be 1-64 characters".to_string());
         }
     }
+    if let Some(max) = body.max_agents
+        && (max == 0 || max > MAX_SWARM_AGENTS)
+    {
+        return Err(format!(
+            "max_agents must be between 1 and {MAX_SWARM_AGENTS}"
+        ));
+    }
     Ok(())
+}
+
+/// Whether `request` asks for another swarm than `engine` is.
+async fn asks_for_another(request: &SwarmStartRequest, engine: &SwarmEngine) -> bool {
+    let seed_differs = match &request.seed {
+        Some(seed) => *seed != engine.seed().await,
+        None => false,
+    };
+    seed_differs
+        || request
+            .roles
+            .as_ref()
+            .is_some_and(|roles| *roles != engine.config().roles)
+        || request
+            .max_agents
+            .is_some_and(|max| max != engine.config().max_agents)
 }
 
 /// POST /api/v1/swarm/start — idempotent. Starts the attached engine, or
@@ -278,69 +304,80 @@ pub async fn start_swarm(
     // Two concurrent starts must not both build an engine (the first one
     // would be orphaned while still running).
     let _start_guard = START_LOCK.lock().await;
-    if let Some(Json(b)) = body.as_ref()
-        && let Err(message) = validate_start(b)
-    {
+    let request = body
+        .map(|Json(request)| request)
+        .unwrap_or(SwarmStartRequest {
+            seed: None,
+            roles: None,
+            max_agents: None,
+        });
+    // Checked on every start, also when an engine exists already.
+    if let Err(message) = validate_start(&request) {
         return (StatusCode::BAD_REQUEST, Json(ApiError { error: message })).into_response();
     }
     let config = state
         .reload_config()
         .unwrap_or_else(|_| state.config.as_ref().clone());
-    let (seed, roles, max_agents) = body
-        .as_ref()
-        .map(|Json(b)| (b.seed.clone(), b.roles.clone(), b.max_agents))
-        .unwrap_or((None, None, None));
 
-    // Fresh engine when none exists yet.
-    if state.swarm.engine().await.is_none() {
-        let mut swarm_config: SwarmConfig = config.swarm.clone();
-        if let Some(roles) = roles {
-            if roles.is_empty() {
+    // The engine to start: the one there is, when the request asks for
+    // nothing else; otherwise a new one in its place. An engine was once
+    // reused whatever the request said, so a second start with another
+    // seed ran the first seed again and reported success.
+    let mut engine = None;
+    if let Some(existing) = state.swarm.engine().await {
+        let another = asks_for_another(&request, &existing).await;
+        if existing.is_running().await {
+            if another {
                 return (
-                    StatusCode::BAD_REQUEST,
+                    StatusCode::CONFLICT,
                     Json(ApiError {
-                        error: "roles must not be empty".to_string(),
+                        error: "a swarm with another seed or other roles is running; stop it first"
+                            .to_string(),
                     }),
                 )
                     .into_response();
             }
-            swarm_config.roles = roles;
+            let snapshot = swarm_snapshot(&state.swarm, config.swarm.enabled).await;
+            return Json(json!({
+                "success": true,
+                "state": snapshot,
+                "message": "swarm already running",
+            }))
+            .into_response();
         }
-        if let Some(max) = max_agents {
-            if max == 0 || max > MAX_SWARM_AGENTS {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(ApiError {
-                        error: format!("max_agents must be between 1 and {MAX_SWARM_AGENTS}"),
-                    }),
-                )
-                    .into_response();
-            }
-            swarm_config.max_agents = max;
+        if !another && !existing.agent_snapshot().await.is_empty() {
+            engine = Some(existing);
         }
-
-        let engine = Arc::new(SwarmEngine::new(swarm_config));
-        let seed = seed.unwrap_or_else(|| DEFAULT_SEED.to_string());
-        if let Err(e) = engine.init(&seed, &config).await {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ApiError {
-                    error: format!("swarm init failed: {}", e),
-                }),
-            )
-                .into_response();
-        }
-        state.swarm.attach(engine).await;
     }
 
-    let engine = match state.swarm.engine().await {
-        Some(e) => e,
-        None => unreachable!("engine attached above"),
+    let engine = match engine {
+        Some(engine) => engine,
+        None => {
+            let mut swarm_config: SwarmConfig = config.swarm.clone();
+            if let Some(roles) = request.roles {
+                swarm_config.roles = roles;
+            }
+            if let Some(max) = request.max_agents {
+                swarm_config.max_agents = max;
+            }
+            let engine = Arc::new(SwarmEngine::new(swarm_config));
+            let seed = request.seed.unwrap_or_else(|| DEFAULT_SEED.to_string());
+            if let Err(e) = engine.init(&seed, &config).await {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ApiError {
+                        error: format!("swarm init failed: {}", e),
+                    }),
+                )
+                    .into_response();
+            }
+            // The engine this replaces ends its agents when it is dropped.
+            state.swarm.attach(engine.clone()).await;
+            engine
+        }
     };
 
-    let message = if engine.is_running().await {
-        "swarm already running".to_string()
-    } else if let Err(e) = engine.start().await {
+    if let Err(e) = engine.start().await {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(ApiError {
@@ -348,15 +385,13 @@ pub async fn start_swarm(
             }),
         )
             .into_response();
-    } else {
-        "swarm started".to_string()
-    };
+    }
 
     let snapshot = swarm_snapshot(&state.swarm, config.swarm.enabled).await;
     Json(json!({
         "success": true,
         "state": snapshot,
-        "message": message,
+        "message": "swarm started",
     }))
     .into_response()
 }
@@ -396,11 +431,45 @@ pub async fn stop_swarm(State(state): State<AppState>) -> impl IntoResponse {
 mod tests {
     use super::*;
 
+    /// A config whose only provider is a local server that accepts
+    /// connections and never answers: started agents stay in flight, and no
+    /// test reaches a real provider (the default config names real ones,
+    /// with keys from the environment).
+    fn silent_provider_config() -> crate::config::Config {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming().flatten() {
+                held.push(stream);
+            }
+        });
+        let mut config = crate::config::Config::default();
+        config.providers.clear();
+        config.providers.insert(
+            "silent".to_string(),
+            crate::config::ProviderConfig {
+                base_url: format!("http://{addr}/v1"),
+                api_key: "test-key".to_string(),
+                models: vec![],
+                kind: crate::config::ProviderKind::OpenAiCompatible,
+                headers: std::collections::HashMap::new(),
+                env_file: None,
+            },
+        );
+        config
+    }
+
     fn test_state() -> AppState {
+        let config = silent_provider_config();
+        let config_dir = crate::paths::config_dir()
+            .expect("the test config directory")
+            .join(format!("swarm-api-{}", uuid::Uuid::new_v4()));
+        config.save_to_dir(&config_dir).unwrap();
         AppState {
-            config: Arc::new(crate::config::Config::default()),
+            config: Arc::new(config),
             running_tasks: Arc::new(TokioRwLock::new(Vec::new())),
-            config_dir: None,
+            config_dir: Some(config_dir),
             auth: None,
             approvals: Arc::new(super::super::approvals::ApprovalsState::new()),
             swarm: Arc::new(SwarmState::new()),
@@ -516,6 +585,111 @@ mod tests {
         assert!(state.swarm.engine().await.is_none());
     }
 
+    fn request(seed: &str, roles: &[&str]) -> Option<Json<SwarmStartRequest>> {
+        Some(Json(SwarmStartRequest {
+            seed: Some(seed.to_string()),
+            roles: Some(roles.iter().map(|r| r.to_string()).collect()),
+            max_agents: None,
+        }))
+    }
+
+    async fn message(response: axum::response::Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_start_that_asks_for_another_swarm_is_not_answered_with_the_old_one() {
+        let state = test_state();
+        let first = start_swarm(
+            State(state.clone()),
+            request("Build a parser", &["architect"]),
+        )
+        .await
+        .into_response();
+        let (status, body) = message(first).await;
+        assert_eq!(
+            (status, body["message"].as_str()),
+            (StatusCode::OK, Some("swarm started"))
+        );
+        let first_engine = state.swarm.engine().await.unwrap();
+
+        // The same request again (a double tap) is fine.
+        let again = start_swarm(
+            State(state.clone()),
+            request("Build a parser", &["architect"]),
+        )
+        .await
+        .into_response();
+        let (status, body) = message(again).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["message"], "swarm already running");
+        // So is one that asks for nothing in particular.
+        let plain = start_swarm(State(state.clone()), None)
+            .await
+            .into_response();
+        assert_eq!(plain.status(), StatusCode::OK);
+
+        // Another seed while it runs: refused, and the running one is kept.
+        let other = start_swarm(
+            State(state.clone()),
+            request("Write a game", &["architect"]),
+        )
+        .await
+        .into_response();
+        let (status, body) = message(other).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(body["error"].as_str().unwrap().contains("stop it first"));
+        assert!(Arc::ptr_eq(
+            &first_engine,
+            &state.swarm.engine().await.unwrap()
+        ));
+        assert!(first_engine.is_running().await);
+
+        // Limits hold with an engine in place too.
+        let too_many = Some(Json(SwarmStartRequest {
+            seed: None,
+            roles: None,
+            max_agents: Some(MAX_SWARM_AGENTS + 1),
+        }));
+        let response = start_swarm(State(state.clone()), too_many)
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        // Stopped, the other request gets its own swarm.
+        let _ = stop_swarm(State(state.clone())).await.into_response();
+        let other = start_swarm(
+            State(state.clone()),
+            request("Write a game", &["tester", "reviewer"]),
+        )
+        .await
+        .into_response();
+        let (status, body) = message(other).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["state"]["agent_count"], 2);
+        let second_engine = state.swarm.engine().await.unwrap();
+        assert!(!Arc::ptr_eq(&first_engine, &second_engine));
+        assert_eq!(second_engine.seed().await, "Write a game");
+
+        // Stopped and started with no request: the same swarm runs again.
+        let _ = stop_swarm(State(state.clone())).await.into_response();
+        let response = start_swarm(State(state.clone()), None)
+            .await
+            .into_response();
+        let (status, body) = message(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["state"]["running"], true);
+        assert!(Arc::ptr_eq(
+            &second_engine,
+            &state.swarm.engine().await.unwrap()
+        ));
+        let _ = stop_swarm(State(state)).await.into_response();
+    }
+
     #[tokio::test]
     async fn test_start_rejects_empty_roles() {
         let state = test_state();
@@ -531,23 +705,9 @@ mod tests {
     #[tokio::test]
     async fn test_snapshot_reports_agents_consensus_and_last_event() {
         let swarm = SwarmState::new();
-        // Point every provider at a local server that accepts connections but
-        // never answers, so background agent requests stay in flight instead of
-        // failing (and flipping agent status to Error) while we assert.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            let mut held = Vec::new();
-            for stream in listener.incoming().flatten() {
-                held.push(stream);
-            }
-        });
-        let mut config = crate::config::Config::default();
-        for provider in config.providers.values_mut() {
-            provider.base_url = format!("http://{}/v1", addr);
-            provider.api_key = "test-key".to_string();
-            provider.kind = crate::config::ProviderKind::OpenAiCompatible;
-        }
+        // Background agent requests stay in flight instead of failing (and
+        // flipping agent status to Error) while we assert.
+        let config = silent_provider_config();
         let engine = Arc::new(SwarmEngine::new(config.swarm.clone()));
         engine.init("Test swarm", &config).await.unwrap();
         swarm.attach(engine.clone()).await;

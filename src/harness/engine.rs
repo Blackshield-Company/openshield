@@ -206,6 +206,9 @@ impl Default for HarnessConfig {
 }
 
 /// The central AI harness engine.
+/// Most of one recalled message that is put into a request.
+const MAX_RECALLED_BYTES: usize = 2000;
+
 impl HarnessEngine {
     /// Build a static system prompt used for tests and headless mode.
     ///
@@ -1139,18 +1142,23 @@ impl HarnessEngine {
             return Ok(Vec::new());
         }
 
-        // Try semantic search first
-        let semantic_results = self.memory.semantic_search(query, limit)?;
-        if !semantic_results.is_empty() {
-            return Ok(semantic_results
-                .into_iter()
-                .map(|(msg, _score)| msg)
-                .collect());
-        }
-
-        // Fall back to keyword search
-        let keyword_results = self.memory.search_messages(query, limit)?;
-        Ok(keyword_results)
+        // Only messages that are about the same thing, and none from this
+        // conversation: its history is in the request already.
+        let recalled = self.memory.recall(query, limit, Some(&self.session_id))?;
+        Ok(recalled
+            .into_iter()
+            .map(|(mut message, _score)| {
+                // An old answer can be a whole file; a part of it is enough
+                // to say what was done.
+                if message.content.len() > MAX_RECALLED_BYTES {
+                    message.content = format!(
+                        "{}\n[... earlier message shortened]",
+                        crate::utils::truncate_str(&message.content, MAX_RECALLED_BYTES)
+                    );
+                }
+                message
+            })
+            .collect())
     }
 
     /// Query the primary model and parse the response.

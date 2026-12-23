@@ -1213,46 +1213,33 @@ async fn main() -> anyhow::Result<()> {
                             }
                             println!();
                             println!(
-                                "  Run `openshield swarm start` to begin the autonomous loop."
+                                "  This only checked the setup. To run it: /swarm init <prompt> and /swarm start in the TUI."
                             );
                         }
                         Err(e) => println!("❌ Failed to initialize swarm: {}", e),
                     }
                 }
             }
-            "start" => {
-                println!("🐝 Starting swarm...");
-                let swarm_config = config.swarm.clone();
-                let engine = swarm::SwarmEngine::new(swarm_config);
-                match engine.start().await {
-                    Ok(()) => {
-                        println!("✅ Swarm loop started");
-                        println!("  Run `openshield swarm status` to check progress.");
-                    }
-                    Err(e) => println!("❌ Failed to start swarm: {}", e),
-                }
-            }
-            "stop" => {
-                println!("🐝 Stopping swarm...");
-                let swarm_config = config.swarm.clone();
-                let engine = swarm::SwarmEngine::new(swarm_config);
-                match engine.stop().await {
-                    Ok(()) => println!("✅ Swarm stopped"),
-                    Err(e) => println!("❌ Failed to stop swarm: {}", e),
-                }
-            }
-            "status" => {
-                let swarm_config = config.swarm.clone();
-                let engine = swarm::SwarmEngine::new(swarm_config);
-                let status = engine.status().await;
-                println!("{}", status);
+            // A swarm lives inside a running OpenShield: each of these
+            // once built an empty engine in a process about to exit and
+            // reported success.
+            "start" | "stop" | "status" => {
+                println!("🐝 A swarm runs inside a session, not from a one-off command.");
+                println!("  In the TUI:   /swarm init <prompt>, then /swarm start | stop | status");
+                println!("  Over the API: POST /api/v1/swarm/start | stop, GET /api/v1/swarm");
+                println!();
+                println!(
+                    "  Configured: max_agents={}, roles={:?}",
+                    config.swarm.max_agents, config.swarm.roles
+                );
             }
             _ => {
                 println!("🐝 Swarm Commands");
-                println!("  openshield swarm init 'prompt'  - Initialize swarm with seed prompt");
-                println!("  openshield swarm start           - Start autonomous loop");
-                println!("  openshield swarm stop            - Stop swarm");
-                println!("  openshield swarm status          - Show swarm status");
+                println!(
+                    "  openshield swarm init 'prompt'  - Check that a swarm can be built from a prompt"
+                );
+                println!("  Run one from the TUI (/swarm init <prompt>, /swarm start)");
+                println!("  or the web API (POST /api/v1/swarm/start).");
                 println!();
                 println!("  Roles: {:?}", config.swarm.roles);
             }

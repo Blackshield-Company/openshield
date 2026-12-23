@@ -1,10 +1,10 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-use crate::memory::embeddings::{cosine_similarity, generate_embedding};
+use crate::memory::embeddings::{content_terms, cosine_similarity, generate_embedding};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
@@ -85,6 +85,52 @@ pub struct SessionSummary {
 
 pub struct MemoryStore {
     conn: Connection,
+    /// Embeddings read so far, shared by every store open on the same file.
+    embeddings: std::sync::Arc<std::sync::Mutex<EmbeddingCache>>,
+}
+
+/// A recalled message must be at least this similar to the question.
+const RECALL_MIN_SIMILARITY: f32 = 0.1;
+
+/// And share this many distinct meaningful words with it. One shared word
+/// ("tests", "file") or a hash collision made unrelated messages look
+/// relevant, and they were put into the conversation.
+const RECALL_MIN_SHARED_TERMS: usize = 2;
+
+/// Message embeddings kept in memory, so that a turn reads only the rows
+/// added since the last one. Each row is a 1000-number JSON text; parsing
+/// all of them on every turn grew with the whole history.
+#[derive(Default)]
+struct EmbeddingCache {
+    /// Highest `rowid` of `message_embeddings` read so far.
+    last_rowid: i64,
+    /// Message id to the non-zero entries of its embedding.
+    vectors: std::collections::HashMap<String, Vec<(u16, f32)>>,
+}
+
+static EMBEDDING_CACHES: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            std::path::PathBuf,
+            std::sync::Arc<std::sync::Mutex<EmbeddingCache>>,
+        >,
+    >,
+> = std::sync::LazyLock::new(Default::default);
+
+fn embedding_cache_for(db_path: &Path) -> std::sync::Arc<std::sync::Mutex<EmbeddingCache>> {
+    // An in-memory database is its own world.
+    if db_path.to_str() == Some(":memory:") {
+        return Default::default();
+    }
+    let key = db_path
+        .canonicalize()
+        .unwrap_or_else(|_| db_path.to_path_buf());
+    EMBEDDING_CACHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key)
+        .or_default()
+        .clone()
 }
 
 fn parse_dt(raw: String) -> DateTime<Utc> {
@@ -157,7 +203,10 @@ impl MemoryStore {
         // secret: keep the file to its owner, like config.toml and the log.
         restrict_to_owner(db_path);
 
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            embeddings: embedding_cache_for(db_path),
+        };
         store.init_tables()?;
         Ok(store)
     }
@@ -760,6 +809,123 @@ impl MemoryStore {
             .context("Failed to search messages")?;
 
         Ok(messages)
+    }
+
+    /// Bring the embedding cache up to date with the table.
+    fn refresh_embeddings(&self, cache: &mut EmbeddingCache) -> Result<()> {
+        let (highest, rows): (i64, i64) = self.conn.query_row(
+            "SELECT COALESCE(MAX(rowid), 0), COUNT(*) FROM message_embeddings",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        // The table was rebuilt, or most of it deleted: start over.
+        if highest < cache.last_rowid || (rows as usize) < cache.vectors.len() / 2 {
+            *cache = EmbeddingCache::default();
+        }
+        if highest == cache.last_rowid {
+            return Ok(());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT rowid, message_id, embedding_json FROM message_embeddings
+             WHERE rowid > ?1 ORDER BY rowid",
+        )?;
+        let mut rows = stmt.query([cache.last_rowid])?;
+        while let Some(row) = rows.next()? {
+            let rowid: i64 = row.get(0)?;
+            let id: String = row.get(1)?;
+            let json: String = row.get(2)?;
+            cache.last_rowid = rowid;
+            // A row that cannot be read is never recalled; it does not stop
+            // the others.
+            let Ok(dense) = serde_json::from_str::<Vec<f32>>(&json) else {
+                continue;
+            };
+            let sparse = dense
+                .iter()
+                .enumerate()
+                .filter(|(_, value)| **value != 0.0)
+                .filter_map(|(index, value)| Some((u16::try_from(index).ok()?, *value)))
+                .collect();
+            cache.vectors.insert(id, sparse);
+        }
+        Ok(())
+    }
+
+    /// Past messages worth putting in front of the model for `query`, best
+    /// first: similar enough ([`RECALL_MIN_SIMILARITY`]), sharing at least
+    /// [`RECALL_MIN_SHARED_TERMS`] meaningful words with it, and not from
+    /// `exclude_session` (the running conversation is already in the
+    /// request). A question with fewer meaningful words ("ok", "thanks",
+    /// "what's next") recalls nothing.
+    pub fn recall(
+        &self,
+        query: &str,
+        limit: usize,
+        exclude_session: Option<&str>,
+    ) -> Result<Vec<(Message, f32)>> {
+        let query_terms = content_terms(query);
+        if limit == 0 || query_terms.len() < RECALL_MIN_SHARED_TERMS {
+            return Ok(Vec::new());
+        }
+        let query_embedding = generate_embedding(query);
+
+        let mut candidates: Vec<(String, f32)> = {
+            let mut cache = self.embeddings.lock().unwrap_or_else(|e| e.into_inner());
+            self.refresh_embeddings(&mut cache)?;
+            cache
+                .vectors
+                .iter()
+                .filter_map(|(id, sparse)| {
+                    let similarity: f32 = sparse
+                        .iter()
+                        .map(|(index, value)| {
+                            query_embedding.get(*index as usize).copied().unwrap_or(0.0) * value
+                        })
+                        .sum();
+                    (similarity >= RECALL_MIN_SIMILARITY).then(|| (id.clone(), similarity))
+                })
+                .collect()
+        };
+        candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, role, content, created_at, tokens_used
+             FROM messages WHERE id = ?1",
+        )?;
+        let mut recalled = Vec::new();
+        // Only the best few are read back; the rest were less similar still.
+        for (id, similarity) in candidates.into_iter().take(limit.saturating_mul(8)) {
+            let found = stmt
+                .query_row([&id], |row| {
+                    Ok(Message {
+                        id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        role: row.get(2)?,
+                        content: row.get(3)?,
+                        created_at: parse_dt(row.get::<_, String>(4)?),
+                        tokens_used: row.get(5)?,
+                    })
+                })
+                .optional()?;
+            // Deleted since it was cached.
+            let Some(message) = found else {
+                continue;
+            };
+            if exclude_session == Some(message.session_id.as_str()) {
+                continue;
+            }
+            let shared = content_terms(&message.content)
+                .intersection(&query_terms)
+                .count();
+            if shared < RECALL_MIN_SHARED_TERMS {
+                continue;
+            }
+            recalled.push((message, similarity));
+            if recalled.len() == limit {
+                break;
+            }
+        }
+        Ok(recalled)
     }
 
     pub fn semantic_search(&self, query: &str, limit: usize) -> Result<Vec<(Message, f32)>> {
@@ -1691,6 +1857,120 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn recall_leaves_unrelated_messages_out() {
+        let store = create_test_store();
+        for session in ["old", "now"] {
+            store.create_session(session, "m", "general").unwrap();
+        }
+        let save = |session: &str, id: &str, text: &str| {
+            store
+                .save_message(&create_test_message(session, id, "assistant", text))
+                .unwrap()
+        };
+        save(
+            "old",
+            "auth",
+            "I fixed the login bug in the auth module: expired session tokens were accepted. Tests added in tests/auth.rs.",
+        );
+        save(
+            "old",
+            "bread",
+            "Feed the sourdough starter twice a day and proof the dough overnight in the fridge.",
+        );
+        save("old", "hello", "Hello! How can I help you today?");
+        save("old", "thanks", "ok thanks");
+        save(
+            "now",
+            "same",
+            "The auth module login bug is what we are fixing right now.",
+        );
+
+        let ids = |query: &str| -> Vec<String> {
+            store
+                .recall(query, 5, Some("now"))
+                .unwrap()
+                .into_iter()
+                .map(|(message, _)| message.id)
+                .collect()
+        };
+        assert_eq!(ids("fix the bug in the auth module"), vec!["auth"]);
+        // One shared word, or none, is not relevance.
+        assert!(ids("run the tests").is_empty());
+        assert!(ids("make the shadows sharper").is_empty());
+        // Nothing to go on.
+        for trivial in ["ok", "thanks", "what's next", ""] {
+            assert!(ids(trivial).is_empty(), "{trivial}");
+        }
+        // Without the exclusion the running session would repeat itself.
+        assert_eq!(
+            store
+                .recall("fix the bug in the auth module", 5, None)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(store.recall("auth module bug", 0, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recall_reads_only_new_rows_and_forgets_deleted_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        let store = MemoryStore::new(&path).unwrap();
+        store.create_session("s", "m", "general").unwrap();
+        let save = |store: &MemoryStore, id: &str, text: &str| {
+            store
+                .save_message(&create_test_message("s", id, "user", text))
+                .unwrap()
+        };
+        save(
+            &store,
+            "1",
+            "the deploy pipeline pushes the docker image to staging",
+        );
+        let found = |store: &MemoryStore| {
+            store
+                .recall("deploy the docker image", 5, None)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(found(&store), 1);
+        let read_so_far = store.embeddings.lock().unwrap().last_rowid;
+
+        // A second store on the same file (each chat turn opens one) shares
+        // what was read, and sees what is added later.
+        let second = MemoryStore::new(&path).unwrap();
+        assert_eq!(second.embeddings.lock().unwrap().last_rowid, read_so_far);
+        save(
+            &second,
+            "2",
+            "rolling back the docker image deploy with helm",
+        );
+        assert_eq!(found(&store), 2);
+        assert!(store.embeddings.lock().unwrap().last_rowid > read_so_far);
+
+        // Saved again with other text: the old vector is replaced.
+        store
+            .conn
+            .execute("DELETE FROM messages WHERE id = '2'", [])
+            .unwrap();
+        save(&store, "2", "nothing to do with it at all");
+        assert_eq!(found(&second), 1);
+        // Deleted behind the cache's back.
+        store.conn.execute("DELETE FROM messages", []).unwrap();
+        assert_eq!(found(&store), 0);
+        // And a table emptied and refilled starts the cache over.
+        store
+            .conn
+            .execute("DELETE FROM message_embeddings", [])
+            .unwrap();
+        store.conn.execute("DELETE FROM sqlite_sequence", []).ok();
+        save(&store, "3", "deploy the docker image again");
+        assert_eq!(found(&second), 1);
+        assert_eq!(second.embeddings.lock().unwrap().vectors.len(), 1);
     }
 
     #[test]
