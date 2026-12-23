@@ -403,7 +403,13 @@ impl ChannelSupervisor {
                 }
             };
             rt.block_on(crate::api::ws::run_harness_turn(
-                config, model, session_id, message, h_tx, approvals,
+                config,
+                model,
+                session_id,
+                message,
+                h_tx,
+                approvals,
+                std::future::pending(),
             ));
         });
         let mut body = String::new();

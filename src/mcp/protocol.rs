@@ -73,8 +73,12 @@ pub struct JsonRpcNotification {
     pub params: Option<Value>,
 }
 
-/// MCP protocol version.
-pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+/// The MCP revision this client asks for. A server that only knows an older
+/// one answers with that, and the connection then uses the older revision.
+pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// The revisions this client can talk, newest first.
+pub const MCP_SUPPORTED_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// MCP Initialize request params.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,6 +207,14 @@ pub struct CallToolParams {
 pub struct CallToolResult {
     #[serde(default)]
     pub content: Vec<ToolContent>,
+    /// The result as a JSON value, from servers that declare an output
+    /// schema. Such servers usually repeat it as text in `content`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "structured_content"
+    )]
+    pub structured_content: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "is_error")]
     pub is_error: Option<bool>,
 }
@@ -219,8 +231,27 @@ pub enum ToolContent {
         #[serde(rename = "mimeType", alias = "mime_type")]
         mime_type: String,
     },
+    #[serde(rename = "audio")]
+    Audio {
+        data: String,
+        #[serde(rename = "mimeType", alias = "mime_type")]
+        mime_type: String,
+    },
     #[serde(rename = "resource")]
     Resource { resource: EmbeddedResource },
+    /// A pointer to a resource the server can serve, without its contents.
+    #[serde(rename = "resource_link")]
+    ResourceLink {
+        uri: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
+    /// A kind of content added after this client was written. One such
+    /// block must not make the rest of the result unreadable.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -297,6 +328,7 @@ mod tests {
                     text: "World".to_string(),
                 },
             ],
+            structured_content: None,
             is_error: None,
         };
         assert_eq!(result.text(), "Hello\nWorld");
@@ -315,7 +347,7 @@ mod tests {
         let json =
             serde_json::to_string(&params).expect("JSON-RPC params serialization should not fail");
         assert!(json.contains("openshield"));
-        assert!(json.contains("2024-11-05"));
+        assert!(json.contains(MCP_PROTOCOL_VERSION));
         // MCP is camelCase on the wire.
         assert!(json.contains("\"protocolVersion\""));
         assert!(json.contains("\"clientInfo\""));
@@ -353,5 +385,24 @@ mod tests {
         assert!(
             matches!(&call.content[0], ToolContent::Image { mime_type, .. } if mime_type == "image/png")
         );
+    }
+
+    #[test]
+    fn newer_content_kinds_do_not_spoil_a_result() {
+        let raw = r#"{"content":[
+            {"type":"text","text":"first"},
+            {"type":"resource_link","uri":"file:///a.rs","name":"a.rs"},
+            {"type":"audio","data":"AA==","mimeType":"audio/wav"},
+            {"type":"hologram","depth":3},
+            {"type":"text","text":"last"}],
+            "structuredContent":{"n":1}}"#;
+        let call: CallToolResult = serde_json::from_str(raw).expect("tools/call");
+        assert_eq!(call.content.len(), 5);
+        assert!(
+            matches!(&call.content[1], ToolContent::ResourceLink { uri, .. } if uri == "file:///a.rs")
+        );
+        assert!(matches!(&call.content[3], ToolContent::Unknown));
+        assert_eq!(call.text(), "first\nlast");
+        assert_eq!(call.structured_content, Some(serde_json::json!({"n": 1})));
     }
 }

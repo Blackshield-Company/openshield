@@ -99,6 +99,14 @@ impl McpConnection {
         )
         .context("Failed to parse initialize result")?;
 
+        // The server answers with the revision it will speak. An unknown
+        // one is most likely newer and close enough, so it is not refused.
+        if !MCP_SUPPORTED_VERSIONS.contains(&result.protocol_version.as_str()) {
+            warn!(
+                "MCP server '{}' speaks protocol revision {}, which this client does not know",
+                self.name, result.protocol_version
+            );
+        }
         self.server_capabilities = Some(result.capabilities);
         self.transport
             .set_protocol_version(&result.protocol_version);

@@ -420,7 +420,7 @@ impl HarnessEngine {
         };
 
         // Query primary model
-        let primary_response = self.query_primary(request).await?;
+        let mut primary_response = self.query_primary(request).await?;
 
         // Handle tool calls if present
         let mut tool_results = Vec::new();
@@ -435,6 +435,9 @@ impl HarnessEngine {
             let mut current_tool_calls = primary_response.tool_calls.clone();
             let mut current_content = primary_response.content.clone();
             let mut current_reasoning = primary_response.reasoning.clone();
+            let mut final_finish_reason = primary_response.finish_reason.clone();
+            let mut follow_up_tokens = 0;
+            let mut had_follow_up = false;
 
             // Add the assistant message with tool_calls
             current_messages.push(Message {
@@ -490,6 +493,13 @@ impl HarnessEngine {
 
                 current_content = choice.message.content.clone();
                 current_reasoning = choice.message.reasoning_content.clone();
+                final_finish_reason = choice.finish_reason.clone();
+                had_follow_up = true;
+                follow_up_tokens += follow_up
+                    .usage
+                    .as_ref()
+                    .map(|u| u.completion_tokens)
+                    .unwrap_or(0);
 
                 // Update messages with the follow-up
                 current_messages.push(Message {
@@ -513,8 +523,19 @@ impl HarnessEngine {
             }
 
             // Update state messages with the full conversation
-            close_unanswered_tool_calls(&mut current_messages, self.config.max_tool_loops);
+            if close_unanswered_tool_calls(&mut current_messages, self.config.max_tool_loops) {
+                final_finish_reason = Some("tool_calls".to_string());
+            }
             messages = current_messages;
+
+            // The answer of the turn is what the model said after its last
+            // tool round, not what it said before the first.
+            if had_follow_up {
+                primary_response.content = current_content;
+                primary_response.reasoning = current_reasoning;
+                primary_response.metrics.tokens_generated += follow_up_tokens;
+            }
+            primary_response.finish_reason = final_finish_reason;
         } else {
             // No tool calls, just add the assistant response
             messages.push(Message {

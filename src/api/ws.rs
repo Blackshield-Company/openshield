@@ -203,7 +203,8 @@ fn parse_tool_args(arguments: &str) -> serde_json::Value {
 /// The engine and rusqlite's `MemoryStore` are non-Send, so this runs on a
 /// blocking thread with its own current-thread runtime (the headless-mode
 /// pattern). Any startup or turn error is surfaced to the client as a final
-/// `error` event before the channel closes.
+/// `error` event before the channel closes. The turn ends early when `stop`
+/// resolves; pass [`std::future::pending`] for a turn nothing can stop.
 pub(crate) async fn run_harness_turn(
     config: crate::config::Config,
     model: String,
@@ -211,6 +212,7 @@ pub(crate) async fn run_harness_turn(
     message: String,
     h_tx: mpsc::UnboundedSender<crate::harness::HarnessEvent>,
     approvals: Arc<crate::api::approvals::ApprovalsState>,
+    stop: impl std::future::Future<Output = ()>,
 ) {
     let err_tx = h_tx.clone();
     let result = async {
@@ -250,7 +252,14 @@ pub(crate) async fn run_harness_turn(
         engine.set_approval_gate(Some(crate::api::approvals::make_gate(
             approvals, session_id,
         )));
-        engine.run_turn_streaming(&message, h_tx, true).await?;
+        // When `stop` resolves the turn is dropped where it stands: no
+        // further model request is made and no further tool is started.
+        tokio::select! {
+            result = engine.run_turn_streaming(&message, h_tx, true) => {
+                result?;
+            }
+            _ = stop => {}
+        }
         anyhow::Ok(())
     }
     .await;
@@ -314,6 +323,21 @@ pub async fn ws_agent(
 
 /// Error text sent before closing a socket whose credential expired.
 const SOCKET_AUTH_EXPIRED: &str = "unauthorized: token expired or revoked; reconnect";
+
+/// How often a socket with a run in progress checks its credential while
+/// nothing is being sent: a model request or a tool can be silent for
+/// minutes, and the run must not outlive the token by that long.
+const AUTH_RECHECK: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(100)
+} else {
+    std::time::Duration::from_secs(5)
+};
+
+fn auth_recheck() -> tokio::time::Interval {
+    let mut every = tokio::time::interval(AUTH_RECHECK);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    every
+}
 
 /// Pre-dispatch checks shared by both sockets. `Err` carries the error to
 /// send; `close` says whether to drop the connection afterwards.
@@ -442,6 +466,11 @@ async fn handle_chat_ws(socket: WebSocket, state: AppState, auth: super::auth::S
                             mpsc::unbounded_channel::<crate::harness::HarnessEvent>();
                         let session_for_engine = session_id.clone();
                         let approvals = state.approvals.clone();
+                        // A message on `stop_tx` (the credential is no
+                        // longer accepted) ends the turn. A client that only
+                        // lost its connection can read the answer from the
+                        // session later, so that turn runs to its end.
+                        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
                         tokio::task::spawn_blocking(move || {
                             let rt = match tokio::runtime::Builder::new_current_thread()
                                 .enable_all()
@@ -457,6 +486,11 @@ async fn handle_chat_ws(socket: WebSocket, state: AppState, auth: super::auth::S
                                 message,
                                 h_tx,
                                 approvals,
+                                async move {
+                                    if stop_rx.await.is_err() {
+                                        std::future::pending::<()>().await;
+                                    }
+                                },
                             ));
                         });
 
@@ -464,35 +498,44 @@ async fn handle_chat_ws(socket: WebSocket, state: AppState, auth: super::auth::S
                         // interleaved with approval_req / approval_res from the
                         // broadcast so a client mid-turn sees its own requests.
                         let mut mapper = TurnMapper::new();
-                        'turn: loop {
+                        let mut recheck = auth_recheck();
+                        let connected = 'turn: loop {
                             tokio::select! {
                                 event = h_rx.recv() => {
                                     match event {
                                         Some(event) => match mapper.envelope(&session_id, event) {
                                             Envelope::Emit(ev) => {
                                                 if socket.send_json(&ev).await.is_err() {
-                                                    break 'conn;
+                                                    break 'turn false;
                                                 }
                                             }
                                             Envelope::EmitAndEnd(ev) => {
-                                                if socket.send_json(&ev).await.is_err() {
-                                                    break 'conn;
-                                                }
-                                                break 'turn;
+                                                break 'turn socket.send_json(&ev).await.is_ok();
                                             }
-                                            Envelope::EndTurn => break 'turn,
+                                            Envelope::EndTurn => break 'turn true,
                                             Envelope::Drop => {}
                                         },
-                                        None => break 'turn,
+                                        None => break 'turn true,
                                     }
                                 }
                                 ev = approval_events.recv() => {
                                     if let Ok(ev) = ev
                                         && socket.send_json(&ev).await.is_err() {
-                                            break 'conn;
+                                            break 'turn false;
                                         }
                                 }
+                                _ = recheck.tick() => {
+                                    if socket.close_if_expired().await {
+                                        break 'turn false;
+                                    }
+                                }
                             }
+                        };
+                        if !connected {
+                            if !socket.is_valid() {
+                                let _ = stop_tx.send(());
+                            }
+                            break 'conn;
                         }
                     }
                     ClientMessage::Agent { .. } => {
@@ -729,12 +772,19 @@ async fn forward_agent_events(
     socket: &mut AuthedSocket,
     event_rx: &mut mpsc::UnboundedReceiver<crate::headless::HeadlessEvent>,
 ) -> bool {
+    let mut recheck = auth_recheck();
     loop {
         let event = tokio::select! {
             event = event_rx.recv() => match event {
                 Some(event) => event,
                 None => return true,
             },
+            _ = recheck.tick() => {
+                if socket.close_if_expired().await {
+                    return false;
+                }
+                continue;
+            }
             frame = socket.recv() => match frame {
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
                     return false;
@@ -824,14 +874,28 @@ impl AuthedSocket {
         self.socket.recv().await
     }
 
+    /// Whether the credential is still accepted right now.
+    fn is_valid(&self) -> bool {
+        self.auth.still_valid(self.server.as_ref())
+    }
+
+    /// When the credential is no longer accepted: tell the client why,
+    /// close the socket and return true.
+    async fn close_if_expired(&mut self) -> bool {
+        if self.is_valid() {
+            return false;
+        }
+        let notice = (self.expired)(SOCKET_AUTH_EXPIRED.to_string()).to_string();
+        let _ = self.socket.send(Message::Text(notice.into())).await;
+        let _ = self.socket.send(Message::Close(None)).await;
+        true
+    }
+
     /// Send a JSON-encoded message. When the credential is no longer
     /// accepted the message is dropped, the client is told why and the
     /// socket is closed. `Err` means the connection is over.
     async fn send_json(&mut self, msg: &impl Serialize) -> Result<(), ()> {
-        if !self.auth.still_valid(self.server.as_ref()) {
-            let notice = (self.expired)(SOCKET_AUTH_EXPIRED.to_string()).to_string();
-            let _ = self.socket.send(Message::Text(notice.into())).await;
-            let _ = self.socket.send(Message::Close(None)).await;
+        if self.close_if_expired().await {
             return Err(());
         }
         let json = serde_json::to_string(msg).map_err(|_| ())?;
@@ -1141,6 +1205,122 @@ mod tests {
         let (_, frame) = next_frame(client).await;
         assert!(frame.is_none(), "closed, got {frame:?}");
         assert!(!done_rx.await.unwrap(), "the run must be told to stop");
+    }
+
+    /// A run that is busy and sends nothing (a slow model request, a long
+    /// tool) must not outlive its token until its next event.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revoked_token_ends_a_run_that_is_sending_nothing() {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let run = Arc::new(std::sync::Mutex::new(Some((event_rx, done_tx))));
+        let (_, auth, client) = paired_client(
+            "/ws/test",
+            axum::routing::get(
+                move |ws: WebSocketUpgrade,
+                      State(state): State<AppState>,
+                      headers: axum::http::HeaderMap,
+                      uri: axum::http::Uri| async move {
+                    let auth = crate::api::auth::SocketAuth::from_parts(
+                        state.auth.as_ref(),
+                        &headers,
+                        &uri,
+                    );
+                    let (mut event_rx, done_tx) = run.lock().unwrap().take().unwrap();
+                    ws.on_upgrade(move |socket| async move {
+                        let mut socket = agent_socket(socket, &state, auth);
+                        let alive = forward_agent_events(&mut socket, &mut event_rx).await;
+                        let _ = done_tx.send(alive);
+                    })
+                },
+            ),
+        )
+        .await;
+
+        assert!(auth.consume_pair_token("pairing"));
+        let (client, frame) = next_frame(client).await;
+        let frame = frame.expect("an error frame");
+        assert_eq!(frame["message"], SOCKET_AUTH_EXPIRED);
+        let (_, frame) = next_frame(client).await;
+        assert!(frame.is_none(), "closed, got {frame:?}");
+        assert!(!done_rx.await.unwrap(), "the run must be told to stop");
+        drop(event_tx);
+    }
+
+    /// A chat turn waiting on a model that never answers ends when it is
+    /// told to stop, and keeps waiting when it is not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_chat_turn_ends_when_it_is_told_to_stop() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming().flatten() {
+                held.push(stream);
+                let _ = asked_tx.send(());
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.providers.clear();
+        config.providers.insert(
+            "silent".to_string(),
+            crate::config::ProviderConfig {
+                base_url: format!("http://{addr}/v1"),
+                api_key: "test-key".to_string(),
+                models: vec![],
+                kind: crate::config::ProviderKind::OpenAiCompatible,
+                headers: std::collections::HashMap::new(),
+                env_file: None,
+            },
+        );
+        config.memory_db_path = dir.path().join("memory.db");
+
+        let (h_tx, mut h_rx) = mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let approvals = Arc::new(crate::api::approvals::ApprovalsState::new());
+        let turn = tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(run_harness_turn(
+                config,
+                "any-model".to_string(),
+                "stop-test".to_string(),
+                "hello".to_string(),
+                h_tx,
+                approvals,
+                async move {
+                    let _ = stop_rx.await;
+                },
+            ));
+        });
+
+        // The model was asked and is not answering.
+        tokio::task::spawn_blocking(move || {
+            asked_rx
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("a model request")
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!turn.is_finished(), "the turn waits for its model");
+
+        stop_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), turn)
+            .await
+            .expect("the turn ends once stopped")
+            .unwrap();
+        // It was stopped, not failed: no error was reported.
+        while let Ok(event) = h_rx.try_recv() {
+            assert!(
+                !matches!(event, crate::harness::HarnessEvent::Error(_)),
+                "{event:?}"
+            );
+        }
     }
 
     fn mapped_types(events: Vec<crate::harness::HarnessEvent>) -> Vec<(String, serde_json::Value)> {
