@@ -3045,6 +3045,51 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
                 }
                 return Ok(());
             }
+            "sandbox" => {
+                let mut config = app.security_engine.config.clone();
+                if args.is_empty() {
+                    app.add_system_message(format!(
+                        "🧱 Sandbox: {}. /sandbox off: tools work anywhere. ask: outside this \
+                         directory needs approval (asked in the desktop app and channels, refused \
+                         in this terminal). strict: outside is always refused.",
+                        config.sandbox_summary()
+                    ));
+                } else if !config.choose_sandbox(args) {
+                    app.add_system_message("Usage: /sandbox [off|ask|strict]".to_string());
+                } else {
+                    match crate::security::SecurityEngine::new(config.clone()) {
+                        Ok(engine) => {
+                            engine.set_yolo_mode(app.yolo_mode);
+                            engine.set_autonomous_mode(app.autonomous_mode || app.yolo_mode);
+                            app.security_engine = engine;
+                            // Save the choice into the file's own settings:
+                            // the running config may carry a /profile that
+                            // was only meant for this session.
+                            let stored = crate::security::SecurityConfig::load_effective()
+                                .and_then(|mut file| {
+                                    file.choose_sandbox(args);
+                                    file.save()
+                                });
+                            let saved = match stored {
+                                Ok(()) => "saved to security.toml".to_string(),
+                                Err(e) => format!("this session only, not saved: {e}"),
+                            };
+                            let area = config
+                                .sandbox_directory()
+                                .map(|dir| format!(" in {}", dir.display()))
+                                .unwrap_or_default();
+                            app.add_system_message(format!(
+                                "🧱 Sandbox: {}{} ({})",
+                                config.sandbox_summary(),
+                                area,
+                                saved
+                            ));
+                        }
+                        Err(e) => app.add_system_message(format!("❌ Sandbox not changed: {e}")),
+                    }
+                }
+                return Ok(());
+            }
             "theme" => {
                 let names = crate::tui::theme::Theme::names().join(", ");
                 if args.is_empty() {

@@ -42,6 +42,12 @@ pub struct SecurityConfig {
     /// (legacy hard jail), "allow" (no restriction; same as allow_escape).
     #[serde(default = "default_external_access")]
     pub external_access: String,
+    /// Where file and shell tools may work when no `working_directory` is
+    /// set: "off" (default: anywhere) or "project" (the directory OpenShield
+    /// was started in; what is outside goes by `external_access`). The user's
+    /// choice: set it here or with `/sandbox` in the TUI.
+    #[serde(default = "default_sandbox")]
+    pub sandbox: String,
     /// Sudo configuration.
     pub sudo: SudoConfig,
     /// Tool permission levels.
@@ -117,6 +123,59 @@ fn default_external_access() -> String {
     "ask".to_string()
 }
 
+fn default_sandbox() -> String {
+    "off".to_string()
+}
+
+impl SecurityConfig {
+    /// The directory tools are confined to: the configured one, or with
+    /// `sandbox = "project"` the directory the process was started in.
+    pub fn sandbox_directory(&self) -> Option<PathBuf> {
+        if self.working_directory.is_some() {
+            return self.working_directory.clone();
+        }
+        match self.sandbox.trim().to_ascii_lowercase().as_str() {
+            "project" | "on" | "cwd" => std::env::current_dir().ok(),
+            _ => None,
+        }
+    }
+
+    /// One word for the current choice: "off", "ask" or "strict".
+    pub fn sandbox_summary(&self) -> &'static str {
+        if self.sandbox_directory().is_none() || self.allow_escape_working_dir {
+            return "off";
+        }
+        match ExternalMode::parse(&self.external_access) {
+            ExternalMode::Allow => "off",
+            ExternalMode::Deny => "strict",
+            ExternalMode::Ask => "ask",
+        }
+    }
+
+    /// Apply a `/sandbox` choice. Returns false for an unknown word.
+    pub fn choose_sandbox(&mut self, choice: &str) -> bool {
+        match choice.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => {
+                self.sandbox = "off".to_string();
+                // An explicit working directory would keep it on.
+                self.working_directory = None;
+            }
+            "ask" | "on" | "project" => {
+                self.sandbox = "project".to_string();
+                self.allow_escape_working_dir = false;
+                self.external_access = "ask".to_string();
+            }
+            "strict" | "deny" | "jail" => {
+                self.sandbox = "project".to_string();
+                self.allow_escape_working_dir = false;
+                self.external_access = "deny".to_string();
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
 impl Default for SecurityConfig {
     fn default() -> Self {
         let mut tool_permissions = HashMap::new();
@@ -136,6 +195,7 @@ impl Default for SecurityConfig {
             working_directory: None,
             allow_escape_working_dir: false,
             external_access: default_external_access(),
+            sandbox: default_sandbox(),
             sudo: SudoConfig {
                 enabled: true,
                 persist_password: false,
@@ -354,7 +414,7 @@ pub enum SecurityDecision {
 
 impl SecurityEngine {
     pub fn new(config: SecurityConfig) -> Result<Self> {
-        let mut sandbox = Sandbox::new(config.working_directory.clone())?;
+        let mut sandbox = Sandbox::new(config.sandbox_directory())?;
         sandbox.set_allowed_paths(config.allowed_paths.clone());
         let external_mode = if config.allow_escape_working_dir {
             ExternalMode::Allow
@@ -1160,6 +1220,36 @@ pub fn is_path_allowed(path: &Path, working_dir: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_sandbox_is_the_user_s_choice() {
+        let mut config = SecurityConfig::default();
+        assert_eq!(config.sandbox_summary(), "off", "off unless chosen");
+        assert!(config.sandbox_directory().is_none());
+
+        assert!(config.choose_sandbox("strict"));
+        assert_eq!(config.sandbox_summary(), "strict");
+        assert_eq!(config.sandbox_directory(), std::env::current_dir().ok());
+        let engine = SecurityEngine::new(config.clone()).unwrap();
+        assert!(matches!(
+            engine.check_tool_call("fs", "read /etc/hostname"),
+            SecurityDecision::Deny { .. }
+        ));
+
+        assert!(config.choose_sandbox("ask"));
+        assert_eq!(config.sandbox_summary(), "ask");
+        assert!(config.choose_sandbox("off"));
+        assert_eq!(config.sandbox_summary(), "off");
+        assert!(!config.choose_sandbox("sideways"));
+
+        // A security.toml written before the setting existed still loads.
+        let old: toml::Value =
+            toml::from_str(&toml::to_string(&SecurityConfig::default()).unwrap()).unwrap();
+        let mut table = old.as_table().unwrap().clone();
+        table.remove("sandbox");
+        let loaded: SecurityConfig = toml::Value::Table(table).try_into().unwrap();
+        assert_eq!(loaded.sandbox, "off");
+    }
 
     fn decision(engine: &SecurityEngine, tool: &str, args: &str) -> SecurityDecision {
         engine.check_tool_call_with_mode(tool, args, false, false)

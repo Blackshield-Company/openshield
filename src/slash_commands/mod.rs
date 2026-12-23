@@ -645,6 +645,16 @@ impl SlashRegistry {
                 },
             },
             SlashCommand {
+                name: "sandbox",
+                aliases: &[],
+                description: "Confine file and shell tools to this directory",
+                usage: "/sandbox [off|ask|strict]",
+                category: SlashCategory::Agent,
+                requires_args: false,
+                // Applied by the TUI, which owns the security engine.
+                handler: |_args| SlashResult::Handled,
+            },
+            SlashCommand {
                 name: "yolo",
                 aliases: &["auto", "approve-all"],
                 description: "Toggle yolo mode (auto-approve all tools)",

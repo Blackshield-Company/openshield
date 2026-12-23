@@ -56,6 +56,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Native tool calling on the Anthropic API** — the `anthropic` provider dropped the tool list, so models could only answer in text. Requests now go to the Messages API (`/messages`; they went to `/chat/completions`) with tools, `tool_use`/`tool_result` blocks, images in the right shape, and thinking blocks replayed within a running tool loop. A call cut off by the token limit is never run; refusals and provider errors are shown.
+- **`/sandbox [off|ask|strict]`** — choose whether file and shell tools are confined to the directory OpenShield was started in. Off by default; saved as `sandbox` and `external_access` in `security.toml`.
+
 - **`GET /api/v1/agent`** — lists tracked agent runs (newest first) with the running count and the server's limits (`max_concurrent`, `max_timeout_secs`, `max_turns`). Used by the desktop's Runs tab.
 
 - **Configurable edit-undo snapshot pruning** — `[edit]` now supports `undo_retention_days` (14), `undo_max_snapshots_per_file` (20), and `undo_max_total_bytes` (512 MiB), each independently disabled by zero. Best-effort pruning runs before the first backup and after backup writes, oldest first, while always protecting pending undo and protecting each file's newest in-retention snapshot from the size pass. Unknown files and symlinks are untouched, and empty key directories are removed. See README configuration docs.

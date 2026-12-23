@@ -1,3 +1,4 @@
+mod anthropic;
 pub mod codex_auth;
 pub mod xai_auth;
 
@@ -840,6 +841,9 @@ impl Provider {
     fn chat_path(&self) -> &'static str {
         match self.kind {
             ProviderKind::OpenAiCodex => "/responses",
+            // The Messages API. (`/chat/completions` on Anthropic's host is
+            // its OpenAI-compatibility endpoint, which takes another body.)
+            ProviderKind::Anthropic => "/messages",
             _ => "/chat/completions",
         }
     }
@@ -986,36 +990,30 @@ impl Provider {
                 body
             }
             ProviderKind::Anthropic => {
-                let system_msg = request
+                let system: Vec<&str> = request
                     .messages
                     .iter()
-                    .find(|m| m.role == "system")
-                    .map(|m| m.content.clone());
-
-                let messages: Vec<_> = request
-                    .messages
-                    .iter()
-                    .filter(|m| m.role != "system")
-                    .filter(|m| {
-                        !((m.role == "assistant" || m.role == "tool")
-                            && m.content.trim().is_empty()
-                            && m.tool_calls.is_none())
-                    })
-                    .map(|m| {
-                        // Anthropic uses the same multimodal format as OpenAI
-                        json!({"role": m.role, "content": m.to_openai_content()})
-                    })
+                    .filter(|m| m.role == "system" && !m.content.trim().is_empty())
+                    .map(|m| m.content.as_str())
                     .collect();
 
                 let mut body = json!({
                     "model": request.model,
-                    "messages": messages,
+                    "messages": anthropic::messages(&request.messages),
                     "stream": request.stream,
-                    "max_tokens": request.max_tokens.unwrap_or(4096),
+                    "max_tokens": request.max_tokens.unwrap_or_else(|| {
+                        anthropic::default_max_tokens(&request.model, request.stream)
+                    }),
                 });
 
-                if let Some(system) = system_msg {
-                    body["system"] = json!(system);
+                if !system.is_empty() {
+                    body["system"] = json!(system.join("\n\n"));
+                }
+                if let Some(tools) = request.tools.as_ref().filter(|t| !t.is_empty()) {
+                    // Fields newer than the base API go to Anthropic's own
+                    // endpoint only; a proxy may not know them.
+                    let eager = request.stream && anthropic::is_first_party(&self.base_url);
+                    body["tools"] = json!(anthropic::tools(tools, eager));
                 }
 
                 body
@@ -1223,12 +1221,13 @@ impl Provider {
             ProviderKind::Anthropic => {
                 let raw: serde_json::Value = serde_json::from_str(body)
                     .with_context(|| format!("Failed to parse Anthropic response: {}", body))?;
-
-                let content = raw["content"][0]["text"]
-                    .as_str()
-                    .or_else(|| raw["content"].as_str())
-                    .unwrap_or("")
-                    .to_string();
+                if raw["type"] == "error" {
+                    anyhow::bail!(
+                        "Anthropic API error: {}",
+                        raw["error"]["message"].as_str().unwrap_or(body)
+                    );
+                }
+                let reply = anthropic::parse_reply(&raw);
 
                 let usage = raw.get("usage").map(|u| Usage {
                     prompt_tokens: u["input_tokens"].as_u64().unwrap_or(0) as u32,
@@ -1241,13 +1240,13 @@ impl Provider {
                     choices: vec![Choice {
                         message: Message {
                             role: "assistant".to_string(),
-                            content,
+                            content: reply.content,
                             images: None,
                             tool_call_id: None,
-                            tool_calls: None,
-                            reasoning_content: None,
+                            tool_calls: reply.tool_calls,
+                            reasoning_content: reply.reasoning,
                         },
-                        finish_reason: raw["stop_reason"].as_str().map(|s| s.to_string()),
+                        finish_reason: reply.finish_reason,
                     }],
                     usage,
                 })
@@ -1846,6 +1845,7 @@ impl Provider {
         // injected into the stream as assistant content.
         let path = match kind {
             ProviderKind::OpenAiCodex => "/responses",
+            ProviderKind::Anthropic => "/messages",
             _ => "/chat/completions",
         };
         let mut request_builder = client
@@ -1896,7 +1896,12 @@ impl Provider {
         // or a refused connection is safe to try again.
         const OPEN_ATTEMPTS: u32 = 3;
         let mut attempt = 1;
-        let response = loop {
+        let thinking_recovery = if kind == ProviderKind::Anthropic {
+            request_builder.try_clone()
+        } else {
+            None
+        };
+        let mut response = loop {
             let last = attempt >= OPEN_ATTEMPTS;
             let Some(builder) = request_builder.try_clone() else {
                 break request_builder
@@ -1931,7 +1936,25 @@ impl Provider {
         let status = response.status();
         if !status.is_success() {
             let body_text = response.text().await.unwrap_or_default();
-            anyhow::bail!("{}", format_api_error(status, &body_text));
+            // Replayed thinking blocks the API no longer accepts (the history
+            // before them changed): send the turn once more without any.
+            let recovery = thinking_recovery
+                .filter(|_| anthropic::is_thinking_replay_error(status.as_u16(), &body_text));
+            let Some(builder) = recovery else {
+                anyhow::bail!("{}", format_api_error(status, &body_text));
+            };
+            tracing::warn!("thinking blocks were rejected; retrying without them");
+            anthropic::forget_turns();
+            response = builder
+                .json(&self.build_chat_body(&request))
+                .send()
+                .await
+                .with_context(|| format!("Request to provider '{}' failed", self.name))?;
+            let status = response.status();
+            if !status.is_success() {
+                let body_text = response.text().await.unwrap_or_default();
+                anyhow::bail!("{}", format_api_error(status, &body_text));
+            }
         }
 
         let model = request.model.clone();
@@ -1956,6 +1979,7 @@ impl Provider {
             let mut unparsed = String::new();
             // Accumulate tool call fragments across SSE chunks, keyed by index
             let mut pending_tool_calls = PendingToolCalls::default();
+            let mut anthropic_stream = anthropic::StreamState::default();
             // Set when the transport fails mid-response.
             let mut interrupted: Option<String> = None;
 
@@ -2127,23 +2151,20 @@ impl Provider {
                                     }
                                 }
                                 ProviderKind::Anthropic => {
-                                    let text = event
-                                        .get("delta")
-                                        .and_then(|d| d.get("text"))
-                                        .and_then(|t| t.as_str())
-                                        .or_else(|| {
-                                            event
-                                                .get("content_block")
-                                                .and_then(|c| c.get("text"))
-                                                .and_then(|t| t.as_str())
-                                        });
-                                    if let Some(t) = text
-                                        && !t.is_empty()
-                                    {
+                                    // Any event is the model at work: long
+                                    // thinking or a large tool input must not
+                                    // look like a stalled stream.
+                                    progress.fetch_add(1, Ordering::Relaxed);
+                                    for chunk in anthropic_stream.on_event(&event) {
                                         if first_token_time.is_none() {
                                             first_token_time = Some(Instant::now());
                                         }
-                                        let _ = tx.send(StreamChunk::Content(t.to_string()));
+                                        if matches!(&chunk, StreamChunk::Finish(r) if r == "error")
+                                        {
+                                            stream_errored = true;
+                                        }
+                                        emitted_output = true;
+                                        let _ = tx.send(chunk);
                                     }
                                 }
                                 ProviderKind::Gemini => {
