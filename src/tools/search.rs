@@ -7,6 +7,77 @@ const MAX_SEARCH_OUTPUT_BYTES: usize = 24 * 1024;
 
 pub struct SearchTool;
 
+pub(crate) struct SearchArgs<'a> {
+    pub pattern: String,
+    pub path: &'a str,
+    pub ext: Option<&'a str>,
+    pub ignore_case: bool,
+}
+
+/// Read the tool's text form. `Err` is the message for the model.
+pub(crate) fn parse_search_args(args: &str) -> std::result::Result<SearchArgs<'_>, String> {
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    if parts.is_empty() {
+        return Err(
+            "Usage: search [--path <path>] [--ext <type>] [--ignore-case] -- <pattern>".to_string(),
+        );
+    }
+
+    let mut pattern_parts: Vec<&str> = Vec::new();
+    let mut path: Option<&str> = None;
+    let mut ext: Option<&str> = None;
+    let mut ignore_case = false;
+    let mut explicit_pattern = false;
+    let mut index = 0;
+    while index < parts.len() {
+        match parts[index] {
+            "--ext" | "-e" => {
+                index += 1;
+                let Some(value) = parts.get(index) else {
+                    return Err("Missing file type after --ext.".to_string());
+                };
+                ext = Some(value);
+            }
+            "--path" => {
+                index += 1;
+                let Some(value) = parts.get(index) else {
+                    return Err("Missing search path after --path.".to_string());
+                };
+                path = Some(value);
+            }
+            "--ignore-case" | "-i" => ignore_case = true,
+            "--" => {
+                pattern_parts.extend_from_slice(&parts[index + 1..]);
+                explicit_pattern = true;
+                break;
+            }
+            option if option.starts_with('-') => {
+                return Err(format!(
+                    "Unknown search option {option}; put -- before a pattern that starts with '-'."
+                ));
+            }
+            part => pattern_parts.push(part),
+        }
+        index += 1;
+    }
+
+    if pattern_parts.is_empty() {
+        return Err(
+            "Usage: search [--path <path>] [--ext <type>] [--ignore-case] -- <pattern>".to_string(),
+        );
+    }
+    if !explicit_pattern && path.is_none() && pattern_parts.len() >= 2 {
+        path = pattern_parts.pop();
+    }
+    let pattern = pattern_parts.join(" ");
+    Ok(SearchArgs {
+        pattern,
+        path: path.unwrap_or("."),
+        ext,
+        ignore_case,
+    })
+}
+
 impl Tool for SearchTool {
     fn name(&self) -> &str {
         "search"
@@ -17,63 +88,15 @@ impl Tool for SearchTool {
     }
 
     fn execute(&self, args: &str) -> Result<String> {
-        let parts: Vec<&str> = args.split_whitespace().collect();
-        if parts.is_empty() {
-            return Ok(
-                "Usage: search [--path <path>] [--ext <type>] [--ignore-case] -- <pattern>"
-                    .to_string(),
-            );
-        }
-
-        let mut pattern_parts: Vec<&str> = Vec::new();
-        let mut path: Option<&str> = None;
-        let mut ext: Option<&str> = None;
-        let mut ignore_case = false;
-        let mut explicit_pattern = false;
-        let mut index = 0;
-        while index < parts.len() {
-            match parts[index] {
-                "--ext" | "-e" => {
-                    index += 1;
-                    let Some(value) = parts.get(index) else {
-                        return Ok("Missing file type after --ext.".to_string());
-                    };
-                    ext = Some(value);
-                }
-                "--path" => {
-                    index += 1;
-                    let Some(value) = parts.get(index) else {
-                        return Ok("Missing search path after --path.".to_string());
-                    };
-                    path = Some(value);
-                }
-                "--ignore-case" | "-i" => ignore_case = true,
-                "--" => {
-                    pattern_parts.extend_from_slice(&parts[index + 1..]);
-                    explicit_pattern = true;
-                    break;
-                }
-                option if option.starts_with('-') => {
-                    return Ok(format!(
-                        "Unknown search option {option}; put -- before a pattern that starts with '-'."
-                    ));
-                }
-                part => pattern_parts.push(part),
-            }
-            index += 1;
-        }
-
-        if pattern_parts.is_empty() {
-            return Ok(
-                "Usage: search [--path <path>] [--ext <type>] [--ignore-case] -- <pattern>"
-                    .to_string(),
-            );
-        }
-        if !explicit_pattern && path.is_none() && pattern_parts.len() >= 2 {
-            path = pattern_parts.pop();
-        }
-        let pattern = pattern_parts.join(" ");
-        let path = path.unwrap_or(".");
+        let SearchArgs {
+            pattern,
+            path,
+            ext,
+            ignore_case,
+        } = match parse_search_args(args) {
+            Ok(parsed) => parsed,
+            Err(message) => return Ok(message),
+        };
         if !std::path::Path::new(path).exists() {
             anyhow::bail!(
                 "Search path does not exist: {}. Use an existing path relative to the current directory, or omit path for '.'.",

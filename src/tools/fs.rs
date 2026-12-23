@@ -337,13 +337,9 @@ fn cmd_stat(path_str: &str) -> Result<String> {
     Ok(result)
 }
 
-fn cmd_glob(pattern: &str) -> Result<String> {
-    let expanded = shellexpand::tilde(pattern).to_string();
-    let mut results = Vec::new();
-    const MAX_RESULTS: usize = 100;
-
-    // The directory part before the first wildcard is where the walk
-    // starts; the rest is matched against each path below it.
+/// The directory part of a pattern before the first wildcard, where the walk
+/// starts, and the rest, which is matched against each path below it.
+pub(crate) fn split_glob(expanded: &str) -> (String, String) {
     let parts: Vec<&str> = expanded.split('/').collect();
     let first_wild = parts
         .iter()
@@ -354,7 +350,15 @@ fn cmd_glob(pattern: &str) -> Result<String> {
         base if base.is_empty() => ".".to_string(),
         base => base,
     };
-    let pat = parts[first_wild..].join("/");
+    (base, parts[first_wild..].join("/"))
+}
+
+fn cmd_glob(pattern: &str) -> Result<String> {
+    let expanded = shellexpand::tilde(pattern).to_string();
+    let mut results = Vec::new();
+    const MAX_RESULTS: usize = 100;
+
+    let (base, pat) = split_glob(&expanded);
     let base_path = expand_path(&base);
     // A bare name pattern (`*.rs`) matches that name at any depth, as before;
     // a pattern with directories (`src/**/*.rs`, `*/mod.rs`) matches the path.

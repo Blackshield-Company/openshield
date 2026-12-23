@@ -3051,7 +3051,9 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
                     app.add_system_message(format!(
                         "🧱 Sandbox: {}. /sandbox off: tools work anywhere. ask: outside this \
                          directory needs approval (asked in the desktop app and channels, refused \
-                         in this terminal). strict: outside is always refused.",
+                         in this terminal). strict: outside is always refused, and so are commands \
+                         whose files cannot be told in advance. Programs that a command starts \
+                         are not confined.",
                         config.sandbox_summary()
                     ));
                 } else if !config.choose_sandbox(args) {

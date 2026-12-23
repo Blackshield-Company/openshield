@@ -21,7 +21,9 @@ pub mod guardrails;
 pub mod identity;
 pub mod pii;
 pub mod profiles;
+mod reach;
 pub mod sandbox;
+mod shell_words;
 
 pub use guardrails::*;
 pub use identity::*;
@@ -481,19 +483,43 @@ impl SecurityEngine {
         // L1: Sandbox / working directory restrictions (OpenCode-parity:
         // inside = allow, tmp = allow, outside = ask via the human gate,
         // strict "deny" mode = refuse with guidance)
-        match self.sandbox.evaluate(tool_name, args) {
-            SandboxVerdict::Allow => {}
-            SandboxVerdict::Ask { reason, .. } => {
-                return SecurityDecision::RequireApproval {
-                    reason,
-                    risk_level: RiskLevel::Medium,
-                };
-            }
+        let outside = match self.sandbox.evaluate(tool_name, args) {
+            SandboxVerdict::Allow => None,
+            SandboxVerdict::Ask { reason, .. } => Some(reason),
             SandboxVerdict::Deny { reason } => {
                 return SecurityDecision::Deny { reason };
             }
+        };
+        let decision = self.check_policy(tool_name, args, autonomous_mode, yolo_mode);
+        let Some(outside) = outside else {
+            return decision;
+        };
+        // The other checks still count: a disabled tool stays disabled, and
+        // the human must see the real risk (`approve_always` leaves Critical
+        // calls out).
+        match decision {
+            SecurityDecision::Allow => SecurityDecision::RequireApproval {
+                reason: outside,
+                risk_level: self.assess_risk(tool_name, args).max(RiskLevel::Medium),
+            },
+            SecurityDecision::RequireApproval { reason, risk_level } => {
+                SecurityDecision::RequireApproval {
+                    reason: format!("{outside} Also: {reason}"),
+                    risk_level: risk_level.max(RiskLevel::Medium),
+                }
+            }
+            denied => denied,
         }
+    }
 
+    /// The checks that do not depend on where the call works (L2 to L7).
+    fn check_policy(
+        &self,
+        tool_name: &str,
+        args: &str,
+        autonomous_mode: bool,
+        yolo_mode: bool,
+    ) -> SecurityDecision {
         // L2: Check tool permissions
         match self.config.get_tool_permission(tool_name) {
             PermissionLevel::Deny => {
@@ -596,13 +622,14 @@ impl SecurityEngine {
             }
         }
 
+        // Redact API keys and secrets first: the e-mail pattern would cut a
+        // URL password (`user:pa$s@host.com`) in two and leave half of it.
+        sanitized = redact_secrets(&sanitized);
+
         // Redact PII
         if self.config.pii_redaction_enabled {
             sanitized = self.pii_detector.redact(&sanitized);
         }
-
-        // Redact API keys and secrets
-        sanitized = redact_secrets(&sanitized);
 
         // Tool-specific sanitization
         sanitized = match tool_name {
@@ -1196,11 +1223,9 @@ pub fn redact_secrets(text: &str) -> String {
             .to_string();
     }
 
-    // Redact env vars that look like secrets
-    if let Ok(re) = regex::Regex::new(r"(?i)(API_KEY|SECRET|TOKEN|PWD|PASSWORD)=([^\s]+)") {
-        result = re.replace_all(&result, "${1}=***").to_string();
-    }
-
+    // Passwords in URLs, then variables whose name says they are secret.
+    let (result, _) = openshield_sdk::redact::mask_url_passwords(&result);
+    let (result, _) = openshield_sdk::redact::mask_named_secrets(&result);
     result
 }
 
@@ -1501,6 +1526,60 @@ mod tests {
         assert!(!redacted.contains("sk-abc123"));
         assert!(!redacted.contains("ghp_token123"));
         assert!(redacted.contains("API_KEY=***") || redacted.contains("=***"));
+    }
+
+    #[test]
+    fn a_sandbox_question_does_not_hide_the_other_checks() {
+        let mut config = SecurityConfig::default();
+        assert!(config.choose_sandbox("ask"));
+        config
+            .tool_permissions
+            .insert("search".to_string(), PermissionLevel::Deny);
+        let engine = SecurityEngine::new(config).unwrap();
+        let check = |tool, args| engine.check_tool_call_with_mode(tool, args, false, false);
+
+        match check("terminal", "rm -rf /srv/data") {
+            SecurityDecision::RequireApproval { reason, risk_level } => {
+                assert_eq!(risk_level, RiskLevel::Critical, "{reason}");
+                assert!(reason.contains("/srv/data"), "{reason}");
+            }
+            SecurityDecision::Deny { .. } => {}
+            other => panic!("expected the full risk, got {other:?}"),
+        }
+        assert!(matches!(
+            check("search", "root /etc"),
+            SecurityDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            check("fs", "read /srv/data/x"),
+            SecurityDecision::RequireApproval { .. }
+        ));
+        // Off is still the default, and then nothing is confined.
+        assert!(matches!(
+            default_engine().check_tool_call_with_mode("fs", "read /srv/x", false, false),
+            SecurityDecision::Allow
+        ));
+    }
+
+    #[test]
+    fn output_hides_named_secrets_and_url_passwords() {
+        let engine = default_engine();
+        let out = engine.sanitize_output(
+            "terminal",
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI\nSECRET_KEY=\"two words\"\n\
+             DATABASE_URL=postgres://admin:hun$ter2@db.internal.example.com:5432/app\nok",
+        );
+        for secret in ["wJalr", "two", "words", "hun", "ter2"] {
+            assert!(!out.contains(secret), "{secret} leaked: {out}");
+        }
+        assert!(out.contains("AWS_SECRET_ACCESS_KEY=***"), "{out}");
+        assert!(
+            out.contains("postgres://admin:***@db.internal.example.com:5432/app"),
+            "{out}"
+        );
+        assert!(out.ends_with("ok"), "{out}");
+        // With PII redaction off, secrets are still hidden.
+        assert_eq!(redact_secrets("SECRET_KEY=abc"), "SECRET_KEY=***");
     }
 
     #[test]

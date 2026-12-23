@@ -357,7 +357,10 @@ fn build_provider(
     Some((provider, name.clone()))
 }
 
-async fn handle_chat_ws(mut socket: WebSocket, state: AppState, auth: super::auth::SocketAuth) {
+async fn handle_chat_ws(socket: WebSocket, state: AppState, auth: super::auth::SocketAuth) {
+    let mut socket = AuthedSocket::new(socket, &state, auth.clone(), |message| {
+        json!(WsEvent::new("error", "", json!({ "message": message })))
+    });
     // M3: connected-client count decides whether the High/Critical human
     // gate engages, and approval_req / approval_res events are forwarded to
     // every chat client (GUI dispatches by session + id).
@@ -377,8 +380,7 @@ async fn handle_chat_ws(mut socket: WebSocket, state: AppState, auth: super::aut
                 let client_msg: ClientMessage = match serde_json::from_str(&text) {
                     Ok(m) => m,
                     Err(e) => {
-                        let _ = send_json(
-                            &mut socket,
+                        let _ = socket.send_json(
                             &WsEvent::new(
                                 "error",
                                 "",
@@ -391,8 +393,7 @@ async fn handle_chat_ws(mut socket: WebSocket, state: AppState, auth: super::aut
                 };
 
                 if let Err((message, close)) = screen_frame(&state, &auth, &client_msg) {
-                    let _ = send_json(
-                        &mut socket,
+                    let _ = socket.send_json(
                         &WsEvent::new("error", "", json!({ "message": message })),
                     )
                     .await;
@@ -404,7 +405,7 @@ async fn handle_chat_ws(mut socket: WebSocket, state: AppState, auth: super::aut
 
                 match client_msg {
                     ClientMessage::Ping => {
-                        let _ = send_json(&mut socket, &WsEvent::new("pong", "", json!({}))).await;
+                        let _ = socket.send_json(&WsEvent::new("pong", "", json!({}))).await;
                     }
                     ClientMessage::Chat {
                         message,
@@ -414,8 +415,7 @@ async fn handle_chat_ws(mut socket: WebSocket, state: AppState, auth: super::aut
                         let config = match state.reload_config() {
                             Ok(c) => c,
                             Err(e) => {
-                                let _ = send_json(
-                                    &mut socket,
+                                let _ = socket.send_json(
                                     &WsEvent::new(
                                         "error",
                                         "",
@@ -427,8 +427,7 @@ async fn handle_chat_ws(mut socket: WebSocket, state: AppState, auth: super::aut
                             }
                         };
                         if config.providers.is_empty() {
-                            let _ = send_json(
-                                &mut socket,
+                            let _ = socket.send_json(
                                 &WsEvent::new("error", "", json!({ "message": "No providers configured" })),
                             )
                             .await;
@@ -472,12 +471,14 @@ async fn handle_chat_ws(mut socket: WebSocket, state: AppState, auth: super::aut
                                     match event {
                                         Some(event) => match mapper.envelope(&session_id, event) {
                                             Envelope::Emit(ev) => {
-                                                if send_json(&mut socket, &ev).await.is_err() {
-                                                    break 'turn;
+                                                if socket.send_json(&ev).await.is_err() {
+                                                    break 'conn;
                                                 }
                                             }
                                             Envelope::EmitAndEnd(ev) => {
-                                                let _ = send_json(&mut socket, &ev).await;
+                                                if socket.send_json(&ev).await.is_err() {
+                                                    break 'conn;
+                                                }
                                                 break 'turn;
                                             }
                                             Envelope::EndTurn => break 'turn,
@@ -488,16 +489,15 @@ async fn handle_chat_ws(mut socket: WebSocket, state: AppState, auth: super::aut
                                 }
                                 ev = approval_events.recv() => {
                                     if let Ok(ev) = ev
-                                        && send_json(&mut socket, &ev).await.is_err() {
-                                            break 'turn;
+                                        && socket.send_json(&ev).await.is_err() {
+                                            break 'conn;
                                         }
                                 }
                             }
                         }
                     }
                     ClientMessage::Agent { .. } => {
-                        let _ = send_json(
-                            &mut socket,
+                        let _ = socket.send_json(
                             &WsEvent::new(
                                 "error",
                                 "",
@@ -512,7 +512,7 @@ async fn handle_chat_ws(mut socket: WebSocket, state: AppState, auth: super::aut
                 // Approval events broadcast while this client is idle
                 // (between turns). Mid-turn forwarding happens above.
                 if let Ok(ev) = ev
-                    && send_json(&mut socket, &ev).await.is_err() {
+                    && socket.send_json(&ev).await.is_err() {
                         break 'conn;
                     }
             }
@@ -522,7 +522,18 @@ async fn handle_chat_ws(mut socket: WebSocket, state: AppState, auth: super::aut
     state.approvals.client_disconnected();
 }
 
-async fn handle_agent_ws(mut socket: WebSocket, state: AppState, auth: super::auth::SocketAuth) {
+fn agent_socket(
+    socket: WebSocket,
+    state: &AppState,
+    auth: super::auth::SocketAuth,
+) -> AuthedSocket {
+    AuthedSocket::new(socket, state, auth, |message| {
+        json!(ServerMessage::Error { message })
+    })
+}
+
+async fn handle_agent_ws(socket: WebSocket, state: AppState, auth: super::auth::SocketAuth) {
+    let mut socket = agent_socket(socket, &state, auth.clone());
     while let Some(Ok(msg)) = socket.recv().await {
         let text = match msg {
             Message::Text(t) => t,
@@ -533,19 +544,17 @@ async fn handle_agent_ws(mut socket: WebSocket, state: AppState, auth: super::au
         let client_msg: ClientMessage = match serde_json::from_str(&text) {
             Ok(m) => m,
             Err(e) => {
-                let _ = send_json(
-                    &mut socket,
-                    &ServerMessage::Error {
+                let _ = socket
+                    .send_json(&ServerMessage::Error {
                         message: format!("Invalid message: {}", e),
-                    },
-                )
-                .await;
+                    })
+                    .await;
                 continue;
             }
         };
 
         if let Err((message, close)) = screen_frame(&state, &auth, &client_msg) {
-            let _ = send_json(&mut socket, &ServerMessage::Error { message }).await;
+            let _ = socket.send_json(&ServerMessage::Error { message }).await;
             if close {
                 break;
             }
@@ -554,7 +563,7 @@ async fn handle_agent_ws(mut socket: WebSocket, state: AppState, auth: super::au
 
         match client_msg {
             ClientMessage::Ping => {
-                let _ = send_json(&mut socket, &ServerMessage::Pong).await;
+                let _ = socket.send_json(&ServerMessage::Pong).await;
             }
             ClientMessage::Agent {
                 task,
@@ -565,28 +574,24 @@ async fn handle_agent_ws(mut socket: WebSocket, state: AppState, auth: super::au
                 // Same limits as POST /api/v1/agent: one task size, one
                 // shared count of running agents.
                 if task.len() > super::MAX_AGENT_TASK_BYTES {
-                    let _ = send_json(
-                        &mut socket,
-                        &ServerMessage::Error {
+                    let _ = socket
+                        .send_json(&ServerMessage::Error {
                             message: format!(
                                 "task is longer than {} bytes",
                                 super::MAX_AGENT_TASK_BYTES
                             ),
-                        },
-                    )
-                    .await;
+                        })
+                        .await;
                     continue;
                 }
                 let config = match state.reload_config() {
                     Ok(c) => c,
                     Err(e) => {
-                        let _ = send_json(
-                            &mut socket,
-                            &ServerMessage::Error {
+                        let _ = socket
+                            .send_json(&ServerMessage::Error {
                                 message: format!("Config error: {}", e),
-                            },
-                        )
-                        .await;
+                            })
+                            .await;
                         continue;
                     }
                 };
@@ -595,13 +600,11 @@ async fn handle_agent_ws(mut socket: WebSocket, state: AppState, auth: super::au
                 let (provider, _) = match build_provider(&config, &model) {
                     Some(p) => p,
                     None => {
-                        let _ = send_json(
-                            &mut socket,
-                            &ServerMessage::Error {
+                        let _ = socket
+                            .send_json(&ServerMessage::Error {
                                 message: "No providers configured".to_string(),
-                            },
-                        )
-                        .await;
+                            })
+                            .await;
                         continue;
                     }
                 };
@@ -626,13 +629,11 @@ async fn handle_agent_ws(mut socket: WebSocket, state: AppState, auth: super::au
                 {
                     Ok(s) => s,
                     Err(e) => {
-                        let _ = send_json(
-                            &mut socket,
-                            &ServerMessage::Error {
+                        let _ = socket
+                            .send_json(&ServerMessage::Error {
                                 message: format!("Security engine failed: {}", e),
-                            },
-                        )
-                        .await;
+                            })
+                            .await;
                         continue;
                     }
                 };
@@ -646,8 +647,7 @@ async fn handle_agent_ws(mut socket: WebSocket, state: AppState, auth: super::au
                         .count();
                     if running >= super::MAX_CONCURRENT_AGENT_TASKS {
                         drop(tasks);
-                        let _ = send_json(
-                            &mut socket,
+                        let _ = socket.send_json(
                             &ServerMessage::Error {
                                 message: format!(
                                     "{running} agent tasks are already running; wait for one to finish"
@@ -705,71 +705,7 @@ async fn handle_agent_ws(mut socket: WebSocket, state: AppState, auth: super::au
                     }
                 });
 
-                // Forward events to WebSocket client
-                let mut client_gone = false;
-                loop {
-                    let event = tokio::select! {
-                        event = event_rx.recv() => match event {
-                            Some(event) => event,
-                            None => break,
-                        },
-                        frame = socket.recv() => match frame {
-                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
-                                client_gone = true;
-                                break;
-                            }
-                            // Frames sent while a run is in progress are
-                            // not queued.
-                            Some(Ok(_)) => continue,
-                        },
-                    };
-                    let server_msg = match event {
-                        crate::headless::HeadlessEvent::Start { .. } => ServerMessage::Thinking {
-                            content: "Agent started".to_string(),
-                        },
-                        crate::headless::HeadlessEvent::Thought { content, .. } => {
-                            ServerMessage::Thinking { content }
-                        }
-                        crate::headless::HeadlessEvent::ToolCall {
-                            name, args, turn, ..
-                        } => ServerMessage::ToolCall { name, args, turn },
-                        crate::headless::HeadlessEvent::ToolResult {
-                            name,
-                            output,
-                            success,
-                            turn,
-                            ..
-                        } => ServerMessage::ToolResult {
-                            name,
-                            output,
-                            success,
-                            turn,
-                        },
-                        crate::headless::HeadlessEvent::Error { message, .. } => {
-                            ServerMessage::Error { message }
-                        }
-                        crate::headless::HeadlessEvent::Complete {
-                            summary,
-                            total_turns,
-                            duration_secs,
-                            ..
-                        } => {
-                            let msg = ServerMessage::Complete {
-                                summary,
-                                total_turns,
-                                duration_secs,
-                                session_id: None,
-                            };
-                            let _ = send_json(&mut socket, &msg).await;
-                            break;
-                        }
-                    };
-
-                    if send_json(&mut socket, &server_msg).await.is_err() {
-                        client_gone = true;
-                        break;
-                    }
-                }
+                let client_gone = !forward_agent_events(&mut socket, &mut event_rx).await;
                 if client_gone {
                     // Nobody is left to read the result: stop the run.
                     let _ = cancel_tx.send(());
@@ -777,26 +713,133 @@ async fn handle_agent_ws(mut socket: WebSocket, state: AppState, auth: super::au
                 }
             }
             ClientMessage::Chat { .. } => {
-                let _ = send_json(
-                    &mut socket,
-                    &ServerMessage::Error {
+                let _ = socket
+                    .send_json(&ServerMessage::Error {
                         message: "Use /ws/v1/chat for chat messages".to_string(),
-                    },
-                )
-                .await;
+                    })
+                    .await;
             }
         }
     }
 }
 
-/// Send a JSON-encoded message over the WebSocket.
-async fn send_json(socket: &mut WebSocket, msg: &impl Serialize) -> Result<(), ()> {
-    match serde_json::to_string(msg) {
-        Ok(json) => socket
+/// Forward the events of one agent run to the client until the run ends.
+/// Returns false when the client is gone or its credential is no longer
+/// accepted, so nobody is left to read the result.
+async fn forward_agent_events(
+    socket: &mut AuthedSocket,
+    event_rx: &mut mpsc::UnboundedReceiver<crate::headless::HeadlessEvent>,
+) -> bool {
+    loop {
+        let event = tokio::select! {
+            event = event_rx.recv() => match event {
+                Some(event) => event,
+                None => return true,
+            },
+            frame = socket.recv() => match frame {
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                    return false;
+                }
+                // Frames sent while a run is in progress are
+                // not queued.
+                Some(Ok(_)) => continue,
+            },
+        };
+        let server_msg = match event {
+            crate::headless::HeadlessEvent::Start { .. } => ServerMessage::Thinking {
+                content: "Agent started".to_string(),
+            },
+            crate::headless::HeadlessEvent::Thought { content, .. } => {
+                ServerMessage::Thinking { content }
+            }
+            crate::headless::HeadlessEvent::ToolCall {
+                name, args, turn, ..
+            } => ServerMessage::ToolCall { name, args, turn },
+            crate::headless::HeadlessEvent::ToolResult {
+                name,
+                output,
+                success,
+                turn,
+                ..
+            } => ServerMessage::ToolResult {
+                name,
+                output,
+                success,
+                turn,
+            },
+            crate::headless::HeadlessEvent::Error { message, .. } => {
+                ServerMessage::Error { message }
+            }
+            crate::headless::HeadlessEvent::Complete {
+                summary,
+                total_turns,
+                duration_secs,
+                ..
+            } => {
+                let msg = ServerMessage::Complete {
+                    summary,
+                    total_turns,
+                    duration_secs,
+                    session_id: None,
+                };
+                return socket.send_json(&msg).await.is_ok();
+            }
+        };
+
+        if socket.send_json(&server_msg).await.is_err() {
+            return false;
+        }
+    }
+}
+
+/// A socket together with the credential it was opened with.
+///
+/// Every message to the client goes through [`AuthedSocket::send_json`],
+/// which checks the credential again first: chat tokens, tool output and
+/// approval requests are pushed without the client asking, so a check on
+/// inbound frames alone leaves a revoked or expired token listening.
+struct AuthedSocket {
+    socket: WebSocket,
+    auth: super::auth::SocketAuth,
+    server: Option<Arc<super::auth::AuthState>>,
+    /// Wraps [`SOCKET_AUTH_EXPIRED`] in the error frame of this endpoint.
+    expired: fn(String) -> serde_json::Value,
+}
+
+impl AuthedSocket {
+    fn new(
+        socket: WebSocket,
+        state: &AppState,
+        auth: super::auth::SocketAuth,
+        expired: fn(String) -> serde_json::Value,
+    ) -> Self {
+        Self {
+            socket,
+            auth,
+            server: state.auth.clone(),
+            expired,
+        }
+    }
+
+    async fn recv(&mut self) -> Option<Result<Message, axum::Error>> {
+        self.socket.recv().await
+    }
+
+    /// Send a JSON-encoded message. When the credential is no longer
+    /// accepted the message is dropped, the client is told why and the
+    /// socket is closed. `Err` means the connection is over.
+    async fn send_json(&mut self, msg: &impl Serialize) -> Result<(), ()> {
+        if !self.auth.still_valid(self.server.as_ref()) {
+            let notice = (self.expired)(SOCKET_AUTH_EXPIRED.to_string()).to_string();
+            let _ = self.socket.send(Message::Text(notice.into())).await;
+            let _ = self.socket.send(Message::Close(None)).await;
+            return Err(());
+        }
+        let json = serde_json::to_string(msg).map_err(|_| ())?;
+        self.socket
             .send(Message::Text(json.into()))
             .await
-            .map_err(|_| ()),
-        Err(_) => Err(()),
+            .map_err(|_| ())
     }
 }
 
@@ -949,6 +992,156 @@ mod tests {
         config.providers.remove("llama-swap");
         let (_, name) = build_provider(&config, "unlisted-model").unwrap();
         assert_eq!(name, "kimi");
+    }
+
+    type Client = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
+
+    /// A served router with one pairing token, and a client connected to
+    /// `path` with that token.
+    async fn paired_client(
+        path: &str,
+        test_route: axum::routing::MethodRouter<AppState>,
+    ) -> (AppState, Arc<crate::api::auth::AuthState>, Client) {
+        let auth = crate::api::auth::AuthState::new("master".into(), true);
+        auth.store_pair_token(
+            "pairing".into(),
+            chrono::Utc::now() + chrono::Duration::seconds(120),
+        );
+        let state = AppState {
+            config: Arc::new(crate::config::Config::default()),
+            running_tasks: Default::default(),
+            config_dir: None,
+            auth: Some(auth.clone()),
+            approvals: Arc::new(crate::api::approvals::ApprovalsState::with_timeout(
+                std::time::Duration::from_millis(200),
+            )),
+            swarm: Arc::new(crate::api::swarm::SwarmState::new()),
+            started: std::time::Instant::now(),
+            mcp: Default::default(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://{}{path}?token=pairing",
+            listener.local_addr().unwrap()
+        );
+        let app = crate::api::build_router(state.clone()).merge(
+            axum::Router::new()
+                .route("/ws/test", test_route)
+                .with_state(state.clone()),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = tokio::task::spawn_blocking(move || {
+            let (client, _) = tungstenite::connect(url).unwrap();
+            if let tungstenite::stream::MaybeTlsStream::Plain(tcp) = client.get_ref() {
+                tcp.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+                    .unwrap();
+            }
+            client
+        })
+        .await
+        .unwrap();
+        (state, auth, client)
+    }
+
+    /// The next text frame as JSON; `None` once the server closed.
+    async fn next_frame(mut client: Client) -> (Client, Option<serde_json::Value>) {
+        tokio::task::spawn_blocking(move || {
+            loop {
+                match client.read() {
+                    Ok(tungstenite::Message::Text(t)) => {
+                        let value = serde_json::from_str(t.as_str()).unwrap();
+                        return (client, Some(value));
+                    }
+                    Ok(tungstenite::Message::Close(_)) => return (client, None),
+                    Ok(_) => continue,
+                    Err(e) => panic!("expected a frame or a close, got {e}"),
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revoked_token_gets_no_more_pushed_approvals() {
+        let (state, auth, mut client) = paired_client("/ws/v1/chat", Default::default()).await;
+        client
+            .send(tungstenite::Message::text(r#"{"type":"ping"}"#))
+            .unwrap();
+        let (client, frame) = next_frame(client).await;
+        assert_eq!(frame.unwrap()["type"], "pong");
+
+        let ask = |args: &str| crate::harness::ApprovalRequest {
+            tool_name: "terminal".into(),
+            args: args.into(),
+            risk: crate::security::RiskLevel::High,
+            reason: "test".into(),
+        };
+        // While the token is good, requests are pushed without being asked for.
+        assert!(!state.approvals.request("s".into(), ask("first")).await);
+        let (client, frame) = next_frame(client).await;
+        assert_eq!(frame.unwrap()["type"], "approval_req");
+        let (client, frame) = next_frame(client).await;
+        assert_eq!(frame.unwrap()["type"], "approval_res");
+
+        // The client sends nothing after the token is revoked.
+        assert!(auth.consume_pair_token("pairing"));
+        assert!(!state.approvals.request("s".into(), ask("second")).await);
+        let (client, frame) = next_frame(client).await;
+        let frame = frame.expect("an error frame");
+        assert_eq!(frame["type"], "error", "{frame}");
+        assert_eq!(frame["data"]["message"], SOCKET_AUTH_EXPIRED);
+        let (_, frame) = next_frame(client).await;
+        assert!(frame.is_none(), "closed, got {frame:?}");
+    }
+
+    /// Only the socket half of an agent run: a real run would open the
+    /// user's own config and memory database.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revoked_token_gets_no_more_agent_events() {
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let run = Arc::new(std::sync::Mutex::new(Some((event_rx, done_tx))));
+        let (_, auth, client) = paired_client(
+            "/ws/test",
+            axum::routing::get(
+                move |ws: WebSocketUpgrade,
+                      State(state): State<AppState>,
+                      headers: axum::http::HeaderMap,
+                      uri: axum::http::Uri| async move {
+                    let auth = crate::api::auth::SocketAuth::from_parts(
+                        state.auth.as_ref(),
+                        &headers,
+                        &uri,
+                    );
+                    let (mut event_rx, done_tx) = run.lock().unwrap().take().unwrap();
+                    ws.on_upgrade(move |socket| async move {
+                        let mut socket = agent_socket(socket, &state, auth);
+                        let alive = forward_agent_events(&mut socket, &mut event_rx).await;
+                        let _ = done_tx.send(alive);
+                    })
+                },
+            ),
+        )
+        .await;
+        let thought = |content: &str| crate::headless::HeadlessEvent::Thought {
+            content: content.into(),
+            turn: 1,
+            timestamp: String::new(),
+        };
+        event_tx.send(thought("before")).unwrap();
+        let (client, frame) = next_frame(client).await;
+        assert_eq!(frame.unwrap()["content"], "before");
+
+        assert!(auth.consume_pair_token("pairing"));
+        event_tx.send(thought("after")).unwrap();
+        let (client, frame) = next_frame(client).await;
+        let frame = frame.expect("an error frame");
+        assert_eq!(frame["type"], "error", "{frame}");
+        assert_eq!(frame["message"], SOCKET_AUTH_EXPIRED);
+        let (_, frame) = next_frame(client).await;
+        assert!(frame.is_none(), "closed, got {frame:?}");
+        assert!(!done_rx.await.unwrap(), "the run must be told to stop");
     }
 
     fn mapped_types(events: Vec<crate::harness::HarnessEvent>) -> Vec<(String, serde_json::Value)> {

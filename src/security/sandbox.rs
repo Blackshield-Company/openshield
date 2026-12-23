@@ -19,6 +19,7 @@
 //! Refusals and asks always say where the model CAN write — a bare denial
 //! sends agents flailing through /tmp and $HOME guesses.
 
+use super::reach::reach;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -49,7 +50,8 @@ impl ExternalMode {
 #[derive(Clone, Debug, PartialEq)]
 pub enum SandboxVerdict {
     Allow,
-    /// Needs a human decision; includes the session-approvable glob.
+    /// Needs a human decision; includes the session-approvable glob (empty
+    /// when the call names no outside directory).
     Ask {
         pattern: String,
         reason: String,
@@ -77,12 +79,15 @@ pub struct Sandbox {
 /// Canonicalize a path that may not exist yet: resolve the longest existing
 /// ancestor (following symlinks such as macOS `/var` -> `/private/var` or
 /// `/tmp` -> `/private/tmp`) and re-append the missing tail.
-fn canonicalize_lenient(path: &Path) -> PathBuf {
+pub(super) fn canonicalize_lenient(path: &Path) -> PathBuf {
     // `~` is expanded and `..` / `.` are resolved lexically first, so a path
     // through a missing directory ("<wd>/missing/../../etc/passwd") cannot
     // keep the allowed prefix when its tail is re-attached below.
     let path = normalize_lexical(path);
     let path = path.as_path();
+    if is_proc(path) {
+        return path.to_path_buf();
+    }
     if let Ok(c) = path.canonicalize() {
         return c;
     }
@@ -104,9 +109,9 @@ fn canonicalize_lenient(path: &Path) -> PathBuf {
 }
 
 /// Expand `~`, make the path absolute (against the process cwd) and resolve
-/// `.` and `..` components. Existing prefixes are canonicalized as the walk
-/// goes, so `..` after a symlink follows the real parent; missing components
-/// are resolved lexically. `..` above the root stays at the root.
+/// `.`, `..` and symlinks the way the kernel does: `..` after a link leaves
+/// the link's target. A link to a file that does not exist yet is followed
+/// too, because writing to it creates the target.
 fn normalize_lexical(path: &Path) -> PathBuf {
     use std::path::Component;
     let expanded = PathBuf::from(shellexpand::tilde(&path.to_string_lossy()).to_string());
@@ -117,23 +122,43 @@ fn normalize_lexical(path: &Path) -> PathBuf {
             .unwrap_or_else(|_| PathBuf::from("/"))
             .join(expanded)
     };
+    let parts = |path: &Path| -> Vec<PathBuf> {
+        path.components()
+            .rev()
+            .map(|c| PathBuf::from(c.as_os_str()))
+            .collect()
+    };
+    let mut todo = parts(&absolute);
     let mut out = PathBuf::new();
-    for comp in absolute.components() {
-        match comp {
-            Component::ParentDir => {
+    let mut links = 0;
+    while let Some(part) = todo.pop() {
+        match part.components().next() {
+            Some(Component::ParentDir) => {
                 out.pop();
             }
-            Component::CurDir => {}
-            Component::Normal(name) => {
-                out.push(name);
-                if let Ok(real) = out.canonicalize() {
-                    out = real;
+            Some(Component::Normal(_)) => {
+                let next = out.join(&part);
+                match std::fs::read_link(&next) {
+                    // Past 40 links the kernel gives up as well.
+                    Ok(target) if links < 40 && !is_proc(&next) => {
+                        links += 1;
+                        todo.extend(parts(&target));
+                    }
+                    _ => out = next,
                 }
             }
-            other => out.push(other.as_os_str()),
+            Some(Component::CurDir) | None => {}
+            // A root or drive starts over.
+            Some(_) => out.push(&part),
         }
     }
     out
+}
+
+/// The links in `/proc/self` point somewhere else for each process that
+/// follows them, so what they mean here says nothing about the tool.
+fn is_proc(path: &Path) -> bool {
+    path.starts_with("/proc")
 }
 
 impl Sandbox {
@@ -254,13 +279,15 @@ impl Sandbox {
     /// Record session approval for the external paths in this tool call
     /// (invoked after the human approves at the gate — opencode "always").
     pub fn record_session_approval(&self, tool_name: &str, args: &str) {
-        let fs_tools = ["fs", "terminal", "edit", "search", "git"];
-        if !fs_tools.contains(&tool_name) {
+        if !self.is_active() {
             return;
         }
-        for path_str in extract_paths_from_args(args) {
-            let path = PathBuf::from(&path_str);
-            let canonical = canonicalize_lenient(&path);
+        let found = reach(tool_name, args, &process_dir());
+        if !found.unclear.is_empty() {
+            // The human approved this one call, not a list of directories.
+            return;
+        }
+        for (_, canonical) in found.paths {
             if self.is_allowed_internal(&canonical) {
                 continue;
             }
@@ -294,18 +321,19 @@ impl Sandbox {
     /// OpenCode-parity evaluation: Allow inside, Ask outside (default),
     /// Deny only in strict mode.
     pub fn evaluate(&self, tool_name: &str, args: &str) -> SandboxVerdict {
-        // Tools that don't access filesystem are always allowed
-        let fs_tools = ["fs", "terminal", "edit", "search", "git"];
-        if !fs_tools.contains(&tool_name) {
-            return SandboxVerdict::Allow;
-        }
+        self.evaluate_in(tool_name, args, &process_dir())
+    }
 
-        if self.allow_escape || self.external_mode == ExternalMode::Allow {
-            return SandboxVerdict::Allow;
-        }
+    /// Whether anything is confined at all.
+    fn is_active(&self) -> bool {
+        !self.allow_escape
+            && self.external_mode != ExternalMode::Allow
+            && (self.working_dir.is_some() || !self.allowed_paths.is_empty())
+    }
 
-        // No restriction configured at all
-        if self.allowed_paths.is_empty() && self.working_dir.is_none() {
+    /// `evaluate`, for a tool that runs in `cwd`.
+    fn evaluate_in(&self, tool_name: &str, args: &str, cwd: &Path) -> SandboxVerdict {
+        if !self.is_active() {
             return SandboxVerdict::Allow;
         }
 
@@ -326,9 +354,8 @@ impl Sandbox {
         // session-approves all of them (record_session_approval), so the
         // human must see all of them, not only the first.
         let mut outside: Vec<(String, String)> = Vec::new();
-        for path_str in extract_paths_from_args(args) {
-            let path = PathBuf::from(&path_str);
-            let canonical = canonicalize_lenient(&path);
+        let found = reach(tool_name, args, cwd);
+        for (path_str, canonical) in found.paths {
             if self.is_allowed_internal(&canonical) {
                 continue;
             }
@@ -351,6 +378,35 @@ impl Sandbox {
                     }
                 }
             }
+        }
+
+        // What it touches cannot be told from the call. Approving covers this
+        // one call: there is no directory to remember.
+        if !found.unclear.is_empty() {
+            let why = found.unclear.join("; ");
+            if self.external_mode == ExternalMode::Deny {
+                return SandboxVerdict::Deny {
+                    reason: format!(
+                        "Cannot tell which files this call would touch: {why}. Only calls that \
+                         stay inside '{allowed_summary}' may run. Write every path out in full \
+                         in a plain command, or use the file tools."
+                    ),
+                };
+            }
+            let also = outside
+                .iter()
+                .map(|(p, _)| format!(" It also touches '{p}'."))
+                .collect::<String>();
+            return SandboxVerdict::Ask {
+                pattern: outside
+                    .first()
+                    .map(|(_, glob)| glob.clone())
+                    .unwrap_or_default(),
+                reason: format!(
+                    "external_directory: cannot tell whether this call stays in the working \
+                     area ({allowed_summary}): {why}.{also}"
+                ),
+            };
         }
 
         if !outside.is_empty() {
@@ -417,11 +473,16 @@ impl Sandbox {
     }
 }
 
-/// Extract potential file paths from tool arguments.
+/// The directory tools run in.
+fn process_dir() -> PathBuf {
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"))
+}
+
+/// Potential file paths in arguments of a shape no tool parser knows.
 /// Handles plain-text args ("read /home/user/file.txt"), JSON-formatted args
 /// (pretty or compact, e.g. `{"path":"/etc/passwd"}`, nested values and
 /// several concatenated objects) and relative traversal (`../x`, `..`).
-fn extract_paths_from_args(args: &str) -> Vec<String> {
+pub(super) fn collect_paths_from_unknown_args(args: &str) -> Vec<String> {
     let mut paths = Vec::new();
 
     // JSON first: walk every string value (keys are ignored).
@@ -715,6 +776,42 @@ mod tests {
     }
 
     #[test]
+    fn unclear_calls_are_refused_in_strict_and_asked_every_time_in_ask() {
+        let call = "cat /etc/hosts $SOMEWHERE";
+        let dir = process_dir();
+        let mut sandbox = Sandbox::new(Some(dir)).unwrap();
+        for _ in 0..2 {
+            match sandbox.evaluate("terminal", call) {
+                SandboxVerdict::Ask { reason, .. } => {
+                    assert!(reason.contains("$SOMEWHERE"), "{reason}");
+                    assert!(reason.contains("/etc/hosts"), "{reason}");
+                }
+                other => panic!("expected Ask, got {other:?}"),
+            }
+            sandbox.record_session_approval("terminal", call);
+        }
+        // Approving it did not open /etc for the session.
+        assert!(matches!(
+            sandbox.evaluate("fs", "read /etc/hosts"),
+            SandboxVerdict::Ask { .. }
+        ));
+
+        sandbox.set_external_mode(ExternalMode::Deny);
+        match sandbox.evaluate("terminal", "cat $SOMEWHERE") {
+            SandboxVerdict::Deny { reason } => {
+                assert!(reason.contains("$SOMEWHERE"), "{reason}")
+            }
+            other => panic!("expected Deny, got {other:?}"),
+        }
+        assert_eq!(
+            sandbox.evaluate("terminal", "cat Cargo.toml | head -3 > /dev/null"),
+            SandboxVerdict::Allow
+        );
+        sandbox.set_external_mode(ExternalMode::Allow);
+        assert_eq!(sandbox.evaluate("terminal", call), SandboxVerdict::Allow);
+    }
+
+    #[test]
     fn test_deny_mode_message_says_where_to_write() {
         let tmp = std::env::temp_dir();
         let mut sandbox = Sandbox::new(Some(tmp.clone())).unwrap();
@@ -726,79 +823,82 @@ mod tests {
 
     #[test]
     fn test_extract_paths() {
-        let paths = extract_paths_from_args("read /home/user/file.txt --flag value");
+        let paths = collect_paths_from_unknown_args("read /home/user/file.txt --flag value");
         assert_eq!(paths, vec!["/home/user/file.txt"]);
 
-        let paths = extract_paths_from_args("read ./file.txt ~/other.txt");
+        let paths = collect_paths_from_unknown_args("read ./file.txt ~/other.txt");
         assert_eq!(paths, vec!["./file.txt", "~/other.txt"]);
 
-        let paths = extract_paths_from_args("echo hello");
+        let paths = collect_paths_from_unknown_args("echo hello");
         assert!(paths.is_empty());
     }
 
     #[test]
     fn test_extract_paths_from_json_args() {
         // Path with trailing JSON quote and brace — the bug this fixes
-        let paths = extract_paths_from_args("{\"operation\": \"tree\", \"path\": \"/home/synth\"}");
+        let paths =
+            collect_paths_from_unknown_args("{\"operation\": \"tree\", \"path\": \"/home/synth\"}");
         assert_eq!(paths, vec!["/home/synth"]);
 
         // Path with trailing quote (no brace)
-        let paths = extract_paths_from_args("{\"operation\": \"read\", \"path\": \"/etc/hosts\"}");
+        let paths =
+            collect_paths_from_unknown_args("{\"operation\": \"read\", \"path\": \"/etc/hosts\"}");
         assert_eq!(paths, vec!["/etc/hosts"]);
 
         // Multiple paths in JSON
-        let paths = extract_paths_from_args(
+        let paths = collect_paths_from_unknown_args(
             "{\"operation\": \"read\", \"path\": \"/tmp/a.txt\"} {\"path\": \"/tmp/b.txt\"}",
         );
         assert_eq!(paths, vec!["/tmp/a.txt", "/tmp/b.txt"]);
 
         // JSON with trailing comma
-        let paths = extract_paths_from_args("{\"operation\": \"list\", \"path\": \"/var/log\",}");
+        let paths =
+            collect_paths_from_unknown_args("{\"operation\": \"list\", \"path\": \"/var/log\",}");
         assert_eq!(paths, vec!["/var/log"]);
     }
 
     #[test]
     fn test_extract_paths_compact_and_nested_json() {
         assert_eq!(
-            extract_paths_from_args("{\"path\":\"/etc/passwd\"}"),
+            collect_paths_from_unknown_args("{\"path\":\"/etc/passwd\"}"),
             vec!["/etc/passwd"]
         );
         assert_eq!(
-            extract_paths_from_args(
+            collect_paths_from_unknown_args(
                 "{\"op\":\"copy\",\"args\":{\"from\":\"/etc/shadow\",\"to\":[\"../out\"]}}"
             ),
             vec!["/etc/shadow", "../out"]
         );
         // a command line inside a JSON value
         assert_eq!(
-            extract_paths_from_args("{\"command\":\"cat ../../etc/passwd\"}"),
+            collect_paths_from_unknown_args("{\"command\":\"cat ../../etc/passwd\"}"),
             vec!["../../etc/passwd"]
         );
         // a path with spaces is checked whole (and word by word)
         assert_eq!(
-            extract_paths_from_args("{\"path\":\"/home/u/My Docs/a.txt\"}"),
+            collect_paths_from_unknown_args("{\"path\":\"/home/u/My Docs/a.txt\"}"),
             vec!["/home/u/My Docs/a.txt", "/home/u/My"]
         );
         // keys never count as paths
-        assert!(extract_paths_from_args("{\"/etc/passwd\":\"x\"}").is_empty());
+        assert!(collect_paths_from_unknown_args("{\"/etc/passwd\":\"x\"}").is_empty());
     }
 
     #[test]
     fn test_extract_paths_traversal() {
         assert_eq!(
-            extract_paths_from_args("read ../secret.txt"),
+            collect_paths_from_unknown_args("read ../secret.txt"),
             vec!["../secret.txt"]
         );
-        assert_eq!(extract_paths_from_args("cd .."), vec![".."]);
+        assert_eq!(collect_paths_from_unknown_args("cd .."), vec![".."]);
         assert_eq!(
-            extract_paths_from_args("cat foo/../../etc/passwd"),
+            collect_paths_from_unknown_args("cat foo/../../etc/passwd"),
             vec!["foo/../../etc/passwd"]
         );
         assert_eq!(
-            extract_paths_from_args("grep x --file=/etc/passwd"),
+            collect_paths_from_unknown_args("grep x --file=/etc/passwd"),
             vec!["/etc/passwd"]
         );
-        assert!(extract_paths_from_args("fetch https://example.com/a/../b").is_empty());
+        assert!(collect_paths_from_unknown_args("fetch https://example.com/a/../b").is_empty());
     }
 
     #[test]
@@ -868,13 +968,13 @@ mod tests {
     #[test]
     fn test_extract_paths_plain_args_unaffected() {
         // Plain text args should still work correctly
-        let paths = extract_paths_from_args("read /home/user/file.txt");
+        let paths = collect_paths_from_unknown_args("read /home/user/file.txt");
         assert_eq!(paths, vec!["/home/user/file.txt"]);
 
-        let paths = extract_paths_from_args("tree /tmp 3");
+        let paths = collect_paths_from_unknown_args("tree /tmp 3");
         assert_eq!(paths, vec!["/tmp"]);
 
-        let paths = extract_paths_from_args("cat /home/user/log.txt 0 100");
+        let paths = collect_paths_from_unknown_args("cat /home/user/log.txt 0 100");
         assert_eq!(paths, vec!["/home/user/log.txt"]);
     }
 }

@@ -4,7 +4,7 @@ use std::process::Command;
 
 pub struct GitTool;
 
-fn split_git_args(input: &str) -> std::result::Result<Vec<String>, String> {
+pub(crate) fn split_git_args(input: &str) -> std::result::Result<Vec<String>, String> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut quote = None;

@@ -2032,6 +2032,7 @@ dependencies = [
 name = "openshield-sdk"
 version = "1.2.2"
 dependencies = [
+ "regex",
  "serde",
  "serde_json",
  "toml",
