@@ -28,6 +28,9 @@ use crate::gateway::McpServerConfig;
 use protocol::*;
 use transport::{SseTransport, StdioTransport, TransportMessage, parse_transport_message};
 
+/// Most pages of `tools/list` read from one server.
+const MAX_TOOL_LIST_PAGES: usize = 50;
+
 /// An active MCP server connection.
 pub struct McpConnection {
     pub name: String,
@@ -97,6 +100,8 @@ impl McpConnection {
         .context("Failed to parse initialize result")?;
 
         self.server_capabilities = Some(result.capabilities);
+        self.transport
+            .set_protocol_version(&result.protocol_version);
 
         // Send initialized notification
         let notification = JsonRpcRequest::notification("notifications/initialized", None);
@@ -153,30 +158,47 @@ impl McpConnection {
             anyhow::bail!("MCP connection not initialized");
         }
 
-        let request = JsonRpcRequest::new("tools/list", None);
-        let response = self.send_request(&request).await?;
+        // A server may hand the list out in pages.
+        let mut tools: Vec<McpTool> = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_TOOL_LIST_PAGES {
+            let params = cursor.as_ref().map(|cursor| json!({ "cursor": cursor }));
+            let request = JsonRpcRequest::new("tools/list", params);
+            let response = self.send_request(&request).await?;
 
-        if let Some(error) = response.error {
-            anyhow::bail!("tools/list failed: {}", error);
+            if let Some(error) = response.error {
+                anyhow::bail!("tools/list failed: {}", error);
+            }
+
+            let result: ToolsListResult = serde_json::from_value(
+                response
+                    .result
+                    .context("tools/list response missing result")?,
+            )
+            .context("Failed to parse tools/list result")?;
+            tools.extend(result.tools);
+            cursor = result.next_cursor.filter(|next| !next.is_empty());
+            if cursor.is_none() {
+                break;
+            }
         }
-
-        let result: ToolsListResult = serde_json::from_value(
-            response
-                .result
-                .context("tools/list response missing result")?,
-        )
-        .context("Failed to parse tools/list result")?;
+        if cursor.is_some() {
+            warn!(
+                "MCP server '{}' has more than {MAX_TOOL_LIST_PAGES} pages of tools; the rest are left out",
+                self.name
+            );
+        }
 
         info!(
             "Discovered {} tools from MCP server '{}'",
-            result.tools.len(),
+            tools.len(),
             self.name
         );
-        for tool in &result.tools {
+        for tool in &tools {
             debug!("  - {}", tool.name);
         }
 
-        Ok(result.tools)
+        Ok(tools)
     }
 
     /// Call a tool on the MCP server.
