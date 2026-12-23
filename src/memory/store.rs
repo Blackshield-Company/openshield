@@ -143,6 +143,10 @@ fn restrict_to_owner(path: &Path) {
     let _ = path;
 }
 
+/// The schema version this build reads and writes (SQLite `user_version`).
+/// Add a step to `migrate_locked` and raise this for every schema change.
+const SCHEMA_VERSION: i64 = 2;
+
 impl MemoryStore {
     pub fn new(db_path: &Path) -> Result<Self> {
         std::fs::create_dir_all(db_path.parent().unwrap_or(Path::new(".")))
@@ -158,20 +162,129 @@ impl MemoryStore {
         Ok(store)
     }
 
+    /// Bring the file to the schema this build uses.
+    ///
+    /// The schema's version is kept in SQLite's `user_version`. A file at
+    /// the current version is left alone. An older one, or one from before
+    /// versions were kept (version 0, whatever shape it has), is moved up
+    /// step by step inside one transaction: when a step fails, or the
+    /// process dies, the file is as it was. A file written by a newer build
+    /// is used as it is; schema changes so far only add.
     fn init_tables(&self) -> Result<()> {
-        // Migration: add project_path column if it doesn't exist (for existing DBs)
-        let _ = self
-            .conn
-            .execute("ALTER TABLE sessions ADD COLUMN project_path TEXT", []);
-        // Migration: add archived column if it doesn't exist
-        let _ = self.conn.execute(
-            "ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-
+        // The TUI, `serve`, a gateway and a headless run can share the file:
+        // wait for a writer instead of failing with "database is locked".
         self.conn
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS sessions (
+            .busy_timeout(std::time::Duration::from_secs(10))
+            .context("Failed to set the database busy timeout")?;
+        let version = self.schema_version()?;
+        if version > SCHEMA_VERSION {
+            tracing::warn!(
+                "memory database has schema version {version}, newer than this build's \
+                 {SCHEMA_VERSION}; using it as it is"
+            );
+        }
+        if version >= SCHEMA_VERSION {
+            return Ok(());
+        }
+        // IMMEDIATE takes the write lock now, so two processes starting at
+        // once do the work one after the other and not half each.
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .context("Failed to lock the memory database for a schema update")?;
+        match self.migrate_locked() {
+            Ok(()) => self
+                .conn
+                .execute_batch("COMMIT")
+                .context("Failed to save the memory database schema update"),
+            Err(error) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(error)
+            }
+        }
+    }
+
+    fn schema_version(&self) -> Result<i64> {
+        self.conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .context("Failed to read the memory database schema version")
+    }
+
+    fn migrate_locked(&self) -> Result<()> {
+        // Another process may have done it while this one waited.
+        let version = self.schema_version()?;
+        if version < 1 {
+            self.migrate_to_baseline()
+                .context("Failed to create the memory database tables")?;
+        }
+        if version < 2 {
+            // An index on whole message texts: as large as the messages, and
+            // of no use to the one query on `content`, a `LIKE '%…%'`.
+            self.conn
+                .execute_batch("DROP INDEX IF EXISTS idx_messages_content")
+                .context("Failed to drop the message text index")?;
+        }
+        if version < SCHEMA_VERSION {
+            self.conn
+                .pragma_update(None, "user_version", SCHEMA_VERSION)
+                .context("Failed to record the memory database schema version")?;
+        }
+        Ok(())
+    }
+
+    fn has_table(&self, table: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get::<_, i64>(0),
+        )? > 0)
+    }
+
+    fn has_column(&self, table: &str, column: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+            [table, column],
+            |row| row.get::<_, i64>(0),
+        )? > 0)
+    }
+
+    /// Version 1: every table and index, from an empty file or from any
+    /// file an earlier build left behind. Rows are kept.
+    fn migrate_to_baseline(&self) -> Result<()> {
+        // A `messages` table made by an old `doctor --fix` has an INTEGER id
+        // and no `tokens_used`; uuid inserts do not fit it. It is set aside
+        // (its rows stay readable) and a new one is made below.
+        if self.has_table("messages")? && !self.has_column("messages", "tokens_used")? {
+            let mut aside = "messages_legacy".to_string();
+            let mut n = 1;
+            while self.has_table(&aside)? {
+                n += 1;
+                aside = format!("messages_legacy_{n}");
+            }
+            // Embeddings point at message ids that are about to go away, and
+            // a rename would make their foreign key follow the old table.
+            self.conn.execute_batch(&format!(
+                "DROP TABLE IF EXISTS message_embeddings;
+                 ALTER TABLE messages RENAME TO {aside};"
+            ))?;
+        }
+        // An index follows its table through a rename. Earlier builds set the
+        // old table aside and then found the index names taken, so the new
+        // `messages` table had no index at all.
+        let misplaced: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'index'
+                 AND name IN ('idx_messages_session', 'idx_messages_content')
+                 AND tbl_name != 'messages'",
+            )?;
+            stmt.query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for index in misplaced {
+            self.conn.execute_batch(&format!("DROP INDEX {index}"))?;
+        }
+
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
                 started_at TEXT NOT NULL,
                 model TEXT NOT NULL,
@@ -179,7 +292,7 @@ impl MemoryStore {
                 project_path TEXT,
                 archived INTEGER NOT NULL DEFAULT 0
             );
-            
+
             CREATE TABLE IF NOT EXISTS messages (
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL,
@@ -189,7 +302,7 @@ impl MemoryStore {
                 tokens_used INTEGER,
                 FOREIGN KEY (session_id) REFERENCES sessions(id)
             );
-            
+
             CREATE TABLE IF NOT EXISTS tool_calls (
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL,
@@ -209,7 +322,7 @@ impl MemoryStore {
                 created_at TEXT NOT NULL,
                 UNIQUE(category, key)
             );
-            
+
             CREATE TABLE IF NOT EXISTS message_embeddings (
                 message_id TEXT PRIMARY KEY,
                 embedding_json TEXT NOT NULL,
@@ -248,55 +361,32 @@ impl MemoryStore {
                 approved INTEGER NOT NULL,
                 risk_level TEXT NOT NULL,
                 reason TEXT NOT NULL
-            );
+            );",
+        )?;
 
-            CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
-            CREATE INDEX IF NOT EXISTS idx_messages_content ON messages(content);
-            CREATE INDEX IF NOT EXISTS idx_tool_calls_session ON tool_calls(session_id);
-            CREATE INDEX IF NOT EXISTS idx_analysis_results_category ON analysis_results(category);
-            CREATE INDEX IF NOT EXISTS idx_perf_metrics_type ON performance_metrics(metric_type);
-            CREATE INDEX IF NOT EXISTS idx_perf_metrics_time ON performance_metrics(created_at);
-            CREATE INDEX IF NOT EXISTS idx_approvals_session ON approvals(session_id);
-            CREATE INDEX IF NOT EXISTS idx_audit_log_session ON audit_log(session_id);
-            CREATE INDEX IF NOT EXISTS idx_audit_log_time ON audit_log(timestamp);
-            ",
-            )
-            .context("Failed to create tables")?;
-
-        // Legacy DBs (created by old doctor fixer) have a messages table without
-        // tokens_used and with INTEGER id — incompatible with TEXT uuid inserts.
-        // Rename aside and recreate; old rows stay readable in messages_legacy.
-        let has_tokens_used = {
-            let mut stmt = self.conn.prepare("PRAGMA table_info(messages)")?;
-            let names = stmt
-                .query_map([], |row| row.get::<_, String>(1))?
-                .filter_map(|n| n.ok())
-                .collect::<Vec<_>>();
-            names.iter().any(|n| n == "tokens_used")
-        };
-        if !has_tokens_used {
-            self.conn
-                .execute_batch(
-                    "ALTER TABLE messages RENAME TO messages_legacy;
-                     CREATE TABLE IF NOT EXISTS messages (
-                        id TEXT PRIMARY KEY,
-                        session_id TEXT NOT NULL,
-                        role TEXT NOT NULL,
-                        content TEXT NOT NULL,
-                        created_at TEXT NOT NULL,
-                        tokens_used INTEGER,
-                        FOREIGN KEY (session_id) REFERENCES sessions(id)
-                     );
-                     DROP TABLE IF EXISTS message_embeddings;
-                     CREATE TABLE message_embeddings (
-                        message_id TEXT PRIMARY KEY,
-                        embedding_json TEXT NOT NULL,
-                        FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
-                     );",
-                )
-                .context("Failed to migrate legacy messages table")?;
+        // Columns added after the first release. Only a missing column is
+        // added: an error here is a real one (a full disk, a locked file).
+        for (column, definition) in [
+            ("project_path", "TEXT"),
+            ("archived", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if !self.has_column("sessions", column)? {
+                self.conn.execute_batch(&format!(
+                    "ALTER TABLE sessions ADD COLUMN {column} {definition}"
+                ))?;
+            }
         }
 
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
+             CREATE INDEX IF NOT EXISTS idx_tool_calls_session ON tool_calls(session_id);
+             CREATE INDEX IF NOT EXISTS idx_analysis_results_category ON analysis_results(category);
+             CREATE INDEX IF NOT EXISTS idx_perf_metrics_type ON performance_metrics(metric_type);
+             CREATE INDEX IF NOT EXISTS idx_perf_metrics_time ON performance_metrics(created_at);
+             CREATE INDEX IF NOT EXISTS idx_approvals_session ON approvals(session_id);
+             CREATE INDEX IF NOT EXISTS idx_audit_log_session ON audit_log(session_id);
+             CREATE INDEX IF NOT EXISTS idx_audit_log_time ON audit_log(timestamp);",
+        )?;
         Ok(())
     }
 
@@ -1403,6 +1493,205 @@ fn calculate_p95(values: &[u64]) -> u64 {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// The tables as the release before schema versions made them.
+    const UNVERSIONED: &str = "
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at TEXT NOT NULL,
+            model TEXT NOT NULL, task_type TEXT NOT NULL DEFAULT 'general',
+            project_path TEXT, archived INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+            role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL,
+            tokens_used INTEGER, FOREIGN KEY (session_id) REFERENCES sessions(id));
+        CREATE INDEX idx_messages_session ON messages(session_id);
+        CREATE INDEX idx_messages_content ON messages(content);
+        INSERT INTO sessions VALUES ('s', '2026-01-01T00:00:00Z', 'm', 'general', NULL, 0);
+        INSERT INTO messages VALUES ('1', 's', 'user', 'kept', '2026-01-01T00:00:00Z', NULL);";
+
+    /// What an old `doctor --fix` made, and a first-release `sessions`.
+    const LEGACY: &str = "
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at TEXT NOT NULL,
+            model TEXT NOT NULL, task_type TEXT NOT NULL DEFAULT 'general');
+        CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL,
+            role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL);
+        CREATE INDEX idx_messages_session ON messages(session_id);
+        INSERT INTO sessions VALUES ('s', '2026-01-01T00:00:00Z', 'm', 'general');
+        INSERT INTO messages VALUES (7, 's', 'user', 'old row', '2026-01-01T00:00:00Z');";
+
+    fn database_with(sql: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+        (dir, path)
+    }
+
+    fn one<T: rusqlite::types::FromSql>(conn: &Connection, sql: &str) -> T {
+        conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_new_database_gets_the_current_schema_version() {
+        let store = create_test_store();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        assert!(store.has_table("audit_log").unwrap());
+        assert_eq!(
+            one::<i64>(
+                &store.conn,
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_messages_content'"
+            ),
+            0
+        );
+        // Opening it again changes nothing.
+        store.init_tables().unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_database_from_before_versions_keeps_its_rows() {
+        let (_dir, path) = database_with(UNVERSIONED);
+        let store = MemoryStore::new(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        assert_eq!(
+            one::<String>(&store.conn, "SELECT content FROM messages"),
+            "kept"
+        );
+        assert_eq!(
+            one::<i64>(
+                &store.conn,
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_messages_content'"
+            ),
+            0
+        );
+        store
+            .save_message(&create_test_message("s", "2", "user", "new"))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_legacy_database_is_brought_up_and_its_rows_stay_readable() {
+        let (_dir, path) = database_with(LEGACY);
+        let store = MemoryStore::new(&path).unwrap();
+        assert_eq!(
+            one::<String>(&store.conn, "SELECT content FROM messages_legacy"),
+            "old row"
+        );
+        assert_eq!(one::<i64>(&store.conn, "SELECT COUNT(*) FROM messages"), 0);
+        assert!(store.has_column("sessions", "project_path").unwrap());
+        assert!(store.has_column("sessions", "archived").unwrap());
+        assert_eq!(
+            one::<String>(&store.conn, "SELECT model FROM sessions WHERE archived = 0"),
+            "m"
+        );
+        // The new table has its index; it used to stay on the old one.
+        assert_eq!(
+            one::<String>(
+                &store.conn,
+                "SELECT tbl_name FROM sqlite_master WHERE name = 'idx_messages_session'"
+            ),
+            "messages"
+        );
+        store
+            .save_message(&create_test_message("s", "1", "user", "new row"))
+            .unwrap();
+        drop(store);
+        // And a second open leaves all of it alone.
+        let store = MemoryStore::new(&path).unwrap();
+        assert_eq!(one::<i64>(&store.conn, "SELECT COUNT(*) FROM messages"), 1);
+        assert!(!store.has_table("messages_legacy_2").unwrap());
+    }
+
+    #[test]
+    fn a_database_an_earlier_build_half_migrated_gets_its_index_back() {
+        // Earlier builds renamed the table and its index went with it.
+        let (_dir, path) = database_with(&format!(
+            "{UNVERSIONED}
+             ALTER TABLE messages RENAME TO messages_legacy;
+             CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL,
+                tokens_used INTEGER);"
+        ));
+        let store = MemoryStore::new(&path).unwrap();
+        assert_eq!(
+            one::<String>(
+                &store.conn,
+                "SELECT tbl_name FROM sqlite_master WHERE name = 'idx_messages_session'"
+            ),
+            "messages"
+        );
+        assert_eq!(
+            one::<String>(&store.conn, "SELECT content FROM messages_legacy"),
+            "kept"
+        );
+    }
+
+    #[test]
+    fn a_failed_migration_leaves_the_database_as_it_was() {
+        // `sessions` is a view here, so adding its columns fails, after the
+        // old `messages` table has already been set aside.
+        let (_dir, path) = database_with(
+            "CREATE TABLE real_sessions (id TEXT PRIMARY KEY);
+             CREATE VIEW sessions AS SELECT id FROM real_sessions;
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, content TEXT NOT NULL);
+             INSERT INTO messages VALUES (7, 'old row');",
+        );
+        assert!(MemoryStore::new(&path).is_err());
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(one::<i64>(&conn, "PRAGMA user_version"), 0);
+        assert_eq!(
+            one::<String>(&conn, "SELECT content FROM messages WHERE id = 7"),
+            "old row"
+        );
+        assert_eq!(
+            one::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE name IN ('messages_legacy', 'tool_calls', 'audit_log')"
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn a_database_from_a_newer_build_is_used_as_it_is() {
+        let (_dir, path) = database_with(&format!(
+            "{UNVERSIONED}
+             CREATE TABLE from_the_future (x);
+             PRAGMA user_version = 99;"
+        ));
+        let store = MemoryStore::new(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 99);
+        assert!(store.has_table("from_the_future").unwrap());
+        // Not touched: the index this build would drop is still there.
+        assert_eq!(
+            one::<i64>(
+                &store.conn,
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_messages_content'"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn processes_starting_at_once_migrate_one_after_the_other() {
+        let (_dir, path) = database_with(LEGACY);
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || MemoryStore::new(&path).map(|_| ()))
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap().unwrap();
+        }
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(one::<i64>(&conn, "PRAGMA user_version"), SCHEMA_VERSION);
+        assert_eq!(
+            one::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'messages_legacy%'"
+            ),
+            1
+        );
+    }
 
     #[test]
     fn search_takes_percent_and_underscore_literally() {

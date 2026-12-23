@@ -340,7 +340,11 @@ fn undo_last_edit_from(store: &BackupStore) -> Result<String> {
     let Some((original, backup)) = guard.as_ref() else {
         return Ok("Nothing to undo".to_string());
     };
-    fs::copy(backup, original)
+    // Copying over the file empties it first; a failure half-way would leave
+    // neither the edit nor the original.
+    let saved =
+        fs::read(backup).with_context(|| format!("Failed to read backup {}", backup.display()))?;
+    crate::utils::write_atomic(original, saved)
         .with_context(|| format!("Failed to restore backup to {}", original.display()))?;
     let _ = fs::remove_file(backup);
     let (original, _) = guard.take().expect("backup was present");
@@ -565,7 +569,8 @@ impl EditTool {
             backup_before_edit(Path::new(path))?;
         }
 
-        fs::write(path, content).with_context(|| format!("Failed to write {}", path))?;
+        crate::utils::write_atomic(Path::new(path), content)
+            .with_context(|| format!("Failed to write {}", path))?;
 
         Ok(format!("Written {} bytes to {}", content.len(), path))
     }
@@ -617,7 +622,8 @@ impl EditTool {
         backup_before_edit(Path::new(path))?;
 
         let new_content = content.replacen(old, new, 1);
-        fs::write(path, new_content).with_context(|| format!("Failed to write {}", path))?;
+        crate::utils::write_atomic(Path::new(path), new_content)
+            .with_context(|| format!("Failed to write {}", path))?;
 
         Ok(format!("{} {}", done, path))
     }
@@ -778,7 +784,8 @@ impl EditTool {
         backup_before_edit(Path::new(path))?;
 
         let new_content = join_lines_like(&file_content, &result_lines);
-        fs::write(path, new_content).with_context(|| format!("Failed to write {}", path))?;
+        crate::utils::write_atomic(Path::new(path), new_content)
+            .with_context(|| format!("Failed to write {}", path))?;
 
         Ok(format!("Applied diff to {} ({} hunks)", path, hunk_count))
     }
@@ -819,7 +826,8 @@ impl EditTool {
             backup_before_edit(Path::new(path))?;
         }
 
-        fs::write(path, &content).with_context(|| format!("Failed to write {}", path))?;
+        crate::utils::write_atomic(Path::new(path), &content)
+            .with_context(|| format!("Failed to write {}", path))?;
 
         Ok(format!(
             "Rewrote {} ({} bytes, {} lines)",
@@ -889,7 +897,8 @@ impl EditTool {
         file_lines.splice(start_idx..=end_idx.min(file_lines.len() - 1), new_lines_vec);
 
         let new_content = join_lines_like(&content, &file_lines);
-        fs::write(path, new_content).with_context(|| format!("Failed to write {}", path))?;
+        crate::utils::write_atomic(Path::new(path), new_content)
+            .with_context(|| format!("Failed to write {}", path))?;
 
         Ok(format!(
             "Replaced lines {}-{} in {} (now {} lines)",

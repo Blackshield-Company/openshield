@@ -183,7 +183,8 @@ fn write_path(path_str: &str, content: &str) -> Result<String> {
             .with_context(|| format!("Failed to create directory for {}", path.display()))?;
     }
 
-    fs::write(&path, content).with_context(|| format!("Failed to write {}", path.display()))?;
+    crate::utils::write_atomic(&path, content)
+        .with_context(|| format!("Failed to write {}", path.display()))?;
     Ok(format!("Written successfully to {}", path.display()))
 }
 
