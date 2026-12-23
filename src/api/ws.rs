@@ -245,9 +245,8 @@ pub(crate) async fn run_harness_turn(
         )?;
         // M3: High/Critical tool calls hold for a human when a desktop/pocket
         // client is connected to /ws/v1/chat (approval_req → POST
-        // /api/v1/approvals/:id → resume, 120s timeout denies). The gate
-        // short-circuits to allow when no client is connected, so behavior
-        // without a GUI is unchanged.
+        // /api/v1/approvals/:id → resume, 120s timeout denies). With no
+        // client connected the gate refuses: nobody can answer.
         engine.set_approval_gate(Some(crate::api::approvals::make_gate(
             approvals, session_id,
         )));

@@ -52,7 +52,21 @@ pub fn cache_dir() -> Option<PathBuf> {
     configured_dir(Base::Cache)
 }
 
-#[cfg(any(windows, target_os = "android"))]
+/// Unit tests get folders of their own under `target/`. Run in the
+/// developer's home they rewrote the real `config.toml` and `security.toml`
+/// and added rows to the real `memory.db`.
+#[cfg(test)]
+fn configured_dir(base: Base) -> Option<PathBuf> {
+    static ROOT: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("unit-test-home")
+            .join(std::process::id().to_string())
+    });
+    Some(ROOT.join(base.fallback_rel()).join(APP))
+}
+
+#[cfg(all(not(test), any(windows, target_os = "android")))]
 fn configured_dir(base: Base) -> Option<PathBuf> {
     let root = match base {
         Base::Config => dirs::config_dir(),
@@ -62,7 +76,7 @@ fn configured_dir(base: Base) -> Option<PathBuf> {
     root.map(|path| path.join(APP))
 }
 
-#[cfg(all(unix, not(target_os = "android")))]
+#[cfg(all(not(test), unix, not(target_os = "android")))]
 fn configured_dir(base: Base) -> Option<PathBuf> {
     base_dir_from(
         base,

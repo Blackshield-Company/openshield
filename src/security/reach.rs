@@ -780,6 +780,16 @@ impl Shell<'_> {
             {
                 self.out.unclear("`tar -T` reads its list from a file")
             }
+            // Members with absolute names are then written where they say.
+            "tar" | "bsdtar"
+                if has_letter(args, "P")
+                    || args.iter().any(|a| a.text.starts_with("--absolute"))
+                    || args
+                        .first()
+                        .is_some_and(|a| !a.text.starts_with('-') && a.text.contains('P')) =>
+            {
+                self.out.unclear("`tar -P` keeps absolute paths")
+            }
             "wget" if has_letter(args, "i") => {
                 self.out.unclear("`wget -i` reads its list from a file")
             }
@@ -1471,6 +1481,8 @@ mod tests {
     fn what_it_cannot_tell_is_reported() {
         let p = project();
         for call in [
+            "tar xPf a.tar",
+            "tar --absolute-names -xf a.tar",
             "cat $X",
             "cat \"${X}\"",
             "cat $1",

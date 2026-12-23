@@ -118,12 +118,34 @@ fn mask_assigned(text: &str, count: &mut usize) -> String {
         .into_owned()
 }
 
+/// A template slot where a password goes, not a password: `{password}`,
+/// `${DB_PASS}`, `#{pass}`, `$DB_PASS`, `%s`. Source code and scripts are
+/// full of these, and masking them changes what the file says.
+fn is_placeholder(password: &str) -> bool {
+    let braced = |text: &str| {
+        text.strip_prefix('{')
+            .and_then(|rest| rest.strip_suffix('}'))
+            .is_some_and(|name| !name.is_empty() && !name.contains(['{', '}']))
+    };
+    let variable = |name: &str| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+    };
+    braced(password)
+        || password.strip_prefix(['$', '#']).is_some_and(braced)
+        || password.strip_prefix('$').is_some_and(variable)
+        || matches!(password, "%s" | "%v" | "%@")
+}
+
 /// Mask passwords (and bare tokens) in the user part of URLs.
 pub fn mask_url_passwords(text: &str) -> (String, usize) {
     let mut count = 0;
     let out = URL_PASSWORD
         .replace_all(text, |caps: &Captures| {
-            if &caps[2] == MASK {
+            if &caps[2] == MASK || is_placeholder(&caps[2]) {
                 return caps[0].to_string();
             }
             count += 1;
@@ -152,6 +174,28 @@ pub fn mask_url_passwords(text: &str) -> (String, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn template_slots_in_urls_are_left_alone() {
+        for text in [
+            r#"url = f"postgres://{user}:{password}@{host}/db""#,
+            "git clone https://$GH_USER:$GH_TOKEN@github.com/a/b",
+            "redis://default:${REDIS_PASS}@cache:6379",
+            "amqp://guest:#{pass}@mq",
+            r#"fmt.Sprintf("mysql://%s:%s@%s", u, p, h)"#,
+        ] {
+            assert_eq!(mask_url_passwords(text), (text.to_string(), 0), "{text}");
+        }
+        // Real passwords that only look a little like one are still hidden.
+        for (text, hidden) in [
+            ("postgres://u:{not}closed@h", "{not}closed"),
+            ("postgres://u:$ecret1@h", "$ecret1"),
+            ("postgres://u:{}@h", "{}"),
+        ] {
+            let (out, count) = mask_url_passwords(text);
+            assert!(!out.contains(hidden) && count == 1, "{text} -> {out}");
+        }
+    }
 
     fn named(text: &str) -> String {
         let (out, _) = mask_named_secrets(text);

@@ -1396,8 +1396,10 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
         "vision" => {
             if let Some(image_path) = get_str("image_path") {
                 let mut result = image_path;
+                // The tool takes the question after `--question`; joined with
+                // a space it became part of the file name.
                 if let Some(prompt) = get_str("prompt") {
-                    result.push_str(&format!(" {}", prompt));
+                    result.push_str(&format!(" --question {}", prompt));
                 }
                 Some(result)
             } else {
