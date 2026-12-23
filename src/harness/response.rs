@@ -57,6 +57,9 @@ pub struct HarnessState {
     pub turn_count: usize,
     pub total_tokens: u64,
     pub total_cost_usd: f64,
+    /// Tool rounds (tools run, then the model asked again) the turn now
+    /// running, or the last one, has used.
+    pub tool_rounds_last_turn: usize,
 }
 
 impl HarnessState {
@@ -68,6 +71,7 @@ impl HarnessState {
             turn_count: 0,
             total_tokens: 0,
             total_cost_usd: 0.0,
+            tool_rounds_last_turn: 0,
         }
     }
 }

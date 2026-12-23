@@ -223,7 +223,7 @@ enum Commands {
         /// Max seconds to run
         #[arg(short, long, default_value_t = 300)]
         timeout: u64,
-        /// Max agent turns
+        /// Max model requests for the whole run, tool rounds included
         #[arg(short = 'n', long, default_value_t = 50)]
         max_turns: usize,
         /// Override model for this run

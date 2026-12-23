@@ -33,6 +33,94 @@ impl Destination {
     }
 }
 
+/// Split a reply into parts a platform will accept.
+///
+/// `max_units` is the platform's limit in UTF-16 code units, which is how
+/// Telegram (4096) and Discord (2000) count: an emoji is two. Counting
+/// bytes or characters instead let a part through that the platform then
+/// refused, and that part of the answer was lost.
+///
+/// A part ends at a paragraph, else a line, else a word, when one of those
+/// lies in its second half; only a longer run without a break is cut
+/// inside, and never inside a character. A code block cut in two is closed
+/// in the one part and opened again in the next. Parts are never blank.
+pub fn split_message(text: &str, max_units: usize) -> Vec<String> {
+    const FENCE: &str = "```";
+    let units = |s: &str| s.encode_utf16().count();
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    if units(text) <= max_units {
+        return vec![text.to_string()];
+    }
+    // Room for a fence closed at the end and opened at the start.
+    let mend_fences = max_units >= 64;
+    let budget = if mend_fences {
+        max_units - 2 * (FENCE.len() + 1)
+    } else {
+        max_units.max(2)
+    };
+
+    let mut pieces: Vec<&str> = Vec::new();
+    let mut rest = text;
+    while units(rest) > budget {
+        // The longest start of `rest` that fits.
+        let (mut used, mut limit) = (0, 0);
+        for (at, c) in rest.char_indices() {
+            if used + c.len_utf16() > budget {
+                break;
+            }
+            used += c.len_utf16();
+            limit = at + c.len_utf8();
+        }
+        let window = &rest[..limit];
+        let late_enough = |at: &usize| *at >= limit / 2 && *at > 0;
+        let cut = window
+            .rfind("\n\n")
+            .filter(late_enough)
+            .or_else(|| window.rfind('\n').filter(late_enough))
+            .or_else(|| window.rfind(char::is_whitespace).filter(late_enough))
+            .unwrap_or(limit);
+        let (piece, tail) = rest.split_at(cut);
+        pieces.push(piece);
+        // The break itself is not repeated; indentation after it is kept.
+        rest = if tail.starts_with(['\n', '\r']) {
+            tail.trim_start_matches(['\n', '\r'])
+        } else if cut < limit {
+            let mut chars = tail.chars();
+            chars.next();
+            chars.as_str()
+        } else {
+            tail
+        };
+    }
+    pieces.push(rest);
+
+    let mut parts = Vec::new();
+    let mut in_code = false;
+    for piece in pieces {
+        let piece = piece.trim_end();
+        if piece.trim().is_empty() {
+            continue;
+        }
+        let mut part = String::new();
+        if mend_fences && in_code {
+            part.push_str(FENCE);
+            part.push('\n');
+        }
+        part.push_str(piece);
+        if piece.matches(FENCE).count() % 2 == 1 {
+            in_code = !in_code;
+        }
+        if mend_fences && in_code {
+            part.push('\n');
+            part.push_str(FENCE);
+        }
+        parts.push(part);
+    }
+    parts
+}
+
 /// A file or image pulled off a chat message, already downloaded to disk.
 #[derive(Debug, Clone)]
 pub struct Attachment {
@@ -223,5 +311,101 @@ mod tests {
         // A different user is unaffected.
         assert!(lim.allow(Platform::Telegram, "other"));
         assert!(lim.allow(Platform::Discord, "u"));
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::split_message;
+
+    fn units(s: &str) -> usize {
+        s.encode_utf16().count()
+    }
+
+    #[test]
+    fn short_and_blank_messages() {
+        assert_eq!(split_message("hello", 4096), vec!["hello"]);
+        assert!(split_message("", 4096).is_empty());
+        assert!(split_message(" \n\t ", 4096).is_empty());
+        let exact = "a".repeat(4096);
+        assert_eq!(split_message(&exact, 4096), vec![exact]);
+    }
+
+    #[test]
+    fn parts_fit_when_characters_take_two_units() {
+        // 3000 emoji: 3000 characters, 6000 units, 12000 bytes.
+        let text = "🦞".repeat(3000);
+        let parts = split_message(&text, 4096);
+        assert!(parts.len() >= 2);
+        for part in &parts {
+            assert!(units(part) <= 4096, "{} units", units(part));
+            assert!(part.chars().all(|c| c == '🦞'));
+        }
+        assert_eq!(parts.concat(), text);
+
+        // Mixed text of every width, at a size that forces many parts.
+        let text = "naïve 🦞 日本語 word ".repeat(400);
+        let parts = split_message(&text, 100);
+        for part in &parts {
+            assert!(units(part) <= 100 && !part.trim().is_empty());
+        }
+        let words = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            words(&parts.join(" ")),
+            words(&text),
+            "nothing lost, no word cut"
+        );
+    }
+
+    #[test]
+    fn parts_end_at_paragraphs_then_lines_then_words() {
+        let paragraph = "word ".repeat(30).trim_end().to_string();
+        let text = format!("{paragraph}\n\n{paragraph}\n\n{paragraph}");
+        let parts = split_message(&text, 400);
+        assert_eq!(
+            parts,
+            vec![format!("{paragraph}\n\n{paragraph}"), paragraph.clone()]
+        );
+
+        let lines = (0..40)
+            .map(|n| format!("    line {n} of the listing"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parts = split_message(&lines, 300);
+        assert!(parts.len() > 3);
+        for part in &parts {
+            assert!(units(part) <= 300);
+            // Whole lines, indentation kept.
+            assert!(
+                part.lines()
+                    .all(|l| l.starts_with("    line ") && l.ends_with("listing"))
+            );
+        }
+
+        // Nothing to break at: cut inside, every part full.
+        let parts = split_message(&"x".repeat(1000), 300);
+        assert_eq!(parts.concat().len(), 1000);
+        assert!(parts.iter().all(|p| units(p) <= 300));
+    }
+
+    #[test]
+    fn a_code_block_cut_in_two_is_closed_and_opened_again() {
+        let code = (0..60)
+            .map(|n| format!("let value_{n} = compute({n});"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let text = format!("Here is the code:\n```rust\n{code}\n```\nThat is all.");
+        let parts = split_message(&text, 500);
+        assert!(parts.len() > 2);
+        for part in &parts {
+            assert!(units(part) <= 500, "{}", units(part));
+            assert_eq!(part.matches("```").count() % 2, 0, "balanced: {part}");
+        }
+        assert!(parts[1].starts_with("```\n"));
+        assert!(parts.last().unwrap().ends_with("That is all."));
+        for n in 0..60 {
+            let line = format!("let value_{n} = compute({n});");
+            assert_eq!(parts.iter().filter(|p| p.contains(&line)).count(), 1);
+        }
     }
 }

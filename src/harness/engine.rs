@@ -88,14 +88,20 @@ impl std::error::Error for StalledStreamError {}
 /// loop stops at its cap with the model's last request still unanswered, and
 /// providers reject a history where a call has no matching tool message, which
 /// would break every later turn of the session.
-fn close_unanswered_tool_calls(messages: &mut Vec<Message>, max_tool_loops: usize) {
-    let Some(last) = messages.last() else { return };
+///
+/// Returns whether there were any: the turn then ended at the cap with the
+/// model still asking for tools, not because it had finished.
+fn close_unanswered_tool_calls(messages: &mut Vec<Message>, max_tool_loops: usize) -> bool {
+    let Some(last) = messages.last() else {
+        return false;
+    };
     if last.role != "assistant" {
-        return;
+        return false;
     }
     let Some(calls) = last.tool_calls.clone() else {
-        return;
+        return false;
     };
+    let any = !calls.is_empty();
     for call in calls {
         messages.push(Message {
             role: "tool".to_string(),
@@ -109,6 +115,7 @@ fn close_unanswered_tool_calls(messages: &mut Vec<Message>, max_tool_loops: usiz
             reasoning_content: None,
         });
     }
+    any
 }
 
 /// The model's reply was cut off by a dropped connection.
@@ -389,6 +396,7 @@ impl HarnessEngine {
     /// This handles: memory injection → skill triggering → model call → tool execution → response.
     pub async fn run_turn(&mut self, user_message: &str) -> Result<HarnessResponse> {
         self.state.turn_count += 1;
+        self.state.tool_rounds_last_turn = 0;
 
         // Build the conversation messages
         let mut messages = self.build_conversation_messages(user_message)?;
@@ -440,6 +448,7 @@ impl HarnessEngine {
 
             while loop_count < self.config.max_tool_loops {
                 loop_count += 1;
+                self.state.tool_rounds_last_turn = loop_count;
 
                 // Execute all tool calls in this response
                 let mut batch_results = Vec::new();
@@ -770,6 +779,7 @@ impl HarnessEngine {
         deadline: Option<tokio::time::Instant>,
     ) -> Result<HarnessResponse> {
         self.state.turn_count += 1;
+        self.state.tool_rounds_last_turn = 0;
         let _ = tx.send(HarnessEvent::Start);
 
         // Build the conversation messages
@@ -849,6 +859,7 @@ impl HarnessEngine {
 
             while loop_count < self.config.max_tool_loops {
                 loop_count += 1;
+                self.state.tool_rounds_last_turn = loop_count;
 
                 // Execute all tool calls in this response
                 let mut batch_results = Vec::new();
@@ -971,7 +982,13 @@ impl HarnessEngine {
                 current_tool_calls = follow_tool_calls;
             }
 
-            close_unanswered_tool_calls(&mut current_messages, self.config.max_tool_loops);
+            if close_unanswered_tool_calls(&mut current_messages, self.config.max_tool_loops) {
+                // Whatever the provider said (a stream that ends without a
+                // reason is read as "stop"), a turn cut off with tool calls
+                // waiting has not stopped: a caller that takes "stop" for
+                // "the task is done" would report success.
+                final_finish_reason = Some("tool_calls".to_string());
+            }
             messages = current_messages;
         } else {
             messages.push(Message {
@@ -1592,6 +1609,11 @@ impl HarnessEngine {
     }
 
     /// Get the current harness state.
+    /// Change how many tool rounds a turn may take, from the next turn on.
+    pub fn set_max_tool_loops(&mut self, limit: usize) {
+        self.config.max_tool_loops = limit;
+    }
+
     pub fn state(&self) -> &HarnessState {
         &self.state
     }
@@ -1629,7 +1651,7 @@ mod tests {
             tool_calls: Some(vec![call("one"), call("two")]),
             reasoning_content: None,
         }];
-        close_unanswered_tool_calls(&mut messages, 10);
+        assert!(close_unanswered_tool_calls(&mut messages, 10));
         // Every provider rejects a history where a tool call has no result.
         let answered: Vec<_> = messages[1..]
             .iter()
@@ -1642,7 +1664,7 @@ mod tests {
 
         // Nothing to close: the history is left alone.
         let before = messages.len();
-        close_unanswered_tool_calls(&mut messages, 10);
+        assert!(!close_unanswered_tool_calls(&mut messages, 10));
         assert_eq!(messages.len(), before);
     }
 

@@ -7,30 +7,30 @@
 class Openshield < Formula
   desc "The harness that learns. The agent that decides"
   homepage "https://github.com/Blackshield-Company/openshield"
-  version "1.1.1"
+  version "1.2.2"
   license "Apache-2.0"
 
   on_macos do
     on_arm do
-      url "https://github.com/Blackshield-Company/openshield/releases/download/v1.1.1/openshield-aarch64-apple-darwin.tar.gz"
-      sha256 "a616921188a9c81e4fc6a87bfb624f5ba78088b8588f78937ce050c798ac3e37"
+      url "https://github.com/Blackshield-Company/openshield/releases/download/v1.2.2/openshield-aarch64-apple-darwin.tar.gz"
+      sha256 "0afcca002bf838abcd512e16bd604a1389bb54a55bd029d98861c140d591e3cf"
     end
 
     on_intel do
-      url "https://github.com/Blackshield-Company/openshield/releases/download/v1.1.1/openshield-x86_64-apple-darwin.tar.gz"
-      sha256 "9f662590cef7c9004bcff3b9bf38d4f5ba5846052d56ce891731486de1c2318f"
+      url "https://github.com/Blackshield-Company/openshield/releases/download/v1.2.2/openshield-x86_64-apple-darwin.tar.gz"
+      sha256 "beecd3be2720a81224ef09fc4ac49d87e15a76676e253779fa4a8f8faec480e6"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/Blackshield-Company/openshield/releases/download/v1.1.1/openshield-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "eacbc335c6ce57fb3602e647b8d1637484dee4f6feaa610b94db11bf720bc879"
+      url "https://github.com/Blackshield-Company/openshield/releases/download/v1.2.2/openshield-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "85385845a178354b0226960049a8be6804e4e01463c11870e53f9a71fc3e9a63"
     end
 
     on_intel do
-      url "https://github.com/Blackshield-Company/openshield/releases/download/v1.1.1/openshield-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "a278128aaff5540d0d49dd6669a3fe9b417acc28ab48b54664c0f401d698e691"
+      url "https://github.com/Blackshield-Company/openshield/releases/download/v1.2.2/openshield-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "790b3907939b93033ee3e23836e1410034b28784a8fb06a5e5376df2ef6ee858"
     end
   end
 

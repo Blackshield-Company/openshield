@@ -8,7 +8,8 @@
 //!   --autonomous    Full autonomy mode: no approvals, auto-commits, auto-tests
 //!   --json          Output NDJSON for structured consumption
 //!   --timeout       Max seconds to run (default: 300)
-//!   --max-turns     Max agent turns (default: 50)
+//!   --max-turns     Max model requests for the whole run, tool rounds
+//!                   included (default: 50)
 //!   --model         Override model for this run
 //!   --output        Write output to file instead of stdout
 
@@ -90,6 +91,40 @@ type EngineOutcome = (
     u64,
     u64,
 );
+
+/// The run's allowance of model requests: `--max-turns`.
+///
+/// A turn is one request to the model plus one more for every round of
+/// tool calls it makes. The limit once applied to the turns and again to
+/// the tool rounds inside each turn, so `--max-turns 50` allowed 50 turns
+/// of 50 rounds: 2,500 requests where 50 were asked for. Both now draw on
+/// the one allowance.
+struct TurnBudget {
+    limit: usize,
+    used: usize,
+}
+
+impl TurnBudget {
+    fn new(limit: usize) -> Self {
+        Self { limit, used: 0 }
+    }
+
+    /// Whether another turn may start.
+    fn has_room(&self) -> bool {
+        self.used < self.limit
+    }
+
+    /// Tool rounds the next turn may take: what is left after the turn's
+    /// own first request.
+    fn tool_rounds_for_next_turn(&self) -> usize {
+        self.limit.saturating_sub(self.used + 1)
+    }
+
+    /// Count a finished turn that took `tool_rounds` tool rounds.
+    fn charge(&mut self, tool_rounds: usize) {
+        self.used = self.used.saturating_add(1 + tool_rounds);
+    }
+}
 
 /// Headless execution configuration.
 #[derive(Debug, Clone)]
@@ -271,8 +306,9 @@ async fn run_headless_inner(
             let mut fatal_error: Option<String> = None;
             let now = || chrono::Utc::now().to_rfc3339();
             let mut completed = false;
+            let mut budget = TurnBudget::new(config_blocking.max_turns);
 
-            while turn < config_blocking.max_turns {
+            while budget.has_room() {
                 if start.elapsed() > Duration::from_secs(config_blocking.timeout_secs) {
                     let msg = format!("Timeout after {} seconds", config_blocking.timeout_secs);
                     emit(
@@ -290,6 +326,7 @@ async fn run_headless_inner(
                 }
 
                 turn += 1;
+                engine.set_max_tool_loops(budget.tool_rounds_for_next_turn());
                 let (h_tx, mut h_rx) = mpsc::unbounded_channel();
 
                 let remaining = Duration::from_secs(config_blocking.timeout_secs)
@@ -319,6 +356,7 @@ async fn run_headless_inner(
                 if turn_timed_out {
                     h_rx.close();
                 }
+                budget.charge(engine.state().tool_rounds_last_turn);
                 let mut turn_content = String::new();
                 while let Some(event) = h_rx.recv().await {
                     match event {
@@ -459,7 +497,7 @@ async fn run_headless_inner(
             // script or CI job reading the exit status must be able to tell.
             if !completed && fatal_error.is_none() {
                 fatal_error = Some(format!(
-                    "stopped at the limit of {} turn(s) before the task was finished",
+                    "stopped at the limit of {} model request(s) (--max-turns) before the task was finished",
                     config_blocking.max_turns
                 ));
             }
@@ -838,6 +876,44 @@ mod tests {
         assert!(!config.json);
         assert_eq!(config.timeout_secs, 300);
         assert_eq!(config.max_turns, 50);
+    }
+
+    #[test]
+    fn the_turn_limit_is_one_allowance_for_turns_and_tool_rounds() {
+        // A model that uses every tool round it is given, every turn.
+        let mut budget = TurnBudget::new(50);
+        let (mut requests, mut turns) = (0, 0);
+        while budget.has_room() {
+            let rounds = budget.tool_rounds_for_next_turn();
+            requests += 1 + rounds;
+            turns += 1;
+            budget.charge(rounds);
+        }
+        assert_eq!((requests, turns), (50, 1), "not 50 x 50");
+
+        // Three tool rounds a turn: four requests each, never past the limit.
+        let mut budget = TurnBudget::new(10);
+        let mut requests = 0;
+        while budget.has_room() {
+            let rounds = budget.tool_rounds_for_next_turn().min(3);
+            requests += 1 + rounds;
+            budget.charge(rounds);
+        }
+        assert_eq!(requests, 10);
+
+        // Turns without tools: one request each, as many as the limit.
+        let mut budget = TurnBudget::new(3);
+        let mut turns = 0;
+        while budget.has_room() {
+            assert_eq!(budget.tool_rounds_for_next_turn(), 2 - turns);
+            budget.charge(0);
+            turns += 1;
+        }
+        assert_eq!(turns, 3);
+
+        let none = TurnBudget::new(0);
+        assert!(!none.has_room());
+        assert_eq!(none.tool_rounds_for_next_turn(), 0);
     }
 
     #[test]

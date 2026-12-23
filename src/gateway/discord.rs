@@ -160,7 +160,7 @@ impl ChannelAdapter for DiscordAdapter {
             .and_then(|s| s.parse::<u64>().ok())
             .map(ChannelId::new)
             .context("invalid discord channel id")?;
-        for chunk in split_chunks(&msg.text, self.max_message_length) {
+        for chunk in super::adapter::split_message(&msg.text, self.max_message_length) {
             channel_id
                 .say(&http, &chunk)
                 .await
@@ -278,17 +278,6 @@ fn format_approval(req: &ApprovalView) -> String {
     )
 }
 
-fn split_chunks(text: &str, max_len: usize) -> Vec<String> {
-    if text.len() <= max_len {
-        return vec![text.to_string()];
-    }
-    text.chars()
-        .collect::<Vec<_>>()
-        .chunks(max_len)
-        .map(|c| c.iter().collect())
-        .collect()
-}
-
 struct Handler {
     event_tx: mpsc::Sender<Inbound>,
     adapter: DiscordAdapter,
@@ -347,12 +336,9 @@ impl EventHandler for Handler {
             InboundKind::Message { text }
         };
 
-        let dest = Destination::chat(channel_id.to_string()).with_ids(
-            if in_thread {
-                Some(channel_id.to_string())
-            } else {
-                None
-            },
+        let dest = session_dest(
+            channel_id,
+            in_thread.then_some(channel_id),
             Some(msg.id.get().to_string()),
         );
 
@@ -449,12 +435,14 @@ async fn handle_slash(
     // Same channel rule as messages: slash commands in guild channels that
     // are not allowed (or threads outside them) are refused before a thread
     // is opened or anything is queued.
+    let mut in_thread = false;
     if !is_dm {
         let thread_parent = if adapter.allowed_channels.contains(&parent_id) {
             None
         } else {
             DiscordAdapter::thread_parent(ctx, command.channel_id).await
         };
+        in_thread = thread_parent.is_some();
         if !adapter.channel_allowed(parent_id, false, thread_parent) {
             let _ = command
                 .create_followup(
@@ -494,9 +482,15 @@ async fn handle_slash(
     }
 
     // /shield in a guild channel opens a thread that becomes the session.
-    let (chat_id, thread_id) = if name == "shield" && !is_dm && adapter.thread_per_session {
+    // Used inside a session thread, a command is about that thread: it
+    // must reach the session the thread's messages use (`/new` and
+    // `/status` once looked at another one), and `/shield` there continues
+    // the thread instead of trying to open a thread inside a thread.
+    let dest = if in_thread {
+        session_dest(parent_id, Some(parent_id), None)
+    } else if name == "shield" && !is_dm && adapter.thread_per_session {
         match open_session_thread(ctx, command).await {
-            Ok(tid) => (parent_id.to_string(), Some(tid)),
+            Ok(thread) => session_dest(parent_id, Some(thread), None),
             Err(e) => {
                 let _ = command
                     .create_followup(
@@ -509,7 +503,7 @@ async fn handle_slash(
             }
         }
     } else {
-        (parent_id.to_string(), None)
+        session_dest(parent_id, None, None)
     };
 
     let kind = match name {
@@ -543,7 +537,7 @@ async fn handle_slash(
         kind,
         user_id: command.user.id.get().to_string(),
         username: command.user.name.clone(),
-        dest: Destination::chat(chat_id).with_ids(thread_id, None),
+        dest,
         attachments: vec![],
         raw_message_id: None,
         is_dm,
@@ -560,17 +554,35 @@ async fn handle_slash(
         .await;
 }
 
-async fn open_session_thread(
-    ctx: &SerenityContext,
-    command: &CommandInteraction,
-) -> Result<String> {
+/// Where a conversation lives, the same for everything said in it.
+///
+/// The session is looked up by chat and thread id. A thread is a channel of
+/// its own on Discord, and a message typed in one arrives with the thread
+/// as its channel. So a thread is always named by its own id in both
+/// places: the `/shield` command that opened a thread once named it by the
+/// parent channel, and the first message typed in the thread started a
+/// second session that knew nothing of the first turn.
+fn session_dest(
+    channel_id: u64,
+    thread_id: Option<u64>,
+    message_id: Option<String>,
+) -> Destination {
+    match thread_id {
+        Some(thread) => {
+            Destination::chat(thread.to_string()).with_ids(Some(thread.to_string()), message_id)
+        }
+        None => Destination::chat(channel_id.to_string()).with_ids(None, message_id),
+    }
+}
+
+async fn open_session_thread(ctx: &SerenityContext, command: &CommandInteraction) -> Result<u64> {
     let name = format!(
         "openshield-{}",
         command.user.name.chars().take(16).collect::<String>()
     );
     let builder = CreateThread::new(name).kind(ChannelType::PrivateThread);
     match command.channel_id.create_thread(&ctx.http, builder).await {
-        Ok(thread) => Ok(thread.id.get().to_string()),
+        Ok(thread) => Ok(thread.id.get()),
         Err(_) => {
             let public = CreateThread::new("openshield").kind(ChannelType::PublicThread);
             let thread = command
@@ -578,7 +590,7 @@ async fn open_session_thread(
                 .create_thread(&ctx.http, public)
                 .await
                 .context("creating public session thread")?;
-            Ok(thread.id.get().to_string())
+            Ok(thread.id.get())
         }
     }
 }
@@ -672,6 +684,32 @@ mod tests {
         let mut config = Config::default();
         config.gateway.discord.allowed_channels = allowed;
         DiscordAdapter::new(config)
+    }
+
+    #[test]
+    fn a_thread_has_one_session_however_it_is_reached() {
+        use crate::gateway::session_map::ChannelKey;
+        let key = |dest: &Destination| {
+            ChannelKey::new("discord", dest.chat_id.clone(), dest.thread_id.as_deref())
+        };
+        let (parent, thread) = (100u64, 200u64);
+        // `/shield` in the parent channel, which opened the thread.
+        let opened = session_dest(parent, Some(thread), None);
+        // A message typed in the thread: the thread is its channel.
+        let typed = session_dest(thread, Some(thread), Some("9".to_string()));
+        // `/new` or `/status` used inside the thread.
+        let command = session_dest(thread, Some(thread), None);
+        assert_eq!(key(&opened), key(&typed));
+        assert_eq!(key(&opened), key(&command));
+        assert_eq!(typed.message_id.as_deref(), Some("9"));
+        // Replies go to the thread.
+        assert_eq!(opened.thread_id.as_deref(), Some("200"));
+
+        // A channel or DM without a thread is keyed by itself, apart from
+        // any thread under it.
+        let channel = session_dest(parent, None, None);
+        assert_eq!(key(&channel), ChannelKey::new("discord", "100", None));
+        assert_ne!(key(&channel), key(&opened));
     }
 
     #[test]

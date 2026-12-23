@@ -315,6 +315,9 @@ struct SwarmLoop {
     revisions: HashMap<AgentId, usize>,
     /// What a reviewer was doing before it was asked to review.
     before_review: HashMap<AgentId, AgentStatus>,
+    /// Reviews each agent has in flight. One agent often reviews several
+    /// pieces of work at once; it is "reviewing" until the last one ends.
+    reviews_in_flight: HashMap<AgentId, usize>,
 }
 
 impl SwarmLoop {
@@ -370,6 +373,7 @@ impl SwarmLoop {
             }),
         };
         self.outstanding += 1;
+        *self.reviews_in_flight.entry(reviewer.clone()).or_default() += 1;
         let job = tokio::spawn(async move {
             let mut report = report;
             match runner.review_work(&target, &task, &content).await {
@@ -614,7 +618,11 @@ impl SwarmLoop {
                     "Review completed by {} for {}: approved={}",
                     reviewer, target_agent, approval
                 );
-                self.restore_after_review(&reviewer).await;
+                // A review of ours is put back when its job reports done;
+                // one a host reported has no job.
+                if !self.reviews_in_flight.contains_key(&reviewer) {
+                    self.restore_after_review(&reviewer).await;
+                }
                 if let Some(agent) = self.agents.write().await.get_mut(&reviewer) {
                     agent.last_activity = Some(format!(
                         "Reviewed {}: {}",
@@ -673,7 +681,16 @@ impl SwarmLoop {
         else {
             return;
         };
-        self.before_review.remove(&reviewer);
+        let left = self
+            .reviews_in_flight
+            .get(&reviewer)
+            .map_or(0, |count| count.saturating_sub(1));
+        if left == 0 {
+            self.reviews_in_flight.remove(&reviewer);
+            self.restore_after_review(&reviewer).await;
+        } else {
+            self.reviews_in_flight.insert(reviewer.clone(), left);
+        }
         if !failed {
             return;
         }
@@ -920,6 +937,7 @@ impl SwarmEngine {
             outstanding: 0,
             revisions: HashMap::new(),
             before_review: HashMap::new(),
+            reviews_in_flight: HashMap::new(),
         };
 
         let seed = self.seed_prompt.read().await.clone();

@@ -2,22 +2,22 @@
 
 Drafts only. Nothing in this directory has been published.
 
-- Version: 1.1.1
+- Version: 1.2.2
 - License: Apache-2.0
 - Repository: https://github.com/Blackshield-Company/openshield
 - Maintainer: synthalorian <212206047+synthalorian@users.noreply.github.com>
 - Release asset: `openshield-<target>.tar.gz` extracts to `openshield-<target>/` containing `openshield`, `LICENSE`, `README.md`, and `CHANGELOG.md`
-- Tag archive: https://github.com/Blackshield-Company/openshield/archive/refs/tags/v1.1.1.tar.gz
+- Tag archive: https://github.com/Blackshield-Company/openshield/archive/refs/tags/v1.2.2.tar.gz
 
 ## What each draft is
 
 | Path | What it is |
 | --- | --- |
 | `aur/openshield-bin/` | AUR binary package. Installs from `$srcdir/openshield-$CARCH-unknown-linux-gnu/` (`CARCH` `x86_64`/`aarch64` maps to that Rust triple) to `/usr/bin/openshield`, plus `LICENSE` and `README.md` from the tarball. `provides`/`conflicts` `openshield`. `depends=(gcc-libs glibc)`. Per-arch `source_*` and `sha256sums_*` only. |
-| `aur/openshield/` | AUR source package. Builds the v1.1.1 tag archive with cargo. No extra `--features` (gateways are default in 1.1.1). Installs the binary, `LICENSE`, and `README.md`. Conflicts with `openshield-bin`. `options=(!lto)` because the crate already sets release LTO and makepkg LTO breaks the bundled sqlite build. |
+| `aur/openshield/` | AUR source package. Builds the v1.2.2 tag archive with cargo. No extra `--features` (gateways are default in 1.2.2). Installs the binary, `LICENSE`, and `README.md`. Conflicts with `openshield-bin`. `options=(!lto)` because the crate already sets release LTO and makepkg LTO breaks the bundled sqlite build. |
 | `homebrew/openshield.rb` | Formula for the `Blackshield-Company/homebrew-tap` tap (`brew tap Blackshield-Company/tap`). Prebuilt release tarballs for macOS arm/intel and Linux arm/intel. `bin.install "openshield"` is enough: brew strips the single top-level dir. `prefix.install` also ships `LICENSE` and `README.md`. |
 
-The tag archive unpacks to `openshield-1.1.1` (GitHub strips a leading `v`). The source `PKGBUILD` `cd`s there. The release tarball is different: it unpacks to `openshield-<target>/`.
+The tag archive unpacks to `openshield-1.2.2` (GitHub strips a leading `v`). The source `PKGBUILD` `cd`s there. The release tarball is different: it unpacks to `openshield-<target>/`.
 
 ## crates.io exclude
 
@@ -67,9 +67,13 @@ Confirm the dry-run file list includes `assets/sprites/blackshield-mercenary.ans
 ## Bump
 
 1. Set `pkgver` in both `PKGBUILD`s, `version` in `openshield.rb`, and the expanded versions in both `.SRCINFO` files.
-2. Replace every release-tarball sha256 and the tag-archive sha256. Homebrew URLs are pinned to `v1.1.1`; update those too (the `PKGBUILD` release URLs follow `pkgver`).
+2. Replace every release-tarball sha256 and the tag-archive sha256. Homebrew URLs are pinned to `v1.2.2`; update those too (the `PKGBUILD` release URLs follow `pkgver`).
 3. In each AUR directory, run `updpkgsums` to refresh sums. Then `makepkg --printsrcinfo > .SRCINFO`.
 4. Re-run the validate commands above.
+
+These files follow the last release, not `Cargo.toml`: the checksums are of published files, so they can only be brought to a version once its release exists. They were at 1.1.1 through three later releases; check them as part of each release.
+
+After 1.2.2 the gateways (Discord, Telegram) are no longer in the default features, and the release workflow builds with `--features gateways`. From the next version on, the source `PKGBUILD` needs `cargo build --frozen --release --features gateways` to build what the release tarballs contain.
 
 ## Publishing requires synth's approval: AUR account push, tap repo creation, crates.io publish
 
