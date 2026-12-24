@@ -54,11 +54,18 @@ pub fn draw_unified_feed(
     all_lines.push(format_info_line("Branch", "main", inner_width as usize));
 
     // Separator
-    all_lines.push(format!(
-        "{}─{}",
-        ansi_fg(current_theme().border),
-        ansi_reset()
-    ));
+    if current_theme().is_neon() {
+        all_lines.push(crate::tui::theme::rule(
+            inner_width as usize,
+            current_theme().border,
+        ));
+    } else {
+        all_lines.push(format!(
+            "{}─{}",
+            ansi_fg(current_theme().border),
+            ansi_reset()
+        ));
+    }
 
     // ── Messages ────────────────────────────────────────────────────────────
     for (idx, msg) in app.messages.iter().enumerate() {
@@ -151,12 +158,7 @@ fn format_message(msg: &ChatMessage, width: usize, is_selected: bool) -> Vec<Str
     let mut lines = Vec::new();
 
     let theme = current_theme();
-    let (role_icon, role_color, role_name) = match msg.role.as_str() {
-        "user" => ("👤", theme.accent_secondary, "You"), // war-gold
-        "assistant" => ("🛡", theme.accent, "OpenShield"), // blood
-        "system" => ("📋", theme.muted, "System"),       // ash
-        _ => ("❓", theme.fg, "Unknown"),                // bone
-    };
+    let (role_icon, role_color, role_name) = crate::tui::theme::role_style(&msg.role);
 
     // Role header with icon and name
     let header = if is_selected {
@@ -223,10 +225,15 @@ fn format_message(msg: &ChatMessage, width: usize, is_selected: bool) -> Vec<Str
             theme.fg,
         ));
     } else {
+        let body = if msg.role == "system" {
+            crate::tui::theme::system_body_color(&content).unwrap_or(theme.fg)
+        } else {
+            theme.fg
+        };
         for content_line in content.lines() {
             let wrapped = wrap_line(content_line, width.saturating_sub(2));
             for w in wrapped {
-                lines.push(format!("{}{}{}", ansi_fg(theme.fg), w, ansi_reset()));
+                lines.push(format!("{}{}{}", ansi_fg(body), w, ansi_reset()));
             }
         }
     }
@@ -257,12 +264,23 @@ fn format_streaming_content(content: &str, width: usize) -> Vec<String> {
     let content = content.as_ref();
     let mut lines = Vec::new();
     let theme = current_theme();
-    let header = format!(
-        "{}🛡 Shield {}(streaming…){}",
-        ansi_fg(theme.highlight),
-        ansi_fg(theme.muted),
-        ansi_reset()
-    );
+    let (mark, mark_color, _) = crate::tui::theme::role_style("assistant");
+    let header = if theme.is_neon() {
+        format!(
+            "{}{} OpenShield {}(streaming…){}",
+            ansi_fg(mark_color),
+            mark,
+            ansi_fg(theme.muted),
+            ansi_reset()
+        )
+    } else {
+        format!(
+            "{}🛡 Shield {}(streaming…){}",
+            ansi_fg(theme.highlight),
+            ansi_fg(theme.muted),
+            ansi_reset()
+        )
+    };
     lines.push(header);
 
     // Live code-writing display for streamed assistant output: re-render the
@@ -299,7 +317,7 @@ fn format_reasoning_content(content: &str, width: usize) -> Vec<String> {
 
 fn format_info_line(label: &str, value: &str, width: usize) -> String {
     let theme = current_theme();
-    let label_color = ansi_fg(theme.muted);
+    let label_color = ansi_fg(crate::tui::theme::info_label_color());
     let value_color = ansi_fg(theme.fg);
     let reset = ansi_reset();
     let label_w = 10usize;
@@ -400,17 +418,26 @@ pub fn draw_input_bar(
     let muted = current_theme().muted;
 
     // Separator line
-    let sep = format!("{}─{}", ansi_fg(muted), ansi_reset());
-    let sep_full = format!(
-        "{}{}{}",
-        sep,
-        "─".repeat(width.saturating_sub(2) as usize),
-        sep
-    );
+    let sep_full = if current_theme().is_neon() {
+        crate::tui::theme::rule(width as usize, muted)
+    } else {
+        let sep = format!("{}─{}", ansi_fg(muted), ansi_reset());
+        format!(
+            "{}{}{}",
+            sep,
+            "─".repeat(width.saturating_sub(2) as usize),
+            sep
+        )
+    };
     queue!(out, MoveTo(x, y), Print(&sep_full), ResetColor)?;
 
     // Input prompt line(s)
-    let prompt = format!("{}>{} ", ansi_fg(gold), ansi_reset());
+    let prompt_fg = if current_theme().is_neon() {
+        current_theme().accent
+    } else {
+        gold
+    };
+    let prompt = format!("{}>{} ", ansi_fg(prompt_fg), ansi_reset());
     let prompt_width = 2; // "> "
     let available_width = width.saturating_sub(prompt_width + 2) as usize; // +2 for margins
 

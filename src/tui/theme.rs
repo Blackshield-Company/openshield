@@ -28,13 +28,14 @@ pub struct Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Self::blackshield()
+        Self::neon()
     }
 }
 
 impl Theme {
     pub fn by_name(name: &str) -> Option<Self> {
         match name {
+            "neon" => Some(Self::neon()),
             "blackshield" | "default" => Some(Self::blackshield()),
             "steel_blue" => Some(Self::steel_blue()),
             "high_contrast" => Some(Self::high_contrast()),
@@ -43,7 +44,7 @@ impl Theme {
     }
 
     pub fn names() -> Vec<&'static str> {
-        vec!["blackshield", "steel_blue", "high_contrast"]
+        vec!["neon", "blackshield", "steel_blue", "high_contrast"]
     }
 
     pub fn name(&self) -> &'static str {
@@ -52,6 +53,48 @@ impl Theme {
 
     pub fn border_unfocused(&self) -> Color {
         self.border
+    }
+
+    /// True for the neon theme that matches the splash.
+    pub fn is_neon(&self) -> bool {
+        self.name == "neon"
+    }
+
+    /// Neon palette, taken from the splash (`splash_art`).
+    pub const fn neon() -> Self {
+        Self {
+            name: "neon",
+            bg: rgb(neon::NIGHT),
+            fg: rgb(neon::LAVENDER),
+            accent: rgb(neon::CYAN),
+            accent_secondary: rgb(neon::PINK),
+            accent_tertiary: rgb(neon::ICE),
+            muted: rgb(neon::DUSK),
+            border: Color::Rgb {
+                r: 74,
+                g: 48,
+                b: 120,
+            }, // dim violet rule
+            border_focused: rgb(neon::VIOLET),
+            error: Color::Rgb {
+                r: 255,
+                g: 92,
+                b: 122,
+            }, // hot red, kept for errors and danger only
+            success: Color::Rgb {
+                r: 124,
+                g: 242,
+                b: 154,
+            }, // mint, for added diff lines
+            warning: rgb(neon::SUN),
+            selection: Color::Rgb {
+                r: 59,
+                g: 27,
+                b: 105,
+            }, // deep violet
+            highlight: rgb(neon::PINK),
+            shield: rgb(neon::CYAN),
+        }
     }
 
     /// Black Steel palette (docs/brand/tokens.css).
@@ -228,8 +271,121 @@ impl Theme {
     }
 }
 
-// Global theme instance (set at startup). Blackshield is the default.
-static mut CURRENT_THEME: Theme = Theme::blackshield();
+/// The splash's neon palette, shared so the chat screen and the splash
+/// always use the same colors.
+pub mod neon {
+    pub type Rgb = (u8, u8, u8);
+    pub const NIGHT: Rgb = (0x1A, 0x0B, 0x2E);
+    pub const PINK: Rgb = (255, 43, 214);
+    pub const ROSE: Rgb = (255, 126, 219);
+    pub const VIOLET: Rgb = (168, 85, 247);
+    pub const CYAN: Rgb = (0, 240, 255);
+    pub const ICE: Rgb = (190, 250, 255);
+    pub const LAVENDER: Rgb = (233, 221, 255);
+    pub const DUSK: Rgb = (150, 122, 200);
+    pub const SUN: Rgb = (255, 225, 77);
+}
+
+const fn rgb(c: (u8, u8, u8)) -> Color {
+    Color::Rgb {
+        r: c.0,
+        g: c.1,
+        b: c.2,
+    }
+}
+
+fn mix(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let t = t.clamp(0.0, 1.0);
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    (m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
+}
+
+/// Color at `t` (0 to 1) along the cyan, violet, pink neon gradient.
+pub fn neon_gradient(t: f32) -> Color {
+    let stops = [neon::CYAN, neon::VIOLET, neon::PINK];
+    let at = t.clamp(0.0, 1.0) * 2.0;
+    let i = (at as usize).min(1);
+    rgb(mix(stops[i], stops[i + 1], at - i as f32))
+}
+
+/// A horizontal rule `width` cells wide. The neon theme paints it with the
+/// cyan, violet, pink gradient; other themes use `plain`.
+pub fn rule(width: usize, plain: Color) -> String {
+    if !current_theme().is_neon() {
+        return format!("{}{}{}", ansi_fg(plain), "─".repeat(width), ansi_reset());
+    }
+    let mut out = String::new();
+    let last = width.saturating_sub(1).max(1) as f32;
+    for i in 0..width {
+        out.push_str(&ansi_fg(neon_gradient(i as f32 / last)));
+        out.push('─');
+    }
+    out.push_str(ansi_reset());
+    out
+}
+
+/// Label and value colors of an info row: violet labels and light values in
+/// the neon theme, muted labels and body text otherwise.
+pub fn info_label_color() -> Color {
+    let t = current_theme();
+    if t.is_neon() {
+        rgb(neon::VIOLET)
+    } else {
+        t.muted
+    }
+}
+
+/// Mark and color for a message role.
+pub fn role_style(role: &str) -> (&'static str, Color, &'static str) {
+    let t = current_theme();
+    if t.is_neon() {
+        return match role {
+            "user" => ("›", rgb(neon::PINK), "You"),
+            "assistant" => (">_", rgb(neon::CYAN), "OpenShield"),
+            "system" => ("::", rgb(neon::VIOLET), "System"),
+            _ => ("??", t.fg, "Unknown"),
+        };
+    }
+    match role {
+        "user" => ("👤", t.accent_secondary, "You"),
+        "assistant" => ("🛡", t.accent, "OpenShield"),
+        "system" => ("📋", t.muted, "System"),
+        _ => ("❓", t.fg, "Unknown"),
+    }
+}
+
+/// Body color for a system message in the neon theme: errors and blocked
+/// actions in red, warnings and approval requests in yellow. Returns None
+/// to keep the normal body color.
+pub fn system_body_color(content: &str) -> Option<Color> {
+    let t = current_theme();
+    if !t.is_neon() {
+        return None;
+    }
+    let start = content.trim_start();
+    if start.contains("Approval required") || start.contains("requires approval") {
+        Some(t.warning)
+    } else if start.starts_with('❌')
+        || start.starts_with('🚫')
+        || start.starts_with("Tool execution failed")
+        || start.starts_with("Error:")
+        || start.starts_with("[API error")
+        || start.starts_with("Harness error")
+        || start.contains("API error")
+    {
+        Some(t.error)
+    } else if start.starts_with('⚠')
+        || start.starts_with("🔒 Tool")
+        || start.contains("requires approval")
+    {
+        Some(t.warning)
+    } else {
+        None
+    }
+}
+
+// Global theme instance (set at startup). Neon is the default.
+static mut CURRENT_THEME: Theme = Theme::neon();
 
 pub fn set_theme(theme: Theme) {
     unsafe {
@@ -393,4 +549,79 @@ pub fn system_msg_color(text: &str) -> String {
 /// Set background color for a region (using ANSI bg + fg reset after).
 pub fn bg_colored(text: &str, bg: Color, fg: Color) -> String {
     format!("{}{}{}{}", ansi_bg(bg), ansi_fg(fg), text, ansi_reset())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The current theme is global, so tests that switch it run one at a time.
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn neon_is_listed_and_selectable() {
+        assert_eq!(Theme::names().first(), Some(&"neon"));
+        assert!(Theme::by_name("neon").unwrap().is_neon());
+        assert!(!Theme::by_name("blackshield").unwrap().is_neon());
+        assert!(!Theme::by_name("default").unwrap().is_neon());
+        assert!(Theme::default().is_neon());
+        for name in Theme::names() {
+            assert!(Theme::by_name(name).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn neon_palette_matches_the_splash() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let t = Theme::neon();
+        assert_eq!(t.bg, rgb(neon::NIGHT));
+        assert_eq!(t.fg, rgb(neon::LAVENDER));
+        assert_eq!(t.accent, rgb(neon::CYAN));
+        assert_eq!(info_label_probe(), rgb(neon::VIOLET));
+    }
+
+    fn info_label_probe() -> Color {
+        info_label_color()
+    }
+
+    #[test]
+    fn role_marks_differ_by_theme_and_keep_their_width() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_theme(Theme::neon());
+        let (a, ca, _) = role_style("assistant");
+        let (u, cu, _) = role_style("user");
+        let (s, cs, _) = role_style("system");
+        assert_eq!((a, u, s), (">_", "›", "::"));
+        assert!(ca != cu && cu != cs && ca != cs);
+        set_theme(Theme::blackshield());
+        assert_eq!(role_style("assistant").0, "🛡");
+        assert_eq!(role_style("user").0, "👤");
+        assert_eq!(role_style("system").0, "📋");
+        set_theme(Theme::neon());
+    }
+
+    #[test]
+    fn gradient_runs_from_cyan_through_violet_to_pink() {
+        assert_eq!(neon_gradient(0.0), rgb(neon::CYAN));
+        assert_eq!(neon_gradient(0.5), rgb(neon::VIOLET));
+        assert_eq!(neon_gradient(1.0), rgb(neon::PINK));
+    }
+
+    #[test]
+    fn system_colors_only_apply_in_neon() {
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_theme(Theme::neon());
+        assert_eq!(
+            system_body_color("Harness error: API error 500"),
+            Some(Theme::neon().error)
+        );
+        assert_eq!(
+            system_body_color("Tool execution failed: Approval required: sudo"),
+            Some(Theme::neon().warning)
+        );
+        assert_eq!(system_body_color("Shields up."), None);
+        set_theme(Theme::blackshield());
+        assert_eq!(system_body_color("❌ failed"), None);
+        set_theme(Theme::neon());
+    }
 }
