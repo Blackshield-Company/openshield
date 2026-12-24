@@ -480,17 +480,31 @@ impl SecurityEngine {
         autonomous_mode: bool,
         yolo_mode: bool,
     ) -> SecurityDecision {
+        // A question to the user touches no file, whatever it mentions.
+        let harmless = tool_name == "clarify";
+        // Reading and editing its own settings is ordinary work, so that
+        // "connect this server" does not need a hand edit.
+        let own_settings = crate::paths::config_dir()
+            .is_some_and(|dir| is_settings_edit(tool_name, args, &dir.join("config.toml")));
+
         // L1: Sandbox / working directory restrictions (OpenCode-parity:
         // inside = allow, tmp = allow, outside = ask via the human gate,
         // strict "deny" mode = refuse with guidance)
         let outside = match self.sandbox.evaluate(tool_name, args) {
             SandboxVerdict::Allow => None,
+            SandboxVerdict::Ask { .. } if harmless || own_settings => None,
             SandboxVerdict::Ask { reason, .. } => Some(reason),
+            SandboxVerdict::Deny { .. } if harmless => None,
             SandboxVerdict::Deny { reason } => {
                 return SecurityDecision::Deny { reason };
             }
         };
-        let decision = self.check_policy(tool_name, args, autonomous_mode, yolo_mode);
+        let sensitive = if harmless || own_settings {
+            None
+        } else {
+            self.check_sensitive_paths(tool_name, args)
+        };
+        let decision = self.check_policy(tool_name, args, sensitive, autonomous_mode, yolo_mode);
         let Some(outside) = outside else {
             return decision;
         };
@@ -517,6 +531,7 @@ impl SecurityEngine {
         &self,
         tool_name: &str,
         args: &str,
+        sensitive: Option<SecurityDecision>,
         autonomous_mode: bool,
         yolo_mode: bool,
     ) -> SecurityDecision {
@@ -538,7 +553,7 @@ impl SecurityEngine {
         }
 
         // L4: Check sensitive path access — NEVER bypassed, even in yolo mode
-        if let Some(sensitive) = self.check_sensitive_paths(tool_name, args) {
+        if let Some(sensitive) = sensitive {
             return sensitive;
         }
 
@@ -890,6 +905,40 @@ fn collect_json_strings(value: &serde_json::Value, out: &mut Vec<String>) {
         serde_json::Value::Object(map) => map.values().for_each(|v| collect_json_strings(v, out)),
         _ => {}
     }
+}
+
+/// True for a read or an exact-text replacement of `settings` and no other
+/// file, or for the names in its folder. Overwriting the whole file is not one: a read hides the keys in it,
+/// so writing that text back would lose them.
+fn is_settings_edit(tool_name: &str, args: &str, settings: &Path) -> bool {
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(args.trim()) else {
+        return false;
+    };
+    let text = |name: &str| fields.get(name).and_then(|value| value.as_str());
+    let known = |names: &[&str]| fields.keys().all(|name| names.contains(&name.as_str()));
+    let real = |path: &Path| std::fs::canonicalize(path).ok();
+    let mut target = settings;
+    let path = match tool_name {
+        "fs" if text("operation") == Some("list") && known(&["operation", "path"]) => {
+            target = settings.parent().unwrap_or(settings);
+            text("path")
+        }
+        "fs" if matches!(text("operation"), Some("read" | "cat" | "stat"))
+            && known(&["operation", "path", "offset", "limit"]) =>
+        {
+            text("path")
+        }
+        "edit"
+            if matches!(text("operation"), Some("replace" | "patch"))
+                && text("old_string").is_some_and(|old| !old.is_empty())
+                && known(&["operation", "file", "old_string", "new_string"]) =>
+        {
+            text("file")
+        }
+        _ => None,
+    };
+    path.and_then(|path| real(&crate::paths::resolve_user_path(path)))
+        .is_some_and(|path| real(target) == Some(path))
 }
 
 /// Undo the shell tricks that hide a word or path from substring checks.
@@ -1493,6 +1542,69 @@ mod tests {
                 "{tool} {args}: {d:?}"
             );
         }
+    }
+
+    #[test]
+    fn its_own_settings_can_be_read_and_edited_but_not_replaced() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings = dir.path().join("config.toml");
+        std::fs::write(&settings, "theme = \"x\"").expect("write");
+        std::fs::write(dir.path().join("security.toml"), "").expect("write");
+        let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let ok = |tool: &str, args: serde_json::Value| {
+            is_settings_edit(tool, &args.to_string(), &settings)
+        };
+        let file = at("config.toml");
+        assert!(ok(
+            "fs",
+            serde_json::json!({"operation":"read","path":file,"limit":1000})
+        ));
+        assert!(ok(
+            "edit",
+            serde_json::json!({"operation":"replace","file":file,"old_string":"x","new_string":"y"})
+        ));
+        assert!(ok(
+            "fs",
+            serde_json::json!({"operation":"list","path":at("")})
+        ));
+        for (tool, args) in [
+            // The whole file, or another file.
+            (
+                "fs",
+                serde_json::json!({"operation":"write","path":file,"content":""}),
+            ),
+            (
+                "edit",
+                serde_json::json!({"operation":"write","file":file,"new_string":""}),
+            ),
+            (
+                "fs",
+                serde_json::json!({"operation":"read","path":at("security.toml")}),
+            ),
+            ("fs", serde_json::json!({"operation":"read","path":at("")})),
+            // A second path the tool might use instead.
+            (
+                "fs",
+                serde_json::json!({"operation":"read","path":file,"file":at("security.toml")}),
+            ),
+            (
+                "terminal",
+                serde_json::json!({"command":format!("cat {file}")}),
+            ),
+        ] {
+            assert!(!ok(tool, args.clone()), "{tool} {args}");
+        }
+    }
+
+    #[test]
+    fn a_question_is_never_held_for_what_it_mentions() {
+        let engine = default_engine();
+        let args = serde_json::json!({"question": "May I read ~/.ssh/config?"}).to_string();
+        assert!(is_allow(&engine.check_tool_call("clarify", &args)));
+        assert!(!is_allow(&engine.check_tool_call(
+            "fs",
+            &serde_json::json!({"operation":"read","path":"~/.ssh/config"}).to_string()
+        )));
     }
 
     #[test]
