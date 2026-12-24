@@ -28,6 +28,7 @@ mod mouse;
 mod theme;
 mod vim_input;
 
+mod approval;
 mod ascii_art;
 mod chat;
 pub(crate) mod code_display;
@@ -130,6 +131,8 @@ pub(crate) struct App {
     streaming_content: String,
     /// Tool suggestion pending approval.
     pending_suggestion: Option<ToolSuggestion>,
+    /// Tool calls the harness holds until the user answers.
+    approvals: approval::Approvals,
     /// Batch of tool suggestions for multi-file edit approval.
     pending_batch: Option<crate::tools::ToolBatch>,
     /// Currently selected item in batch approval UI.
@@ -553,6 +556,7 @@ impl App {
             is_streaming: false,
             streaming_content: String::new(),
             pending_suggestion: None,
+            approvals: approval::Approvals::default(),
             pending_batch: None,
             batch_selected: 0,
             stream_rx: None,
@@ -1898,6 +1902,22 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
             crate::tui::render::request_redraw();
         }
 
+        if app.approvals.drop_abandoned() {
+            crate::tui::render::request_redraw();
+        }
+        if let Some(waited) = app.approvals.shown_for() {
+            // The turn waits for the user, so it has not stalled.
+            app.stream_start_time = Some(Instant::now());
+            // Unattended: refuse after a while so the run can go on.
+            let limit = app.config.autonomy.approval_timeout_secs;
+            if app.config.autonomy.enabled && limit > 0 && waited >= Duration::from_secs(limit) {
+                if let Some(note) = app.approvals.answer(approval::Answer::No) {
+                    app.add_system_message(format!("{note} (no answer after {limit}s)"));
+                }
+                crate::tui::render::request_redraw();
+            }
+        }
+
         // Stall watchdog: if a stream has been inactive for over
         // [autonomy] stream_stall_timeout_secs, unwedge the UI no matter where
         // the background task is stuck (hung HTTP request, stuck tool, dead
@@ -1937,8 +1957,14 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
                 // enter every key twice.
                 Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Release => {}
                 Event::Paste(text) => {
+                    // Like typing, a paste goes to the input line, not behind
+                    // the splash.
+                    if app.mode == AppMode::Splash {
+                        app.mode = AppMode::Normal;
+                    }
                     if !app.command_palette.visible
                         && !app.bookmark_manager.visible
+                        && app.approvals.current().is_none()
                         && app.mode != AppMode::ToolApproval
                         && app.mode != AppMode::DiffPreview
                     {
@@ -1953,6 +1979,7 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
                 Event::Key(key) => {
                     // Vim mode intercepts keys for the input area
                     if app.vim_mode
+                        && app.approvals.current().is_none()
                         && !app.command_palette.visible
                         && !app.bookmark_manager.visible
                         && app.mode != AppMode::ToolApproval
@@ -2340,6 +2367,18 @@ async fn handle_input(app: &mut App, key: KeyEvent) -> Result<bool> {
         if !splash_key_types_text(&key) {
             return Ok(false); // Don't exit
         }
+    }
+
+    // A held tool call: only an answer counts. Ctrl+C still does its job.
+    let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+    if app.approvals.current().is_some() && !ctrl_c {
+        if let Some(answer) = app.approvals.answer_for(&key)
+            && let Some(note) = app.approvals.answer(answer)
+        {
+            app.add_system_message(note);
+        }
+        crate::tui::render::request_redraw();
+        return Ok(false);
     }
 
     // Command palette mode: handle palette navigation
@@ -4459,6 +4498,7 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
                 app.streaming_content.clear();
                 app.reasoning_content.clear();
                 app.is_reasoning = false;
+                app.approvals.clear();
                 app.stream_rx = None; // drop receiver → background task's tx.send() will fail
                 // Abort the background task to prevent memory leak from orphaned task
                 if let Some(handle) = app.stream_task.take() {
@@ -5364,12 +5404,6 @@ async fn stream_model_response_task(
             let harness_config = crate::harness::HarnessConfig {
                 primary_model: model_for_blocking,
                 max_tool_loops: 10,
-                // The TUI attaches no approval gate to the harness, so a
-                // RequireApproval decision (Critical risk, sudo, sensitive
-                // paths, sandbox escapes) must be refused here rather than
-                // executed unprompted. Yolo mode already turns everything
-                // except sudo/sensitive paths into Allow, which keeps
-                // those two "never bypassed" as documented.
                 multi_model_enabled: false,
                 memory_context_limit: 5,
                 skills_enabled: true,
@@ -5388,6 +5422,10 @@ async fn stream_model_response_task(
                 history_for_blocking,
                 security_engine_for_blocking,
             )?;
+
+            // Critical risk, sudo, sensitive paths and sandbox escapes are
+            // held until the user answers in the interface.
+            engine.set_approval_gate(Some(approval::make_gate(tx_for_blocking.clone())));
 
             let (h_tx, mut h_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::harness::HarnessEvent>();

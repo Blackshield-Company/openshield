@@ -48,6 +48,8 @@ pub(crate) enum StreamEvent {
     /// Multi-file edit batch pending approval.
     #[allow(dead_code)]
     SetPendingBatch(crate::tools::ToolBatch),
+    /// The harness holds a tool call until the user answers.
+    ApprovalNeeded(super::approval::Question),
     /// An error occurred.
     Error(String),
     /// A system/info message (e.g. auto-execution notice).
@@ -503,6 +505,7 @@ pub(crate) fn apply_stream_event(app: &mut App, event: StreamEvent) {
                     });
             }
         }
+        StreamEvent::ApprovalNeeded(question) => app.approvals.ask(question),
         StreamEvent::SetPendingBatch(batch) => {
             app.pending_batch = Some(batch);
             app.batch_selected = 0;

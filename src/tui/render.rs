@@ -19,6 +19,7 @@ use crossterm::{
 
 use crossterm::style::Color;
 
+use crate::tui::approval;
 use crate::tui::components::{chat, splash};
 use crate::tui::mouse;
 use crate::tui::theme::*;
@@ -116,6 +117,10 @@ pub fn draw_ui(app: &mut App) -> io::Result<()> {
     // Bookmark manager overlay
     if app.bookmark_manager.visible {
         draw_bookmark_overlay(&mut out, app, term_width, term_height)?;
+    }
+
+    if let Some(request) = app.approvals.current() {
+        draw_approval_box(&mut out, request, term_width, term_height)?;
     }
 
     // ── Mouse selection overlay ──────────────────────────────────────────
@@ -250,6 +255,39 @@ fn visible_width(s: &str) -> usize {
         }
     }
     width
+}
+
+/// The box that asks before a held tool call runs. The keys stay visible on a
+/// small screen: lines above them give way.
+fn draw_approval_box(
+    out: &mut impl Write,
+    request: &crate::harness::ApprovalRequest,
+    term_width: u16,
+    term_height: u16,
+) -> io::Result<()> {
+    let width = 76u16.min(term_width.saturating_sub(2));
+    if width < 8 || term_height < 3 {
+        return Ok(());
+    }
+    let mut lines = approval::box_lines(request, width as usize - 4);
+    let room = term_height as usize - 2;
+    if lines.len() > room {
+        lines.drain(..lines.len() - room);
+    }
+    let height = lines.len() as u16 + 2;
+    let x = (term_width - width) / 2;
+    let y = (term_height - height) / 2;
+    let theme = current_theme();
+    draw_popup_frame(out, x, y, width, height, " Allow this? ", theme.warning)?;
+    for (row, line) in lines.iter().enumerate() {
+        queue!(
+            out,
+            MoveTo(x + 2, y + 1 + row as u16),
+            SetForegroundColor(theme.fg),
+            Print(line)
+        )?;
+    }
+    queue!(out, ResetColor)
 }
 
 fn draw_tool_approval_popup(
