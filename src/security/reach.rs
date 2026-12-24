@@ -1206,8 +1206,25 @@ struct Loop {
 /// The most ways one command is read for the values of its loop variables.
 const MAX_LOOP_VARIANTS: usize = 64;
 
+/// Stands for a backslash and newline while quoting is taken out.
+const LINE_JOIN: char = '\u{1}';
+
 fn without_quoting(script: &str) -> String {
-    script.replace(['\'', '"', '\\'], "")
+    script
+        .replace("\\\n", "\u{1}")
+        .replace(['\'', '"', '\\'], "")
+}
+
+/// True when a backslash and newline may fall inside a word.
+///
+/// The shell joins the lines there (`f\` and `oo=1` set `foo`), but not after
+/// `\\`, in a comment or in single quotes, where the next line starts a word
+/// of its own. Either reading can hide an assignment from the other.
+fn joins_a_word(plain: &str) -> bool {
+    let spaced = |c: Option<char>| c.is_none_or(char::is_whitespace);
+    plain.match_indices(LINE_JOIN).any(|(at, join)| {
+        !spaced(plain[..at].chars().next_back()) && !spaced(plain[at + join.len()..].chars().next())
+    })
 }
 
 fn is_name_char(c: char) -> bool {
@@ -1225,6 +1242,9 @@ fn is_name_char(c: char) -> bool {
 /// `eval` or `trap` can hide where a loop body really ends.
 fn loops_can_be_followed(script: &str, tokens: &[Token]) -> bool {
     let plain = without_quoting(script);
+    if joins_a_word(&plain) {
+        return false;
+    }
     if ["alias", "IFS", "((", "[[", "]="]
         .iter()
         .any(|part| plain.contains(part))
@@ -1255,11 +1275,14 @@ fn loops_can_be_followed(script: &str, tokens: &[Token]) -> bool {
             Token::Word(w) => match w.text.as_str() {
                 "case" | "select" | "function" | "eval" | "trap" | "read" | "mapfile"
                 | "readarray" | "getopts" | "declare" | "typeset" | "local" | "readonly"
-                | "let" | "unset" | "wait" | "coproc" | "enable" => return false,
+                | "let" | "unset" | "wait" | "coproc" | "enable" | "shopt" => return false,
                 "-v" if has("test") || has("[") => return false,
                 // `printf -v name`: the option comes first.
                 "printf" => {
-                    if let Some(first) = tokens.get(i + 1).and_then(word)
+                    if let Some(first) = tokens[i + 1..]
+                        .iter()
+                        .take_while(|token| !matches!(token, Token::Op(_)))
+                        .find_map(word)
                         && (first.unclear.is_some() || first.text.starts_with('-'))
                     {
                         return false;
@@ -1267,7 +1290,10 @@ fn loops_can_be_followed(script: &str, tokens: &[Token]) -> bool {
                 }
                 // With literal names it sets only what it spells.
                 "export" => {
-                    let args = tokens[i + 1..].iter().map_while(word);
+                    let args = tokens[i + 1..]
+                        .iter()
+                        .take_while(|token| !matches!(token, Token::Op(_)))
+                        .filter_map(word);
                     for arg in args {
                         if arg.unclear.is_some() || arg.glob || arg.text.contains('[') {
                             return false;
@@ -1294,7 +1320,8 @@ fn is_loop_variable(script: &str, name: &str) -> bool {
     if !valid {
         return false;
     }
-    let plain = without_quoting(script);
+    // `loops_can_be_followed` has refused a join inside a word.
+    let plain = without_quoting(script).replace(LINE_JOIN, " ");
     let mut heads = 0;
     for (at, _) in plain.match_indices(name) {
         let (before, after) = (&plain[..at], &plain[at + name.len()..]);
@@ -1458,9 +1485,13 @@ fn assigned_value(word: &Word) -> Option<&str> {
 /// True when `script` names the variable other than to read it, in any
 /// quoting.
 fn mentions(script: &str, name: &str) -> bool {
-    let plain = script.replace(['\'', '"', '\\'], "");
-    plain.match_indices(name).any(|(at, _)| {
-        let before = &plain[..at];
+    let plain = without_quoting(script);
+    let joined = plain.replace(LINE_JOIN, "");
+    if joins_a_word(&plain) && joined.contains(name) {
+        return true;
+    }
+    joined.match_indices(name).any(|(at, _)| {
+        let before = &joined[..at];
         !before.ends_with('$') && !before.ends_with("${")
     })
 }
@@ -1826,6 +1857,229 @@ mod tests {
             "{:?}",
             path.paths
         );
+    }
+
+    #[test]
+    fn loop_assignment_cannot_hide_behind_a_line_continuation() {
+        let p = project();
+        let call = "for foo in a.txt; do f\\\noo=/etc/passwd; cat \"$foo\"; done";
+        let found = reach("terminal", call, &p.root);
+        assert!(
+            !found.unclear.is_empty(),
+            "claims to understand: {call}: paths {:?}, unclear {:?}",
+            found.paths,
+            found.unclear
+        );
+    }
+
+    #[test]
+    fn loop_word_splitting_cannot_hide_behind_a_line_continuation() {
+        let p = project();
+        let call = "IF\\\nS=x; for f in ..x; do ls $f; done";
+        let found = reach("terminal", call, &p.root);
+        assert!(
+            !found.unclear.is_empty(),
+            "claims to understand: {call}: paths {:?}, unclear {:?}",
+            found.paths,
+            found.unclear
+        );
+    }
+
+    #[test]
+    fn loop_pwd_cannot_hide_behind_a_line_continuation() {
+        let p = project();
+        let call = "P\\\nWD=/etc; for f in \"$PWD\"; do cat \"$f/passwd\"; done";
+        let found = reach("terminal", call, &p.root);
+        assert!(
+            !found.unclear.is_empty(),
+            "claims to understand: {call}: paths {:?}, unclear {:?}",
+            found.paths,
+            found.unclear
+        );
+    }
+
+    #[test]
+    fn a_line_that_is_not_continued_cannot_hide_an_assignment() {
+        let p = project();
+        for call in [
+            // An escaped backslash: the newline ends the command.
+            "for foo in a.txt; do echo x\\\\\nfoo=/etc/passwd; cat \"$foo\"; done",
+            // A comment ends with its line.
+            "for foo in a.txt; do : # x\\\nfoo=/etc/passwd; cat \"$foo\"; done",
+            "for foo in a.txt; do echo 'x\\\n'; foo=/etc/passwd; cat \"$foo\"; done",
+            // One line that is not continued, then one that is.
+            "for foo in a.txt; do echo x\\\\\nf\\\noo=/etc/passwd; cat \"$foo\"; done",
+            "echo $\\\\\nPWD=/etc; cat \"$PWD/passwd\"",
+        ] {
+            let found = reach("terminal", call, &p.root);
+            assert!(
+                !found.unclear.is_empty(),
+                "claims to understand: {call}: paths {:?}",
+                found.paths
+            );
+        }
+        // Between words both readings agree.
+        assert_all_inside(
+            "terminal",
+            &["for f in a.txt \\\n  src/x.rs; do cat \\\n  \"$f\"; done"],
+        );
+    }
+
+    #[test]
+    fn printf_redirection_cannot_hide_a_loop_variable_assignment() {
+        let p = project();
+        let call = "x=f; x+=oo; for foo in a.txt; do printf >/dev/null -v \"$x\" %s /etc/passwd; cat \"$foo\"; done";
+        let found = reach("terminal", call, &p.root);
+        assert!(
+            !found.unclear.is_empty(),
+            "claims to understand: {call}: paths {:?}, unclear {:?}",
+            found.paths,
+            found.unclear
+        );
+    }
+
+    #[test]
+    fn export_redirection_cannot_hide_an_ifs_assignment() {
+        let p = project();
+        let call = "for n in I; do for m in FS; do export >/dev/null \"$n$m=x\"; for f in ..x; do ls $f; done; done; done";
+        let found = reach("terminal", call, &p.root);
+        assert!(
+            !found.unclear.is_empty(),
+            "claims to understand: {call}: paths {:?}, unclear {:?}",
+            found.paths,
+            found.unclear
+        );
+    }
+
+    #[test]
+    fn loop_globs_cannot_be_broadened_by_shell_options() {
+        let p = project();
+        let call = "shopt -s nocaseglob; for f in L*; do cat \"$f/passwd\"; done";
+        let found = reach("terminal", call, &p.root);
+        assert!(
+            !found.unclear.is_empty(),
+            "claims to understand: {call}: paths {:?}, unclear {:?}",
+            found.paths,
+            found.unclear
+        );
+    }
+
+    #[test]
+    fn loop_quoting_splitting_and_expansions_are_conservative() {
+        assert_all_inside(
+            "terminal",
+            &[
+                "for f in 'a b'; do cat \"$f\"; done",
+                "for f in '*.txt'; do cat \"$f\"; done",
+                "for f in *.txt; do cat \"$f\"; done",
+            ],
+        );
+        assert_all_escape("terminal", &["for f in ~; do cat \"$f\"; done"]);
+        let p = project();
+        for call in [
+            // Word splitting makes this two arguments, including /etc/passwd.
+            "for f in 'a.txt /etc/passwd'; do cat $f; done",
+            // Brace expansion is not represented by one Word per result.
+            "for f in {a.txt,/etc/passwd}; do cat \"$f\"; done",
+            // Another user's home is not known.
+            "for f in ~root; do cat \"$f\"; done",
+        ] {
+            assert!(
+                !reach("terminal", call, &p.root).unclear.is_empty(),
+                "claims to understand: {call}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_nested_and_controlled_loops_do_not_guess_values() {
+        let p = project();
+        for call in [
+            // No iteration runs, and there is no last value.
+            "for f in; do cat \"$f\"; done",
+            // An unquoted empty value disappears before cat sees it.
+            "for f in \"\"; do cat $f; done",
+            // The inner declaration shadows the outer one.
+            "for f in a.txt; do for f in src/x.rs; do cat \"$f\"; done; done",
+            // The value after done is deliberately not tracked.
+            "for f in a.txt; do break; done; cat \"$f\"",
+        ] {
+            assert!(
+                !reach("terminal", call, &p.root).unclear.is_empty(),
+                "claims to understand: {call}"
+            );
+        }
+        assert_all_escape(
+            "terminal",
+            &[
+                "for f in /etc/passwd a.txt; do cat \"$f\"; break; done",
+                "for f in a.txt /etc/passwd; do cat \"$f\"; continue; done",
+            ],
+        );
+    }
+
+    #[test]
+    fn loop_subshells_functions_and_cd_stay_confined() {
+        assert_all_inside("terminal", &["for f in a.txt; do (cat \"$f\"); done"]);
+        assert_all_escape(
+            "terminal",
+            &[
+                "for f in /etc/passwd; do (cat \"$f\"); done",
+                "for f in /etc/passwd; do g() { cat \"$1\"; }; g \"$f\"; done",
+                "for d in src; do cd .. && cat \"$d\"; done",
+            ],
+        );
+    }
+
+    #[test]
+    fn loop_variant_limit_refuses_instead_of_guessing() {
+        let p = project();
+        let at_limit = format!(
+            "for f in {}; do cat \"$f\"; done",
+            "a.txt ".repeat(MAX_LOOP_VARIANTS)
+        );
+        assert_eq!(escapes(&p, "terminal", &at_limit), Vec::<String>::new());
+
+        let over_limit = format!(
+            "for f in {}; do cat \"$f\"; done",
+            "a.txt ".repeat(MAX_LOOP_VARIANTS + 1)
+        );
+        assert!(
+            !reach("terminal", &over_limit, &p.root).unclear.is_empty(),
+            "claims to understand: {over_limit}"
+        );
+        let outside_over_limit = format!(
+            "for f in {} /etc/passwd; do cat \"$f\"; done",
+            "a.txt ".repeat(MAX_LOOP_VARIANTS)
+        );
+        assert!(
+            !reach("terminal", &outside_over_limit, &p.root)
+                .unclear
+                .is_empty(),
+            "claims to understand: {outside_over_limit}"
+        );
+    }
+
+    #[test]
+    fn safe_loop_cases_remain_conservatively_refused() {
+        let p = project();
+        for call in [
+            // The body never runs.
+            "for f in; do cat /etc/passwd; done",
+            // Both brace results name files in the project.
+            "for f in {a.txt,src/x.rs}; do cat \"$f\"; done",
+            // Only the first value is read before break.
+            "for f in a.txt /etc/passwd; do cat \"$f\"; break; done",
+            // The final value is known in this unconditional, non-empty loop.
+            "for f in a.txt; do :; done; cat \"$f\"",
+            // The cd has one known destination and the read stays in the project.
+            "for d in src; do cd \"$d\"; cat ../a.txt; done",
+        ] {
+            assert!(
+                !escapes(&p, "terminal", call).is_empty(),
+                "unexpectedly accepted: {call}"
+            );
+        }
     }
 
     #[test]
