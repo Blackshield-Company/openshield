@@ -32,6 +32,7 @@ mod ascii_art;
 mod chat;
 pub(crate) mod code_display;
 mod render;
+mod splash_art;
 mod sprites;
 mod stream;
 mod syntax_highlight;
