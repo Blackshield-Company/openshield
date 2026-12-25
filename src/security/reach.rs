@@ -366,6 +366,11 @@ fn works_unseen(name: &str) -> bool {
             | "cpio"
             | "source"
             | "."
+            // These change shell behavior or use grammar this reader cannot
+            // follow safely. Refuse rather than guess what runs or matches.
+            | "alias"
+            | "shopt"
+            | "coproc"
             | "popd"
             | "at"
             | "batch"
@@ -756,8 +761,7 @@ impl Shell<'_> {
         while let Some(first) = words.first() {
             match first.raw.as_str() {
                 "!" => negated = true,
-                "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "time" | "{"
-                | "coproc" => {}
+                "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "{" => {}
                 "function" => {
                     // `function name { command`
                     let body = words.iter().position(|w| w.raw == "{");
@@ -2029,6 +2033,52 @@ mod tests {
                 "for d in src; do cd .. && cat \"$d\"; done",
             ],
         );
+    }
+
+    #[test]
+    fn alias_cannot_hide_a_loop_body_path() {
+        assert_all_escape(
+            "terminal",
+            &[
+                // With alias expansion explicitly enabled, the first line is
+                // executed before the loop is parsed. readit therefore runs
+                // `cat links/passwd`, whose target is outside. Splitting the
+                // definition into words misses that relative path.
+                "sh -O expand_aliases -c 'alias readit=\"cat links/passwd\"\nfor f in a.txt; do readit; done'",
+            ],
+        );
+    }
+
+    #[test]
+    fn nocaseglob_cannot_broaden_a_loop_body_path() {
+        // nocaseglob makes L* match links/, unlike the checker's
+        // case-sensitive enumeration of the same pattern.
+        assert_all_escape(
+            "terminal",
+            &["shopt -s nocaseglob; for f in a.txt; do cat L*/passwd; done"],
+        );
+    }
+
+    #[test]
+    fn loop_variable_cannot_hide_behind_time_options() {
+        assert_all_escape(
+            "terminal",
+            &[
+                // time runs sh with -p as its own option. Treating -p as the
+                // program skips shell-code inspection and misses links/passwd.
+                "for c in sh; do time -p $c -c 'cat links/passwd'; done",
+            ],
+        );
+    }
+
+    #[test]
+    fn time_options_cannot_hide_shell_code() {
+        assert_all_escape("terminal", &["time -p sh -c 'cat links/passwd'"]);
+    }
+
+    #[test]
+    fn coproc_name_cannot_hide_shell_code() {
+        assert_all_escape("terminal", &["coproc worker sh -c 'cat links/passwd'"]);
     }
 
     #[test]
