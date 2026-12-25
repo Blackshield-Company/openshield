@@ -1434,13 +1434,10 @@ impl HarnessEngine {
                             execution_time_ms: start.elapsed().as_millis() as u64,
                         });
                     }
-                    // Approved by a human — record any external paths as
-                    // session-approved (OpenCode "always" parity) so repeat
-                    // access to the same directories doesn't re-ask, then
-                    // fall through to execution; the post-execution audit
-                    // records the override.
-                    self.security_engine
-                        .record_session_approval(tool_name, args);
+                    // A gate's `true` approves this call only. The interface
+                    // owns standing "always" approvals because it alone knows
+                    // whether the answer was "yes" or "always". Do not turn a
+                    // one-time yes into session-wide access to outside paths.
                 } else {
                     // Nobody can answer: refuse. Unattended modes lower what
                     // needs approval through the security engine (yolo,
@@ -1898,5 +1895,59 @@ mod tests {
             .expect("tool call result");
         assert!(!result.success);
         assert!(result.result.contains("Approval required"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_time_approval_does_not_session_approve_external_paths() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        // `/tmp` is always allowed by the sandbox; `/var/tmp` is a separate,
+        // harmless outside fixture that this test owns.
+        let outside = tempfile::tempdir_in("/var/tmp").expect("outside fixture");
+        let fixture = outside.path().join("fixture.txt");
+        std::fs::write(&fixture, "harmless test data").expect("fixture");
+
+        let mut security = crate::security::SecurityConfig::default();
+        security.working_directory = Some(workspace.path().to_path_buf());
+        let mut engine = gate_test_engine();
+        engine.security_engine = SecurityEngine::new(security).expect("security engine");
+
+        let answers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answered = answers.clone();
+        let gate: ApprovalGate = std::sync::Arc::new(move |_req| {
+            let number = answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            Box::pin(async move { number == 1 })
+        });
+        engine.set_approval_gate(Some(gate));
+
+        let call = ToolCallRequest {
+            id: "call-1".to_string(),
+            r#type: "function".to_string(),
+            function: crate::providers::ToolCallFunction {
+                name: "fs".to_string(),
+                arguments: serde_json::json!({
+                    "operation": "read",
+                    "path": fixture,
+                })
+                .to_string(),
+            },
+        };
+        let first = engine.execute_tool_call(&call).await.expect("first call");
+        assert!(
+            first.success,
+            "first call was not approved: {}",
+            first.result
+        );
+
+        // The gate says yes only once. A second call must reach it and be
+        // denied, not inherit a session-wide path approval from the first.
+        let second = engine.execute_tool_call(&call).await.expect("second call");
+        assert!(!second.success, "second call ran without another yes");
+        assert!(
+            second.result.contains("Approval denied"),
+            "{}",
+            second.result
+        );
+        assert_eq!(answers.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

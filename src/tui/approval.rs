@@ -87,10 +87,13 @@ impl Approvals {
     pub fn drop_abandoned(&mut self) -> bool {
         let before = self.waiting.len();
         self.waiting.retain(|question| !question.reply.is_closed());
-        if self.waiting.is_empty() {
-            self.shown_at = None;
+        let dropped = self.waiting.len() < before;
+        if dropped {
+            // In particular, a newly exposed front call must not inherit the
+            // old call's settle time and accept a key queued for that call.
+            self.shown_at = (!self.waiting.is_empty()).then(Instant::now);
         }
-        self.waiting.len() < before
+        dropped
     }
 
     /// Refuse everything still waiting.
@@ -288,6 +291,31 @@ mod tests {
         assert_eq!(approvals.answer_for(&y), Some(Answer::Yes));
         let ctrl_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
         assert_eq!(approvals.answer_for(&ctrl_y), None);
+    }
+
+    #[test]
+    fn a_queued_call_gets_its_own_settle_time_when_the_first_is_abandoned() {
+        let mut approvals = Approvals::default();
+        let (first, first_answer) = question("fs", RiskLevel::High);
+        let (second, _keep) = question("terminal", RiskLevel::High);
+        approvals.ask(first);
+        approvals.ask(second);
+        approvals.shown_at = Instant::now().checked_sub(SETTLE * 2);
+
+        drop(first_answer);
+        assert!(approvals.drop_abandoned());
+        assert_eq!(
+            approvals
+                .current()
+                .map(|request| request.tool_name.as_str()),
+            Some("terminal")
+        );
+        let y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(
+            approvals.answer_for(&y),
+            None,
+            "a key queued for the old call approved the next one"
+        );
     }
 
     #[test]
