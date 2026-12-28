@@ -122,7 +122,8 @@ impl ModulesConfig {
         if s.trim().is_empty() {
             return Ok(Self::default());
         }
-        if s.contains("[modules") {
+        let document: toml::Table = toml::from_str(s)?;
+        if document.contains_key("modules") {
             Ok(toml::from_str::<Wrapper>(s)?.modules)
         } else {
             toml::from_str(s)
@@ -173,6 +174,21 @@ policy = "/tmp/guard.toml"
         assert!(m.eval.is_enabled());
         assert!(m.armory.require_signatures);
         assert_eq!(m.guard.policy, PathBuf::from("/tmp/guard.toml"));
+    }
+
+    #[test]
+    fn fragment_detection_ignores_comments_and_strings() {
+        let raw = r#"
+replay = { enabled = false }
+guard = { enabled = true, policy = "/tmp/[modules]/guard.toml" }
+# [modules.replay]
+"#;
+        let config = ModulesConfig::from_toml_str(raw).unwrap();
+        assert!(!config.replay.enabled);
+        assert_eq!(
+            config.guard.policy,
+            PathBuf::from("/tmp/[modules]/guard.toml")
+        );
     }
 
     #[test]
