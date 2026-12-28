@@ -498,7 +498,12 @@ fn tokenize_and_highlight(
             && let Some(&next) = chars.peek()
             && next == '/'
         {
-            result.push_str(&italic_span(line, Color::DarkGrey));
+            if in_number && !num_buf.is_empty() {
+                result.push_str(&color_span(&num_buf, Color::Yellow));
+                in_number = false;
+            }
+            let comment: String = std::iter::once(ch).chain(chars.by_ref()).collect();
+            result.push_str(&italic_span(&comment, Color::DarkGrey));
             break;
         }
 
@@ -586,4 +591,29 @@ fn tokenize_and_highlight(
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plain(input: &str) -> String {
+        regex::Regex::new(r"\x1b\[[0-9;]*m")
+            .unwrap()
+            .replace_all(input, "")
+            .into_owned()
+    }
+
+    #[test]
+    fn highlighting_preserves_source_with_comments() {
+        for line in [
+            "fn main() {} // comment",
+            "// leading comment",
+            "let url = \"http://example.com\"; // trailing",
+            "42// comment",
+        ] {
+            let highlighted = highlight_code_block(line, "rust");
+            assert_eq!(plain(&highlighted[0]), line);
+        }
+    }
 }

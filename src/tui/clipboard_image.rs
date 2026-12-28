@@ -46,11 +46,28 @@ fn detect_image_mime_type(bytes: &[u8]) -> &'static str {
         "image/jpeg"
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         "image/gif"
-    } else if bytes.starts_with(b"RIFF") && bytes.len() > 8 && &bytes[8..12] == b"WEBP" {
+    } else if bytes.starts_with(b"RIFF") && bytes.len() >= 12 && &bytes[8..12] == b"WEBP" {
         "image/webp"
     } else if bytes.starts_with(b"BM") {
         "image/bmp"
     } else {
         "image/png" // Default fallback
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn riff_detection_handles_every_short_prefix() {
+        let bytes = b"RIFF1234WEBP";
+        for end in 0..=bytes.len() {
+            let detected = detect_image_mime_type(&bytes[..end]);
+            if end == bytes.len() {
+                assert_eq!(detected, "image/webp");
+            }
+        }
+        assert_eq!(detect_image_mime_type(b"RIFF12345"), "image/png");
     }
 }

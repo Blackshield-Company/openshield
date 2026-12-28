@@ -140,13 +140,44 @@ pub(crate) fn extract_args_from_json(json_str: &str, tool_name: &str) -> Option<
             return Some((tool_name.to_string(), args.to_string()));
         }
 
+        if tool_name == "edit" {
+            let get_str = |keys: &[&str]| -> Option<String> {
+                keys.iter()
+                    .find_map(|key| v.get(*key).and_then(|value| value.as_str()))
+                    .map(str::to_string)
+            };
+            let file = get_str(&["file", "path", "filename"])?;
+            if file.is_empty() {
+                return None;
+            }
+            let old_str =
+                get_str(&["old_string", "old_lines", "old", "old_content"]).unwrap_or_default();
+            let new_str = get_str(&["new_string", "new_lines", "new_content", "content", "new"])
+                .unwrap_or_default();
+            let operation = get_str(&["operation"]).unwrap_or_else(|| {
+                if !old_str.is_empty() {
+                    "replace".to_string()
+                } else if !new_str.is_empty() {
+                    "write".to_string()
+                } else {
+                    "read".to_string()
+                }
+            });
+            let args = match operation.as_str() {
+                "write" => format!("write {file} {new_str}"),
+                "replace" => format!("replace {file} {old_str} ||| {new_str}"),
+                "patch" => format!("patch {file} {old_str} ||| {new_str}"),
+                _ => format!("read {file}"),
+            };
+            return Some((tool_name.to_string(), args));
+        }
+
         let fields: &[&str] = match tool_name {
             "fs" => &["operation", "path", "content"],
             "git" => &["command", "args"],
             "search" => &["query", "path"],
             "grep" => &["pattern", "path"],
             "terminal" => &["command"],
-            "edit" => &["operation", "file", "old_string", "new_string"],
             "test" => &["path", "framework"],
             "refactor" => &["operation", "file", "line", "column", "new_name"],
             "lsp" => &["command", "file", "line", "column"],
@@ -168,53 +199,6 @@ pub(crate) fn extract_args_from_json(json_str: &str, tool_name: &str) -> Option<
             return None;
         }
 
-        if tool_name == "edit" && !parts.is_empty() {
-            let has_operation = parts.len() >= 4;
-            let operation = if has_operation {
-                parts[0].clone()
-            } else {
-                String::new()
-            };
-            let file_idx = if has_operation { 1 } else { 0 };
-            let old_idx = if has_operation { 2 } else { 1 };
-            let new_idx = if has_operation { 3 } else { 2 };
-
-            let file = parts.get(file_idx).cloned().unwrap_or_default();
-            if file.is_empty() {
-                return None;
-            }
-            let old_str = parts.get(old_idx).cloned().unwrap_or_default();
-            let new_str = parts.get(new_idx).cloned().unwrap_or_default();
-
-            let op = if !operation.is_empty() {
-                operation
-            } else if old_str.is_empty() && !new_str.is_empty() {
-                "write".to_string()
-            } else if !old_str.is_empty() {
-                "replace".to_string()
-            } else {
-                "read".to_string()
-            };
-
-            match op.as_str() {
-                "write" => {
-                    return Some((tool_name.to_string(), format!("write {} {}", file, new_str)));
-                }
-                "replace" => {
-                    return Some((
-                        tool_name.to_string(),
-                        format!("replace {} {} ||| {}", file, old_str, new_str),
-                    ));
-                }
-                "patch" => {
-                    return Some((
-                        tool_name.to_string(),
-                        format!("patch {} {} ||| {}", file, old_str, new_str),
-                    ));
-                }
-                _ => return Some((tool_name.to_string(), format!("read {}", file))),
-            }
-        }
         if tool_name == "test" && !parts.is_empty() {
             let mut reordered = vec!["run".to_string()];
             reordered.extend(parts);
@@ -267,14 +251,18 @@ pub(crate) fn extract_thinking(text: &str) -> String {
     }
 }
 pub(crate) fn strip_think_tags(text: &str) -> String {
-    let mut result = text.to_string();
-    while let Some(start) = result.find("<think>") {
-        if let Some(end) = result.find("</think>") {
-            result.replace_range(start..end + 8, "");
-        } else {
-            break;
-        }
+    let mut result = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("<think>") {
+        let after_start = &rest[start + 7..];
+        let Some(end) = after_start.find("</think>") else {
+            result.push_str(rest);
+            return result.trim().to_string();
+        };
+        result.push_str(&rest[..start]);
+        rest = &after_start[end + 8..];
     }
+    result.push_str(rest);
     result.trim().to_string()
 }
 pub(crate) fn generate_edit_diff(args: &str) -> Option<String> {
@@ -350,6 +338,9 @@ const WRITE_PREVIEW_MAX_LINES: usize = 30;
 /// tool-call arguments (JSON or normalized mini-language) — never re-reads
 /// files from disk. Returns None for non-edit tools or unparseable args.
 pub(crate) fn build_inline_tool_render(tool_name: &str, args: &str) -> Option<InlineToolRender> {
+    if !matches!(tool_name, "edit" | "write" | "replace" | "patch") {
+        return None;
+    }
     let (op, path, old, new) = parse_edit_args(tool_name, args)?;
 
     let body = match op {
@@ -573,7 +564,56 @@ mod inline_render_tests {
     #[test]
     fn non_edit_tools_return_none() {
         assert!(build_inline_tool_render("search", r#"{"query":"x"}"#).is_none());
+        assert!(
+            build_inline_tool_render(
+                "search",
+                r#"{"operation":"write","file":"a.rs","content":"hello"}"#
+            )
+            .is_none()
+        );
         assert!(build_inline_tool_render("edit", "").is_none());
+    }
+
+    #[test]
+    fn json_edit_args_follow_named_fields() {
+        let cases = [
+            (
+                r#"{"operation":"write","file":"a.rs","new_string":"fn main() {}"}"#,
+                "write a.rs fn main() {}",
+            ),
+            (
+                r#"{"operation":"write","file":"a.rs","content":"hello world"}"#,
+                "write a.rs hello world",
+            ),
+            (r#"{"operation":"read","file":"a.rs"}"#, "read a.rs"),
+            (
+                r#"{"file":"a.rs","old_string":"old","new_string":"new"}"#,
+                "replace a.rs old ||| new",
+            ),
+            (
+                r#"{"operation":"write","file":"a.rs","new_string":""}"#,
+                "write a.rs ",
+            ),
+        ];
+        for (json, expected) in cases {
+            assert_eq!(
+                extract_args_from_json(json, "edit"),
+                Some(("edit".to_string(), expected.to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_think_tags_do_not_panic_or_loop() {
+        assert_eq!(strip_think_tags("</think>x<think>"), "</think>x<think>");
+        assert_eq!(strip_think_tags("</think><think>"), "</think><think>");
+        assert_eq!(strip_think_tags("a<think>xb"), "a<think>xb");
+        assert_eq!(strip_think_tags("a<think>x</think>b"), "ab");
+        assert_eq!(
+            strip_think_tags("a<think>x</think>b<think>y</think>c"),
+            "abc"
+        );
+        assert_eq!(strip_think_tags("a<think>x</think>b<think>"), "ab<think>");
     }
 
     #[test]
