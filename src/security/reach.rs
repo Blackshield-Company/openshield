@@ -390,7 +390,24 @@ fn works_unseen(name: &str) -> bool {
 fn is_shell(name: &str) -> bool {
     matches!(
         name,
-        "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" | "fish"
+        "sh" | "bash" | "rbash" | "dash" | "zsh" | "ksh" | "mksh" | "yash" | "ash" | "fish"
+    )
+}
+
+/// Values of a shell's `-o` that change neither what a word means nor which
+/// files a pattern matches.
+fn is_plain_shell_option(name: &str) -> bool {
+    matches!(
+        name,
+        "errexit"
+            | "noclobber"
+            | "noexec"
+            | "noglob"
+            | "nounset"
+            | "pipefail"
+            | "posix"
+            | "verbose"
+            | "xtrace"
     )
 }
 
@@ -519,6 +536,12 @@ impl Shell<'_> {
         for name in ["HOME", "PWD", "CDPATH"] {
             if mentions(script, name) {
                 self.changed.insert(name);
+            }
+        }
+        // Setting these does what `alias`, `hash` and `shopt` do.
+        for name in ["BASH_ALIASES", "BASH_CMDS", "BASHOPTS"] {
+            if mentions(script, name) {
+                self.out.unclear(format!("it uses {name}"));
             }
         }
         let vars = Vars {
@@ -981,8 +1004,16 @@ impl Shell<'_> {
                     if text.contains('s') {
                         self.out.unclear("a shell that reads commands");
                     }
-                    if text.ends_with(['o', 'O']) {
+                    // `-o name`, and bash's `-O name` for `shopt`. The letter
+                    // can stand anywhere: `-Oc extglob 'text'`.
+                    for letter in text.chars().filter(|c| matches!(c, 'o' | 'O')) {
                         i += 1;
+                        let plain = letter == 'o'
+                            && args.get(i).is_some_and(|w| is_plain_shell_option(&w.text));
+                        if !plain {
+                            self.out
+                                .unclear(format!("a shell option it cannot follow in `{text}`"));
+                        }
                     }
                 } else if text == "--rcfile" || text == "--init-file" {
                     i += 1;
@@ -1124,6 +1155,23 @@ impl Shell<'_> {
 
     /// `env X=1 nice -n 5 sh -c '…'`: the command can start at any word.
     fn wrapper(&mut self, args: &[Word]) {
+        let base = |word: &Word| word.text.rsplit('/').next().unwrap_or("").to_string();
+        if args.iter().any(|w| base(w) == "ln")
+            && args.iter().any(|w| w.text.split('/').any(|p| p == ".."))
+        {
+            self.out.unclear("`ln` with a `..` path");
+        }
+        // The name of another program can be an option's value, as in
+        // `env -u git sh -c '…'`, and must not hide the shell behind it.
+        for (i, word) in args.iter().enumerate() {
+            let rest = &args[i + 1..];
+            if word.unclear.is_none()
+                && is_shell(&base(word))
+                && rest.first().is_some_and(|w| w.text.starts_with(['-', '+']))
+            {
+                self.shell_program(rest, &mut HashSet::new());
+            }
+        }
         for (i, word) in args.iter().enumerate() {
             if word.unclear.is_some() {
                 continue;
@@ -1399,7 +1447,14 @@ fn each_value(words: &[Word], loops: &[Loop], command: bool) -> Option<Vec<Vec<W
         return None;
     }
     // Which program runs is not left to a variable: the risk check reads
-    // the command as it is written.
+    // the command as it is written. Behind options of `time` the program
+    // cannot be told from an option's value.
+    if words
+        .windows(2)
+        .any(|pair| pair[0].raw == "time" && pair[1].raw.starts_with('-'))
+    {
+        return None;
+    }
     let program = words.iter().find(|w| {
         !matches!(
             w.raw.as_str(),
@@ -2079,6 +2134,65 @@ mod tests {
     #[test]
     fn coproc_name_cannot_hide_shell_code() {
         assert_all_escape("terminal", &["coproc worker sh -c 'cat links/passwd'"]);
+    }
+
+    #[test]
+    fn shell_settings_have_no_second_way_in() {
+        let calls = [
+            // Bash keeps aliases, hashed commands and options in variables.
+            "BASH_ALIASES[r]=\"cat links/passwd\"\nr",
+            "declare \"BASH_AL\"\"IASES[r]=cat links/passwd\"\nr",
+            "BASH_CMDS[ls]=links/passwd; ls",
+            "env BASHOPTS=nocaseglob bash -c 'cat L*/passwd'",
+            // The same settings as an option of the shell.
+            "bash -O nocaseglob -c 'cat L*/passwd'",
+            "zsh -o nocaseglob -c 'cat L*/passwd'",
+        ];
+        assert_all_escape("terminal", &calls);
+    }
+
+    #[test]
+    fn the_text_a_shell_runs_is_found_behind_any_option() {
+        assert_all_escape(
+            "terminal",
+            &[
+                "bash -Oc extglob 'cat links/passwd'",
+                "bash -oc pipefail 'cat links/passwd'",
+                "rbash -c 'cat links/passwd'",
+                "env -u git sh -c 'cat links/passwd'",
+            ],
+        );
+        assert_all_inside(
+            "terminal",
+            &[
+                "bash -o pipefail -c 'cat a.txt'",
+                "bash -euo pipefail -c 'cat a.txt'",
+                "bash -oc pipefail 'cat a.txt'",
+                "env -u git sh -c 'cat a.txt'",
+                "nice -n 5 git status",
+                "time cat a.txt",
+                "for f in a.txt; do time cat $f; done",
+            ],
+        );
+    }
+
+    #[test]
+    fn time_options_do_not_hide_which_program_a_loop_runs() {
+        let p = project();
+        let call = "for c in rm; do time -p $c -r src; done";
+        assert!(!reach("terminal", call, &p.root).unclear.is_empty());
+    }
+
+    #[test]
+    fn a_wrapper_does_not_hide_a_link_that_is_moved_later() {
+        for wrapper in ["time", "time -p", "nice", "env", "command"] {
+            assert_all_escape(
+                "terminal",
+                &[&format!(
+                    "cd src && {wrapper} ln -s ../secret l && mv l .. && cat ../l"
+                )],
+            );
+        }
     }
 
     #[test]

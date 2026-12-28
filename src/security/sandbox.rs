@@ -351,8 +351,8 @@ impl Sandbox {
         };
 
         // Every outside path is collected before asking: approving the call
-        // session-approves all of them (record_session_approval), so the
-        // human must see all of them, not only the first.
+        // lets it reach all of them, so the human must see all of them, not
+        // only the first.
         let mut outside: Vec<(String, String)> = Vec::new();
         let found = reach(tool_name, args, cwd);
         for (path_str, canonical) in found.paths {
@@ -415,21 +415,15 @@ impl Sandbox {
                 .map(|(p, _)| format!("'{p}'"))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let globs = outside
-                .iter()
-                .map(|(_, g)| format!("'{g}'"))
-                .collect::<Vec<_>>()
-                .join(", ");
             return SandboxVerdict::Ask {
                 pattern: outside[0].1.clone(),
                 reason: format!(
                     "external_directory: {} {} outside the working area ({}). \
-                     Approve to allow {} for this session. \
+                     A yes covers this call only. \
                      Prefer a path inside '{}' when possible.",
                     paths,
                     if outside.len() == 1 { "is" } else { "are" },
                     allowed_summary,
-                    globs,
                     allowed_summary
                 ),
             };
@@ -714,8 +708,8 @@ mod tests {
 
     #[test]
     fn test_ask_lists_every_outside_path() {
-        // Approval session-approves every outside path in the call, so the
-        // prompt must name all of them, not just the first.
+        // A yes lets the call reach every outside path in it, so the prompt
+        // must name all of them, not just the first.
         let project = std::env::temp_dir().join("openshield_sandbox_multi_test");
         std::fs::create_dir_all(&project).unwrap();
         let sandbox = Sandbox::new(Some(project.clone())).unwrap();
@@ -723,10 +717,8 @@ mod tests {
             SandboxVerdict::Ask { reason, .. } => {
                 assert!(reason.contains("/opt/data/a.csv"), "{reason}");
                 assert!(reason.contains("/var/secret/creds"), "{reason}");
-                assert!(
-                    reason.contains("secret/*") || reason.contains("secret\\*"),
-                    "{reason}"
-                );
+                // One yes does not open the folder.
+                assert!(!reason.contains("session"), "{reason}");
             }
             other => panic!("expected Ask, got {other:?}"),
         }
