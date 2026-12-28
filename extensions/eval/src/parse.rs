@@ -81,27 +81,28 @@ fn read_lossy(path: &Path) -> String {
 
 fn json_events(text: &str) -> Vec<Value> {
     let mut events = Vec::new();
-    let mut ndjson = false;
+    if let Ok(value) = serde_json::from_str::<Value>(text) {
+        match value {
+            Value::Array(items) => return items,
+            Value::Object(_) => return vec![value],
+            _ => return events,
+        }
+    }
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
         if let Ok(value) = serde_json::from_str::<Value>(line) {
-            events.push(value);
-            ndjson = true;
+            match value {
+                Value::Array(items) => events.extend(items),
+                Value::Object(_) => events.push(value),
+                _ => {}
+            }
         }
     }
-    if ndjson {
+    if !events.is_empty() {
         return events;
-    }
-    if let Ok(Value::Array(items)) = serde_json::from_str(text) {
-        return items;
-    }
-    if let Ok(value) = serde_json::from_str::<Value>(text)
-        && value.is_object()
-    {
-        return vec![value];
     }
     let mut rest = text;
     while let Some(start) = rest.find('{') {
@@ -393,6 +394,34 @@ not json
         assert_eq!(metrics.turns, Some(2));
         assert_eq!(metrics.event_type_counts.get("unknown_thing"), Some(&1));
         assert_eq!(metrics.event_type_counts.get("step_finish"), Some(&2));
+    }
+
+    #[test]
+    fn parses_json_arrays_independent_of_formatting() {
+        let compact =
+            r#"[{"type":"tool_call"},{"type":"complete","total_turns":1,"output_tokens":4}]"#;
+        let pretty = r#"[
+  {"type":"tool_call"},
+  {"type":"complete","total_turns":1,"output_tokens":4}
+]"#;
+        for text in [compact, pretty] {
+            let metrics = parse_openshield_str(text);
+            assert_eq!(metrics.tool_calls, 1);
+            assert_eq!(metrics.turns, Some(1));
+            assert_eq!(metrics.output_tokens, 4);
+        }
+
+        let compact = r#"[{"type":"tool_use","part":{"type":"tool"}},{"type":"step_finish","tokens":{"input":7}}]"#;
+        let pretty = r#"[
+  {"type":"tool_use","part":{"type":"tool"}},
+  {"type":"step_finish","tokens":{"input":7}}
+]"#;
+        for text in [compact, pretty] {
+            let metrics = parse_opencode_str(text);
+            assert_eq!(metrics.tool_calls, 1);
+            assert_eq!(metrics.turns, Some(1));
+            assert_eq!(metrics.input_tokens, 7);
+        }
     }
 
     #[test]

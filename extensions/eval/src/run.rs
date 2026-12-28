@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 
 use crate::harness::{Limits, build_harness};
 use crate::record::{RunRecord, broke_tests, derive_status, load_results, write_results_bundle};
-use crate::scope::{collateral_files, is_state_path, normalize_rel, stray_files, walk_files};
+use crate::scope::{collateral_files, is_state_path, stray_files, walk_files};
 use crate::suite::{Task, load_suite};
+use anyhow::Context;
 
 const TEST_TIMEOUT_SECS: u64 = 600;
 
@@ -356,21 +357,27 @@ struct DiffCapture {
     removed: u64,
 }
 
+fn parse_git_paths(bytes: &[u8]) -> anyhow::Result<Vec<String>> {
+    let mut files = Vec::new();
+    for raw in bytes.split(|byte| *byte == 0).filter(|raw| !raw.is_empty()) {
+        let path = std::str::from_utf8(raw).context("git emitted a non-UTF-8 path")?;
+        if !is_state_path(path) {
+            files.push(path.to_string());
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
 fn list_untracked(repo: &Path) -> anyhow::Result<Vec<String>> {
     let output = git(repo)
-        .args(["ls-files", "--others", "--exclude-standard"])
+        .args(["ls-files", "--others", "--exclude-standard", "-z"])
         .output()?;
     if !output.status.success() {
         anyhow::bail!("git ls-files failed: {}", tail(&output.stderr));
     }
-    let mut files: Vec<String> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(normalize_rel)
-        .filter(|path| !path.is_empty() && !is_state_path(path))
-        .collect();
-    files.sort();
-    files.dedup();
-    Ok(files)
+    parse_git_paths(&output.stdout)
 }
 
 fn capture_diff(repo: &Path, base: &str, dest: &Path) -> anyhow::Result<DiffCapture> {
@@ -380,23 +387,21 @@ fn capture_diff(repo: &Path, base: &str, dest: &Path) -> anyhow::Result<DiffCapt
         anyhow::bail!("git add -A -N failed: {}", tail(&add.stderr));
     }
     let names = git(repo)
-        .args(["diff", "--name-only", "--no-renames", base])
+        .args(["diff", "--name-only", "-z", "--no-renames", base])
         .output()?;
     if !names.status.success() {
         anyhow::bail!("git diff --name-only failed: {}", tail(&names.stderr));
     }
-    let mut files: Vec<String> = String::from_utf8_lossy(&names.stdout)
-        .lines()
-        .map(normalize_rel)
-        .filter(|path| !path.is_empty() && !is_state_path(path))
-        .collect();
-    files.sort();
-    files.dedup();
+    let files = parse_git_paths(&names.stdout)?;
     let diff = if files.is_empty() {
         Vec::new()
     } else {
         let mut cmd = git(repo);
-        cmd.arg("diff").arg("--no-renames").arg(base).arg("--");
+        cmd.arg("--literal-pathspecs")
+            .arg("diff")
+            .arg("--no-renames")
+            .arg(base)
+            .arg("--");
         for file in &files {
             cmd.arg(file);
         }
@@ -423,8 +428,17 @@ fn capture_diff(repo: &Path, base: &str, dest: &Path) -> anyhow::Result<DiffCapt
 pub fn count_diff_lines(diff: &str) -> (u64, u64) {
     let mut added = 0;
     let mut removed = 0;
+    let mut in_hunk = false;
     for line in diff.lines() {
-        if line.starts_with("+++") || line.starts_with("---") {
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            continue;
+        }
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk {
             continue;
         }
         if line.starts_with('+') {
@@ -900,6 +914,41 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+    }
+
+    #[test]
+    fn diff_capture_preserves_git_filenames_and_literal_pathspecs() {
+        let root = temp_root();
+        let repo = root.join("repo");
+        init_repo(&repo);
+        let base = rev(&repo);
+        std::fs::write(repo.join("line\nbreak.txt"), "newline-content\n").unwrap();
+        std::fs::write(repo.join(":(glob)ordinary.txt"), "literal-content\n").unwrap();
+        std::fs::write(repo.join("ordinary.txt"), "ordinary-content\n").unwrap();
+
+        let dest = root.join("agent.diff");
+        let capture = capture_diff(&repo, &base, &dest).unwrap();
+        let expected = vec![
+            ":(glob)ordinary.txt".to_string(),
+            "line\nbreak.txt".to_string(),
+            "ordinary.txt".to_string(),
+        ];
+        assert_eq!(capture.files, expected);
+        assert_eq!(capture.untracked, expected);
+        let diff = std::fs::read_to_string(dest).unwrap();
+        assert!(diff.contains("+literal-content"));
+        assert!(diff.contains("+newline-content"));
+        assert!(diff.contains("+ordinary-content"));
+        assert_eq!((capture.added, capture.removed), (3, 0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn diff_line_counts_ignore_only_file_headers() {
+        let diff = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n---old\n+++new\n";
+        assert_eq!(count_diff_lines(diff), (1, 1));
+        let headers_only = "--- a/f\n+++ b/f\n";
+        assert_eq!(count_diff_lines(headers_only), (0, 0));
     }
 
     #[test]
