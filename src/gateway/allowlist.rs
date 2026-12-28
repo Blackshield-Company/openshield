@@ -169,10 +169,14 @@ impl Allowlist {
         {
             let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
             let bucket = file.bucket_mut(platform);
-            if !bucket.iter().any(|id| id == user_id) {
-                bucket.push(user_id.to_string());
+            if bucket.iter().any(|id| id == user_id) {
+                return Ok(false);
             }
-            self.write_locked(&file)?;
+            bucket.push(user_id.to_string());
+            if let Err(err) = self.write_locked(&file) {
+                file.bucket_mut(platform).pop();
+                return Err(err);
+            }
         }
         Ok(true)
     }
@@ -268,6 +272,20 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         cleanup(&path);
+    }
+
+    #[test]
+    fn failed_write_does_not_grant_access() {
+        let root = temp_path();
+        cleanup(&root);
+        std::fs::write(&root, "not a directory").unwrap();
+        let list = Allowlist::load(root.join("allowlist.toml"), true, BTreeMap::new()).unwrap();
+
+        assert!(list.add(Platform::Discord, "7").is_err());
+        assert!(!list.is_allowed(Platform::Discord, "7"));
+        assert_eq!(list.user_count(Platform::Discord), 0);
+        drop(list);
+        cleanup(&root);
     }
 
     #[test]

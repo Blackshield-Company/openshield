@@ -84,7 +84,7 @@ impl IdentityManager {
     /// Create a new session for an identity.
     pub fn create_session(&self, identity: &str) -> Result<String> {
         // Check concurrent session limit
-        let sessions = self
+        let mut sessions = self
             .sessions
             .lock()
             .map_err(|e| anyhow::anyhow!("Failed to lock sessions: {}", e))?;
@@ -100,6 +100,17 @@ impl IdentityManager {
         }
 
         let session_id = Uuid::new_v4().to_string();
+        let now = Instant::now();
+        sessions.insert(
+            session_id.clone(),
+            SessionInfo {
+                identity: identity.to_string(),
+                created_at: now,
+                last_active: now,
+                tools_used: Vec::new(),
+                credentials_issued: Vec::new(),
+            },
+        );
         info!("Created session {} for identity {}", session_id, identity);
 
         Ok(session_id)
@@ -281,6 +292,20 @@ mod tests {
         let mgr = IdentityManager::new(test_config());
         let session = mgr.create_session("test-agent").unwrap();
         assert!(!session.is_empty());
+    }
+
+    #[test]
+    fn session_limit_and_cleanup_use_registered_sessions() {
+        let mut config = test_config();
+        config.max_concurrent_sessions = 1;
+        config.credential_ttl_secs = 0;
+        let mgr = IdentityManager::new(config);
+        mgr.create_session("agent-a").unwrap();
+        assert!(mgr.create_session("agent-a").is_err());
+        mgr.create_session("agent-b").unwrap();
+
+        assert_eq!(mgr.cleanup_expired().unwrap(), (2, 0));
+        mgr.create_session("agent-a").unwrap();
     }
 
     #[test]
