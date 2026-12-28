@@ -180,31 +180,59 @@ fn draw_top_status_bar(
         ctx_total
     );
 
+    let neon = theme.is_neon();
     let progress = if app.is_streaming {
         let elapsed = app
             .stream_start_time
             .map(|s| s.elapsed().as_secs())
             .unwrap_or(0);
         let bars = (elapsed % 10) as usize;
-        let filled = "█".repeat(bars);
-        let empty = "░".repeat(10 - bars);
         let elapsed_str = format_elapsed(app.stream_start_time);
+        if neon {
+            format!(
+                "{}[{}{}{}{}]{} {}",
+                ansi_fg(muted),
+                gradient_cells(bars, 10),
+                ansi_fg(theme.border),
+                "░".repeat(10 - bars),
+                ansi_fg(muted),
+                ansi_reset(),
+                elapsed_str
+            )
+        } else {
+            let filled = "█".repeat(bars);
+            let empty = "░".repeat(10 - bars);
+            format!(
+                "{}[{}{}]{} {}",
+                ansi_fg(green),
+                filled,
+                empty,
+                ansi_reset(),
+                elapsed_str
+            )
+        }
+    } else if neon {
+        // Idle: the bar shows how much of the context window is used.
+        let bars = ((ctx_pct as usize) * 10 / 100).min(10);
+        let bars = if bars == 0 && ctx_used > 0 { 1 } else { bars };
         format!(
-            "{}[{}{}]{} {}",
-            ansi_fg(green),
-            filled,
-            empty,
-            ansi_reset(),
-            elapsed_str
+            "{}[{}{}{}{}]{} --",
+            ansi_fg(muted),
+            gradient_cells(bars, 10),
+            ansi_fg(theme.border),
+            "░".repeat(10 - bars),
+            ansi_fg(muted),
+            ansi_reset()
         )
     } else {
         format!("{}[░░░░░░░░░░]{} --", ansi_fg(muted), ansi_reset())
     };
 
+    let ok_color = if neon { theme.accent } else { green };
     let status = if app.is_streaming {
         format!("{}[STREAM]{}", ansi_fg(gold), ansi_reset())
     } else {
-        format!("{}[OK]{}", ansi_fg(green), ansi_reset())
+        format!("{}[OK]{}", ansi_fg(ok_color), ansi_reset())
     };
 
     let mcp_part = match app.mcp_badge() {
@@ -218,7 +246,17 @@ fn draw_top_status_bar(
     };
 
     let left = format!("{} {} | {}{}", model_part, ctx_part, progress, mcp_part);
-    let right = format!("{} | 🛡 v{}", status, env!("CARGO_PKG_VERSION"));
+    let right = if neon {
+        format!(
+            "{} | {}>_ v{}{}",
+            status,
+            ansi_fg(theme.accent),
+            env!("CARGO_PKG_VERSION"),
+            ansi_reset()
+        )
+    } else {
+        format!("{} | 🛡 v{}", status, env!("CARGO_PKG_VERSION"))
+    };
 
     let left_width = visible_width(&left);
     let right_width = visible_width(&right);
@@ -228,6 +266,17 @@ fn draw_top_status_bar(
 
     queue!(out, MoveTo(0, 0), Print(&line), ResetColor)?;
     Ok(())
+}
+
+/// Filled cells of a bar, each colored along the neon gradient.
+fn gradient_cells(filled: usize, total: usize) -> String {
+    let mut out = String::new();
+    let last = total.saturating_sub(1).max(1) as f32;
+    for i in 0..filled.min(total) {
+        out.push_str(&ansi_fg(crate::tui::theme::neon_gradient(i as f32 / last)));
+        out.push('█');
+    }
+    out
 }
 
 fn format_elapsed(start: Option<std::time::Instant>) -> String {

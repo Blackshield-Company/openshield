@@ -369,7 +369,7 @@ pub struct KeybindingsConfig {
 }
 
 fn default_theme() -> String {
-    "blackshield".to_string()
+    "neon".to_string()
 }
 
 /// Reasoning-effort levels accepted by xAI's `reasoning_effort` parameter.
@@ -1134,7 +1134,7 @@ impl Default for Config {
                 persist_paired_users: true,
             },
             user_name: "user".to_string(),
-            theme: "blackshield".to_string(),
+            theme: "neon".to_string(),
             filesystem: FilesystemConfig {
                 allowed_paths: vec![],
                 max_file_size_mb: 10,
@@ -1393,7 +1393,7 @@ mod tests {
             agent: AgentIdentity::default(),
             gateway: crate::gateway::GatewayConfig::default(),
             user_name: "user".to_string(),
-            theme: "blackshield".to_string(),
+            theme: "neon".to_string(),
             filesystem: FilesystemConfig::default(),
             edit: EditConfig::default(),
             autonomy: AutonomyConfig::default(),

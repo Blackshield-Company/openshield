@@ -5,6 +5,7 @@
 //! art sits on any terminal background.
 
 use crate::tui::ascii_art::SplashInfo;
+use crate::tui::theme::neon::{CYAN, DUSK, ICE, LAVENDER, PINK, ROSE, SUN, VIOLET};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 type Rgb = (u8, u8, u8);
@@ -267,14 +268,6 @@ fn segment_distance(a: (f32, f32), b: (f32, f32), x: f32, y: f32) -> f32 {
 
 // ── Palettes ────────────────────────────────────────────────────────────────
 
-const PINK: Rgb = (255, 43, 214);
-const ROSE: Rgb = (255, 126, 219);
-const VIOLET: Rgb = (168, 85, 247);
-const CYAN: Rgb = (0, 240, 255);
-const ICE: Rgb = (190, 250, 255);
-const LAVENDER: Rgb = (233, 221, 255);
-const DUSK: Rgb = (150, 122, 200);
-const SUN: Rgb = (255, 225, 77);
 const ORANGE: Rgb = (255, 122, 89);
 
 // docs/brand/tokens.css

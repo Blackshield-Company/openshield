@@ -240,11 +240,18 @@ pub fn build_rendered_lines(app: &crate::tui::App, width: usize) -> (Vec<String>
     all_lines.push(format_info_line("Branch", "main", inner_width));
 
     // Separator
-    all_lines.push(format!(
-        "{}─{}",
-        ansi_fg(crate::tui::theme::current_theme().border),
-        ansi_reset()
-    ));
+    if crate::tui::theme::current_theme().is_neon() {
+        all_lines.push(crate::tui::theme::rule(
+            inner_width,
+            crate::tui::theme::current_theme().border,
+        ));
+    } else {
+        all_lines.push(format!(
+            "{}─{}",
+            ansi_fg(crate::tui::theme::current_theme().border),
+            ansi_reset()
+        ));
+    }
 
     // Messages
     for (idx, msg) in app.messages.iter().enumerate() {
@@ -272,7 +279,7 @@ pub fn build_rendered_lines(app: &crate::tui::App, width: usize) -> (Vec<String>
 
 fn format_info_line(label: &str, value: &str, width: usize) -> String {
     let theme = crate::tui::theme::current_theme();
-    let label_color = ansi_fg(theme.muted);
+    let label_color = ansi_fg(crate::tui::theme::info_label_color());
     let value_color = ansi_fg(theme.fg);
     let reset = ansi_reset();
     let label_w = 10usize;
@@ -301,12 +308,7 @@ fn format_message_for_selection(
     let mut lines = Vec::new();
 
     let theme = crate::tui::theme::current_theme();
-    let (role_icon, role_color, role_name) = match msg.role.as_str() {
-        "user" => ("👤", theme.accent_secondary, "You"),
-        "assistant" => ("🛡", theme.accent, "OpenShield"),
-        "system" => ("📋", theme.muted, "System"),
-        _ => ("❓", theme.fg, "Unknown"),
-    };
+    let (role_icon, role_color, role_name) = crate::tui::theme::role_style(&msg.role);
 
     let header = if is_selected {
         format!(
@@ -362,10 +364,15 @@ fn format_message_for_selection(
             theme.fg,
         ));
     } else {
+        let body = if msg.role == "system" {
+            crate::tui::theme::system_body_color(&msg.content).unwrap_or(theme.fg)
+        } else {
+            theme.fg
+        };
         for content_line in msg.content.lines() {
             let wrapped = wrap_line(content_line, width.saturating_sub(2));
             for w in wrapped {
-                lines.push(format!("{}{}{}", ansi_fg(theme.fg), w, ansi_reset()));
+                lines.push(format!("{}{}{}", ansi_fg(body), w, ansi_reset()));
             }
         }
     }
@@ -393,12 +400,23 @@ fn format_message_for_selection(
 fn format_streaming_for_selection(content: &str, width: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let theme = crate::tui::theme::current_theme();
-    let header = format!(
-        "{}🛡 Shield {}(streaming…){}",
-        ansi_fg(theme.highlight),
-        ansi_fg(theme.muted),
-        ansi_reset()
-    );
+    let (mark, mark_color, _) = crate::tui::theme::role_style("assistant");
+    let header = if theme.is_neon() {
+        format!(
+            "{}{} OpenShield {}(streaming…){}",
+            ansi_fg(mark_color),
+            mark,
+            ansi_fg(theme.muted),
+            ansi_reset()
+        )
+    } else {
+        format!(
+            "{}🛡 Shield {}(streaming…){}",
+            ansi_fg(theme.highlight),
+            ansi_fg(theme.muted),
+            ansi_reset()
+        )
+    };
     lines.push(header);
 
     lines.extend(crate::tui::code_display::render_content_lines(
