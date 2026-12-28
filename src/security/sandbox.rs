@@ -278,6 +278,7 @@ impl Sandbox {
 
     /// Record session approval for the external paths in this tool call
     /// (invoked after the human approves at the gate — opencode "always").
+    #[cfg(test)]
     pub fn record_session_approval(&self, tool_name: &str, args: &str) {
         if !self.is_active() {
             return;

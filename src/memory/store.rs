@@ -1655,6 +1655,97 @@ fn calculate_p95(values: &[u64]) -> u64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+#[derive(Debug, Clone)]
+pub struct SessionQualityMetrics {
+    pub session_id: String,
+    pub model: String,
+    pub task_type: String,
+    #[allow(dead_code)]
+    pub started_at: DateTime<Utc>,
+    pub message_count: usize,
+    #[allow(dead_code)]
+    pub tool_call_count: usize,
+    #[allow(dead_code)]
+    pub tool_success_count: usize,
+    pub tool_success_rate: f64,
+    pub quality_score: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelTrendData {
+    pub model: String,
+    pub day: String,
+    pub session_count: usize,
+    pub total_calls: usize,
+    #[allow(dead_code)]
+    pub success_calls: usize,
+    pub success_rate: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MemoryStats {
+    pub total_sessions: usize,
+    pub total_messages: usize,
+    pub total_tool_calls: usize,
+    pub successful_tool_calls: usize,
+    pub total_tokens: u64,
+    pub unique_models: usize,
+    pub first_session: Option<DateTime<Utc>>,
+    pub latest_session: Option<DateTime<Utc>>,
+    pub tool_success_rate: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelUsageStats {
+    pub model: String,
+    pub session_count: usize,
+    pub message_count: usize,
+    pub total_tokens: u64,
+    #[allow(dead_code)]
+    pub tool_call_count: usize,
+    pub tool_success_rate: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolUsageStats {
+    pub tool_name: String,
+    pub total_calls: usize,
+    pub successful_calls: usize,
+    pub success_rate: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DailyActivity {
+    pub day: String,
+    pub session_count: usize,
+    pub model_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct PerformanceMetric {
+    #[allow(dead_code)]
+    pub metric_type: String,
+    #[allow(dead_code)]
+    pub metric_name: String,
+    #[allow(dead_code)]
+    pub value_ms: u64,
+    #[allow(dead_code)]
+    pub metadata: Option<String>,
+    #[allow(dead_code)]
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PerformanceSummary {
+    pub avg_first_token_ms: u64,
+    pub avg_total_latency_ms: u64,
+    pub avg_tool_execution_ms: u64,
+    pub total_requests: usize,
+    pub total_tools: usize,
+    pub p95_first_token_ms: u64,
+    pub p95_tool_execution_ms: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2523,95 +2614,4 @@ mod tests {
                 .is_empty()
         );
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct SessionQualityMetrics {
-    pub session_id: String,
-    pub model: String,
-    pub task_type: String,
-    #[allow(dead_code)]
-    pub started_at: DateTime<Utc>,
-    pub message_count: usize,
-    #[allow(dead_code)]
-    pub tool_call_count: usize,
-    #[allow(dead_code)]
-    pub tool_success_count: usize,
-    pub tool_success_rate: f64,
-    pub quality_score: f64,
-}
-
-#[derive(Debug, Clone)]
-pub struct ModelTrendData {
-    pub model: String,
-    pub day: String,
-    pub session_count: usize,
-    pub total_calls: usize,
-    #[allow(dead_code)]
-    pub success_calls: usize,
-    pub success_rate: f64,
-}
-
-#[derive(Debug, Clone)]
-pub struct MemoryStats {
-    pub total_sessions: usize,
-    pub total_messages: usize,
-    pub total_tool_calls: usize,
-    pub successful_tool_calls: usize,
-    pub total_tokens: u64,
-    pub unique_models: usize,
-    pub first_session: Option<DateTime<Utc>>,
-    pub latest_session: Option<DateTime<Utc>>,
-    pub tool_success_rate: f64,
-}
-
-#[derive(Debug, Clone)]
-pub struct ModelUsageStats {
-    pub model: String,
-    pub session_count: usize,
-    pub message_count: usize,
-    pub total_tokens: u64,
-    #[allow(dead_code)]
-    pub tool_call_count: usize,
-    pub tool_success_rate: f64,
-}
-
-#[derive(Debug, Clone)]
-pub struct ToolUsageStats {
-    pub tool_name: String,
-    pub total_calls: usize,
-    pub successful_calls: usize,
-    pub success_rate: f64,
-}
-
-#[derive(Debug, Clone)]
-pub struct DailyActivity {
-    pub day: String,
-    pub session_count: usize,
-    pub model_count: usize,
-}
-
-#[derive(Debug, Clone)]
-pub struct PerformanceMetric {
-    #[allow(dead_code)]
-    pub metric_type: String,
-    #[allow(dead_code)]
-    pub metric_name: String,
-    #[allow(dead_code)]
-    pub value_ms: u64,
-    #[allow(dead_code)]
-    pub metadata: Option<String>,
-    #[allow(dead_code)]
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone)]
-pub struct PerformanceSummary {
-    pub avg_first_token_ms: u64,
-    pub avg_total_latency_ms: u64,
-    pub avg_tool_execution_ms: u64,
-    pub total_requests: usize,
-    pub total_tools: usize,
-    pub p95_first_token_ms: u64,
-    pub p95_tool_execution_ms: u64,
 }

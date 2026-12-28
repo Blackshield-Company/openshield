@@ -1907,8 +1907,10 @@ mod tests {
         let fixture = outside.path().join("fixture.txt");
         std::fs::write(&fixture, "harmless test data").expect("fixture");
 
-        let mut security = crate::security::SecurityConfig::default();
-        security.working_directory = Some(workspace.path().to_path_buf());
+        let security = crate::security::SecurityConfig {
+            working_directory: Some(workspace.path().to_path_buf()),
+            ..Default::default()
+        };
         let mut engine = gate_test_engine();
         engine.security_engine = SecurityEngine::new(security).expect("security engine");
 

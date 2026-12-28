@@ -448,12 +448,6 @@ impl SecurityEngine {
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Record session approval for external paths after a human approves
-    /// at the gate (OpenCode "always" parity — repeat access flows).
-    pub fn record_session_approval(&self, tool_name: &str, args: &str) {
-        self.sandbox.record_session_approval(tool_name, args);
-    }
-
     /// Set yolo mode on the security engine.
     pub fn set_yolo_mode(&self, enabled: bool) {
         self.yolo_mode
