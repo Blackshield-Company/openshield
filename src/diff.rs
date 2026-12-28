@@ -5,74 +5,63 @@
 pub fn generate_diff(old: &str, new: &str, path: &str) -> String {
     let old_lines: Vec<&str> = old.lines().collect();
     let new_lines: Vec<&str> = new.lines().collect();
-
     let mut result = format!("--- {}\n+++ {}\n", path, path);
 
-    // Simple line-by-line diff
-    let max_len = old_lines.len().max(new_lines.len());
-    let mut i = 0;
-    let mut in_hunk = false;
-
-    while i < max_len {
-        let old_line = old_lines.get(i);
-        let new_line = new_lines.get(i);
-
-        if old_line != new_line {
-            if !in_hunk {
-                // Start a new hunk
-                let start = i.saturating_sub(2);
-                let old_count = old_lines.len().saturating_sub(start).min(7);
-                let new_count = new_lines.len().saturating_sub(start).min(7);
-                result.push_str(&format!(
-                    "@@ -{},{} +{},{} @@\n",
-                    start + 1,
-                    old_count,
-                    start + 1,
-                    new_count
-                ));
-                in_hunk = true;
-
-                // Show context lines before change
-                for j in start..i {
-                    if let Some(line) = old_lines.get(j) {
-                        result.push_str(&format!(" {}\n", line));
-                    }
-                }
-            }
-
-            if let Some(old) = old_line {
-                if !new_lines.contains(old) {
-                    result.push_str(&format!("-{}", old));
-                    if !old.ends_with('\n') {
-                        result.push('\n');
-                    }
-                } else {
-                    result.push_str(&format!(" {}\n", old));
-                }
-            }
-
-            if let Some(new) = new_line
-                && !old_lines.contains(new)
-            {
-                result.push_str(&format!("+{}", new));
-                if !new.ends_with('\n') {
-                    result.push('\n');
-                }
-            }
-        } else if in_hunk {
-            // Context line within hunk
-            if let Some(line) = old_line {
-                result.push_str(&format!(" {}\n", line));
-            }
-        }
-
-        i += 1;
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
     }
-
-    if result.ends_with('\n') {
+    if prefix == old_lines.len() && prefix == new_lines.len() {
         result.pop();
+        return result;
     }
 
+    let mut suffix = 0;
+    while suffix < old_lines.len() - prefix
+        && suffix < new_lines.len() - prefix
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let old_changed_end = old_lines.len() - suffix;
+    let new_changed_end = new_lines.len() - suffix;
+    let before = prefix.min(2);
+    let after = suffix.min(2);
+    let hunk_start = prefix - before;
+    let old_count = before + (old_changed_end - prefix) + after;
+    let new_count = before + (new_changed_end - prefix) + after;
+    let old_start = if old_count == 0 {
+        hunk_start
+    } else {
+        hunk_start + 1
+    };
+    let new_start = if new_count == 0 {
+        hunk_start
+    } else {
+        hunk_start + 1
+    };
+    result.push_str(&format!(
+        "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
+    ));
+
+    for line in &old_lines[hunk_start..prefix] {
+        result.push_str(&format!(" {line}\n"));
+    }
+    for line in &old_lines[prefix..old_changed_end] {
+        result.push_str(&format!("-{line}\n"));
+    }
+    for line in &new_lines[prefix..new_changed_end] {
+        result.push_str(&format!("+{line}\n"));
+    }
+    for line in &old_lines[old_changed_end..old_changed_end + after] {
+        result.push_str(&format!(" {line}\n"));
+    }
+
+    result.pop();
     result
 }
 
@@ -104,7 +93,11 @@ pub fn preview_patch(path: &str, old_lines: &str, new_lines: &str) -> Result<Str
 
 /// Generate a diff preview for a write operation.
 pub fn preview_write(path: &str, new_content: &str) -> Result<String, String> {
-    let old_content = std::fs::read_to_string(path).unwrap_or_default();
+    let old_content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(format!("Cannot read {}: {}", path, err)),
+    };
     Ok(generate_diff(&old_content, new_content, path))
 }
 
@@ -137,5 +130,31 @@ mod tests {
         let new = "line1\nline3";
         let diff = generate_diff(old, new, "test.txt");
         assert!(diff.contains("-line2"));
+    }
+
+    #[test]
+    fn exact_hunks_preserve_duplicate_and_inserted_lines() {
+        let cases = [
+            ("a", "a\na", "--- x\n+++ x\n@@ -1,1 +1,2 @@\n a\n+a"),
+            ("a\na", "a", "--- x\n+++ x\n@@ -1,2 +1,1 @@\n a\n-a"),
+            (
+                "a\nc",
+                "a\nb\nc",
+                "--- x\n+++ x\n@@ -1,2 +1,3 @@\n a\n+b\n c",
+            ),
+            ("", "a\nb", "--- x\n+++ x\n@@ -0,0 +1,2 @@\n+a\n+b"),
+            ("a", "", "--- x\n+++ x\n@@ -1,1 +0,0 @@\n-a"),
+        ];
+        for (old, new, expected) in cases {
+            assert_eq!(generate_diff(old, new, "x"), expected);
+        }
+        assert!(!generate_diff("same", "same", "x").contains("@@"));
+    }
+
+    #[test]
+    fn write_preview_surfaces_read_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        assert!(preview_write(path, "content").is_err());
     }
 }
