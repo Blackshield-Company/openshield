@@ -257,23 +257,51 @@ pub fn open_db(path: &Path) -> Result<Connection> {
         .with_context(|| format!("failed to open {}", path.display()))
 }
 
-fn table_exists(conn: &Connection, name: &str) -> bool {
+fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
     conn.query_row(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
         params![name],
         |_| Ok(()),
     )
     .optional()
-    .ok()
-    .flatten()
-    .is_some()
+    .map(|value| value.is_some())
+    .with_context(|| format!("failed to inspect SQLite table {name}"))
 }
 
-fn parse_dt(raw: &str) -> DateTime<Utc> {
+fn parse_dt(raw: &str) -> std::result::Result<DateTime<Utc>, chrono::ParseError> {
     DateTime::parse_from_rfc3339(raw)
         .map(|d| d.with_timezone(&Utc))
         .or_else(|_| raw.parse::<DateTime<Utc>>())
-        .unwrap_or_else(|_| Utc::now())
+}
+
+fn parse_dt_sql(raw: &str, column: usize) -> rusqlite::Result<DateTime<Utc>> {
+    parse_dt(raw).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(err),
+        )
+    })
+}
+
+fn checked_u64(value: i64, column: usize) -> rusqlite::Result<u64> {
+    u64::try_from(value).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Integer,
+            Box::new(err),
+        )
+    })
+}
+
+fn checked_u32(value: i64, column: usize) -> rusqlite::Result<u32> {
+    u32::try_from(value).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Integer,
+            Box::new(err),
+        )
+    })
 }
 
 /// List sessions from a database, annotating cost from `host` rates.
@@ -282,21 +310,16 @@ pub fn list_sessions(
     host: &ModuleHost,
     limit: usize,
 ) -> Result<Vec<SessionListItem>> {
-    if !table_exists(conn, "sessions") {
+    if !table_exists(conn, "sessions")? {
         return Ok(Vec::new());
     }
-    let has_archived = conn
-        .prepare("PRAGMA table_info(sessions)")
-        .ok()
-        .and_then(|mut s| {
-            let names = s
-                .query_map([], |row| row.get::<_, String>(1))
-                .ok()?
-                .filter_map(|n| n.ok())
-                .collect::<Vec<_>>();
-            Some(names.iter().any(|n| n == "archived"))
-        })
-        .unwrap_or(false);
+    let has_archived = {
+        let mut stmt = conn.prepare("PRAGMA table_info(sessions)")?;
+        let names = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        names.iter().any(|name| name == "archived")
+    };
     let sql = if has_archived {
         "SELECT s.id, s.started_at, s.model,
                 (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id),
@@ -353,15 +376,8 @@ pub fn list_sessions(
             let model: String = row.get(2)?;
             let message_count: i64 = row.get(3)?;
             let title: Option<String> = row.get(4)?;
-            let tokens_used: i64 = row.get::<_, i64>(5).unwrap_or(0);
-            Ok((
-                id,
-                started_at,
-                model,
-                message_count,
-                title,
-                tokens_used as u64,
-            ))
+            let tokens_used = checked_u64(row.get::<_, i64>(5)?, 5)?;
+            Ok((id, started_at, model, message_count, title, tokens_used))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()
         .context("failed to list sessions")?;
@@ -393,7 +409,7 @@ pub fn list_sessions(
 
 /// Load one session from a database as a share pack.
 pub fn load_session(conn: &Connection, host: &ModuleHost, id: &str) -> Result<Option<SharePack>> {
-    if !table_exists(conn, "sessions") {
+    if !table_exists(conn, "sessions")? {
         return Ok(None);
     }
     let row = conn
@@ -413,23 +429,27 @@ pub fn load_session(conn: &Connection, host: &ModuleHost, id: &str) -> Result<Op
     let Some((session_id, started_at, model)) = row else {
         return Ok(None);
     };
+    parse_dt(&started_at).with_context(|| format!("invalid started_at for session {id}"))?;
 
     let mut messages = Vec::new();
-    if table_exists(conn, "messages") {
+    if table_exists(conn, "messages")? {
         let sql_tokens = "SELECT role, content, created_at, tokens_used
              FROM messages WHERE session_id = ?1 ORDER BY created_at ASC";
         let sql_plain = "SELECT role, content, created_at
              FROM messages WHERE session_id = ?1 ORDER BY created_at ASC";
         if let Ok(mut stmt) = conn.prepare(sql_tokens) {
             let rows = stmt.query_map(params![id], |row| {
-                let tokens: Option<i64> = row.get::<_, Option<i64>>(3).unwrap_or(None);
+                let tokens = row
+                    .get::<_, Option<i64>>(3)?
+                    .map(|value| checked_u32(value, 3))
+                    .transpose()?;
                 Ok(PackMessage {
                     role: row.get(0)?,
                     content: row.get(1)?,
                     images: None,
                     reasoning: None,
-                    timestamp: parse_dt(&row.get::<_, String>(2)?),
-                    tokens_used: tokens.map(|t| t as u32),
+                    timestamp: parse_dt_sql(&row.get::<_, String>(2)?, 2)?,
+                    tokens_used: tokens,
                 })
             })?;
             for r in rows {
@@ -443,7 +463,7 @@ pub fn load_session(conn: &Connection, host: &ModuleHost, id: &str) -> Result<Op
                     content: row.get(1)?,
                     images: None,
                     reasoning: None,
-                    timestamp: parse_dt(&row.get::<_, String>(2)?),
+                    timestamp: parse_dt_sql(&row.get::<_, String>(2)?, 2)?,
                     tokens_used: None,
                 })
             })?;
@@ -454,7 +474,7 @@ pub fn load_session(conn: &Connection, host: &ModuleHost, id: &str) -> Result<Op
     }
 
     let mut tool_calls = Vec::new();
-    if table_exists(conn, "tool_calls") {
+    if table_exists(conn, "tool_calls")? {
         let mut stmt = conn.prepare(
             "SELECT id, session_id, tool_name, args, result, success, created_at
              FROM tool_calls WHERE session_id = ?1 ORDER BY created_at ASC",
@@ -467,7 +487,7 @@ pub fn load_session(conn: &Connection, host: &ModuleHost, id: &str) -> Result<Op
                 args: row.get(3)?,
                 result: row.get(4)?,
                 success: row.get::<_, i64>(5)? != 0,
-                created_at: parse_dt(&row.get::<_, String>(6)?),
+                created_at: parse_dt_sql(&row.get::<_, String>(6)?, 6)?,
             })
         })?;
         for r in rows {
@@ -476,7 +496,7 @@ pub fn load_session(conn: &Connection, host: &ModuleHost, id: &str) -> Result<Op
     }
 
     let mut approvals = Vec::new();
-    if table_exists(conn, "approvals") {
+    if table_exists(conn, "approvals")? {
         let mut stmt = conn.prepare(
             "SELECT id, session_id, tool, args, risk, reason, decision, created_at, resolved_at
              FROM approvals WHERE session_id = ?1 ORDER BY created_at ASC",
@@ -490,8 +510,8 @@ pub fn load_session(conn: &Connection, host: &ModuleHost, id: &str) -> Result<Op
                 risk: row.get(4)?,
                 reason: row.get(5)?,
                 decision: row.get(6)?,
-                created_at: parse_dt(&row.get::<_, String>(7)?),
-                resolved_at: parse_dt(&row.get::<_, String>(8)?),
+                created_at: parse_dt_sql(&row.get::<_, String>(7)?, 7)?,
+                resolved_at: parse_dt_sql(&row.get::<_, String>(8)?, 8)?,
             })
         })?;
         for r in rows {
@@ -500,7 +520,7 @@ pub fn load_session(conn: &Connection, host: &ModuleHost, id: &str) -> Result<Op
     }
 
     let mut audit = Vec::new();
-    if table_exists(conn, "audit_log") {
+    if table_exists(conn, "audit_log")? {
         let mut stmt = conn.prepare(
             "SELECT id, session_id, timestamp, action, tool, args, approved, risk_level, reason
              FROM audit_log WHERE session_id = ?1 ORDER BY timestamp ASC, id ASC",
@@ -509,7 +529,7 @@ pub fn load_session(conn: &Connection, host: &ModuleHost, id: &str) -> Result<Op
             Ok(PackAudit {
                 id: row.get(0)?,
                 session_id: row.get(1)?,
-                timestamp: parse_dt(&row.get::<_, String>(2)?),
+                timestamp: parse_dt_sql(&row.get::<_, String>(2)?, 2)?,
                 action: row.get(3)?,
                 tool: row.get(4)?,
                 args: row.get(5)?,
@@ -537,7 +557,7 @@ pub fn load_session(conn: &Connection, host: &ModuleHost, id: &str) -> Result<Op
 
     let mut pack = SharePack {
         version: env!("CARGO_PKG_VERSION").to_string(),
-        exported_at: parse_dt(&started_at),
+        exported_at: Utc::now(),
         session_id,
         model,
         metadata: PackMetadata {
@@ -646,10 +666,10 @@ pub fn write_pack(path: &Path, pack: &SharePack) -> Result<()> {
 /// Scan a pack for leftover secret material. Returns the number of hits.
 pub fn leftover_secrets(pack: &SharePack) -> Result<usize> {
     let value = serde_json::to_value(pack)?;
-    Ok(count_secrets(&value))
+    Ok(count_secrets(&value, true))
 }
 
-fn count_secrets(value: &serde_json::Value) -> usize {
+fn count_secrets(value: &serde_json::Value, root: bool) -> usize {
     match value {
         serde_json::Value::String(s) => {
             if crate::redact::contains_unredacted_secret(s) {
@@ -658,11 +678,16 @@ fn count_secrets(value: &serde_json::Value) -> usize {
                 0
             }
         }
-        serde_json::Value::Array(items) => items.iter().map(count_secrets).sum(),
+        serde_json::Value::Array(items) => {
+            items.iter().map(|item| count_secrets(item, false)).sum()
+        }
         serde_json::Value::Object(map) => map
             .iter()
-            .filter(|(k, _)| k.as_str() != "redaction")
-            .map(|(_, v)| count_secrets(v))
+            .filter(|(key, _)| !(root && key.as_str() == "redaction"))
+            .map(|(key, value)| {
+                let key_hits = usize::from(crate::redact::contains_unredacted_secret(key));
+                key_hits + count_secrets(value, false)
+            })
             .sum(),
         _ => 0,
     }
@@ -691,5 +716,144 @@ mod path_tests {
         assert_eq!(file_safe_session_id("ok-id_1"), "ok-id_1");
         assert_eq!(file_safe_session_id("../x"), "___x");
         assert_eq!(file_safe_session_id(&"a".repeat(200)).len(), 64);
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    fn host() -> ModuleHost {
+        ModuleHost::new(PathBuf::new(), Default::default(), None)
+    }
+
+    fn session_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                started_at TEXT NOT NULL,
+                model TEXT NOT NULL
+            );
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                tokens_used INTEGER
+            );",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn insert_session(conn: &Connection) {
+        conn.execute(
+            "INSERT INTO sessions (id, started_at, model)
+             VALUES ('s1', '2020-01-01T00:00:00Z', 'm1')",
+            [],
+        )
+        .unwrap();
+    }
+
+    fn pack_with_branch(branch: serde_json::Value) -> SharePack {
+        serde_json::from_value(serde_json::json!({
+            "version": "1",
+            "exported_at": "2026-01-01T00:00:00Z",
+            "session_id": "s1",
+            "model": "m1",
+            "branches": [branch]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn corrupt_database_errors_instead_of_looking_empty() {
+        let path = std::env::temp_dir().join(format!(
+            "openshield-replay-corrupt-{}-{}.db",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        std::fs::write(&path, b"not a sqlite database").unwrap();
+        let conn = open_db(&path).unwrap();
+        assert!(list_sessions(&conn, &host(), 20).is_err());
+        assert!(load_session(&conn, &host(), "s1").is_err());
+        drop(conn);
+        let _ = std::fs::remove_file(path);
+
+        let empty = Connection::open_in_memory().unwrap();
+        assert!(list_sessions(&empty, &host(), 20).unwrap().is_empty());
+        assert!(load_session(&empty, &host(), "s1").unwrap().is_none());
+    }
+
+    #[test]
+    fn malformed_timestamps_error_and_export_time_is_current() {
+        let conn = session_db();
+        insert_session(&conn);
+        conn.execute(
+            "INSERT INTO messages (id, session_id, role, content, created_at, tokens_used)
+             VALUES ('msg1', 's1', 'user', 'hello', 'not-a-time', 1)",
+            [],
+        )
+        .unwrap();
+        assert!(load_session(&conn, &host(), "s1").is_err());
+
+        conn.execute(
+            "UPDATE messages SET created_at = '2020-01-01T00:00:01Z' WHERE id = 'msg1'",
+            [],
+        )
+        .unwrap();
+        let before = Utc::now();
+        let pack = load_session(&conn, &host(), "s1").unwrap().unwrap();
+        let after = Utc::now();
+        assert!(pack.exported_at >= before && pack.exported_at <= after);
+        assert_eq!(
+            pack.messages[0].timestamp,
+            parse_dt("2020-01-01T00:00:01Z").unwrap()
+        );
+
+        conn.execute("UPDATE sessions SET started_at = 'bad' WHERE id = 's1'", [])
+            .unwrap();
+        assert!(load_session(&conn, &host(), "s1").is_err());
+    }
+
+    #[test]
+    fn invalid_token_counts_are_rejected() {
+        let conn = session_db();
+        insert_session(&conn);
+        conn.execute(
+            "INSERT INTO messages (id, session_id, role, content, created_at, tokens_used)
+             VALUES ('msg1', 's1', 'user', 'hello', '2020-01-01T00:00:01Z', -1)",
+            [],
+        )
+        .unwrap();
+        assert!(list_sessions(&conn, &host(), 20).is_err());
+        assert!(load_session(&conn, &host(), "s1").is_err());
+
+        conn.execute(
+            "UPDATE messages SET tokens_used = 4294967296 WHERE id = 'msg1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            list_sessions(&conn, &host(), 20).unwrap()[0].tokens_used,
+            4_294_967_296
+        );
+        assert!(load_session(&conn, &host(), "s1").is_err());
+    }
+
+    #[test]
+    fn verification_scans_nested_redaction_fields_and_object_keys() {
+        let secret = "sk-abcdefghijklmnopqrstuvwxyz0123456789AB";
+        let nested = pack_with_branch(serde_json::json!({
+            "redaction": {"text": secret}
+        }));
+        assert!(leftover_secrets(&nested).unwrap() > 0);
+
+        let mut object = serde_json::Map::new();
+        object.insert(secret.to_string(), serde_json::Value::Null);
+        let key = pack_with_branch(serde_json::Value::Object(object));
+        assert!(leftover_secrets(&key).unwrap() > 0);
     }
 }
