@@ -510,11 +510,7 @@ version = "0.1.0"
 
     #[test]
     fn test_extract_symbols_records_const_names_and_go_function_kinds() {
-        let rust = extract_symbols(
-            "pub const MAX_RETRIES: usize = 3;\n",
-            "src/lib.rs",
-            "rust",
-        );
+        let rust = extract_symbols("pub const MAX_RETRIES: usize = 3;\n", "src/lib.rs", "rust");
         assert_eq!(rust.len(), 1);
         assert_eq!(rust[0].name, "MAX_RETRIES");
         assert_eq!(rust[0].kind, SymbolKind::Const);
