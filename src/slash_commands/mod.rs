@@ -268,21 +268,19 @@ impl SlashRegistry {
                 usage: "/autoctx [on|off]",
                 category: SlashCategory::Agent,
                 requires_args: false,
-                handler: |args| {
-                    match args {
-                        "on" => SlashResult::Toggle {
-                            setting: "auto_context".to_string(),
-                            value: true,
-                        },
-                        "off" => SlashResult::Toggle {
-                            setting: "auto_context".to_string(),
-                            value: false,
-                        },
-                        _ => SlashResult::Toggle {
-                            setting: "auto_context".to_string(),
-                            value: true, // toggle
-                        },
-                    }
+                handler: |args| match args {
+                    "on" => SlashResult::Toggle {
+                        setting: "auto_context".to_string(),
+                        value: true,
+                    },
+                    "off" => SlashResult::Toggle {
+                        setting: "auto_context".to_string(),
+                        value: false,
+                    },
+                    _ => SlashResult::Toggle {
+                        setting: "auto_context_flip".to_string(),
+                        value: true,
+                    },
                 },
             },
             SlashCommand {
@@ -349,7 +347,8 @@ impl SlashRegistry {
             },
             SlashCommand {
                 name: "swarm",
-                aliases: &["multi", "ensemble"],
+                // Not "multi": /multi is the multi-model comparison toggle.
+                aliases: &["ensemble"],
                 description: "Query multiple providers in parallel and view consensus/divergence",
                 usage: "/swarm <query>",
                 category: SlashCategory::Agent,
@@ -401,18 +400,23 @@ impl SlashRegistry {
                 requires_args: false,
                 handler: |args| {
                     match args {
-                        "safe" => SlashResult::Toggle {
+                        "safe" | "off" => SlashResult::Toggle {
                             setting: "autonomous".to_string(),
                             value: false,
                         },
-                        "fullsend" | "full-send" | "yolo" => SlashResult::Toggle {
+                        "fullsend" | "full-send" | "yolo" | "on" => SlashResult::Toggle {
                             setting: "autonomous".to_string(),
                             value: true,
                         },
-                        _ => SlashResult::Toggle {
-                            setting: "autonomous".to_string(),
-                            value: true, // toggle
+                        // No argument: flip the current state. (`value` is
+                        // unused for a `_flip` setting.)
+                        "" => SlashResult::Toggle {
+                            setting: "autonomous_flip".to_string(),
+                            value: true,
                         },
+                        other => SlashResult::Error(format!(
+                            "Unknown mode '{other}'. Usage: /mode [safe|fullsend]"
+                        )),
                     }
                 },
             },
@@ -563,10 +567,12 @@ impl SlashRegistry {
                 },
             },
             SlashCommand {
-                name: "branch",
-                aliases: &["b", "br"],
+                // Not "branch": /branch, /branches and /switch are the
+                // conversation branches.
+                name: "git-branch",
+                aliases: &["gb", "br"],
                 description: "Show or create git branch",
-                usage: "/branch [name]",
+                usage: "/git-branch [name]",
                 category: SlashCategory::Git,
                 requires_args: false,
                 handler: |args| {
@@ -639,15 +645,35 @@ impl SlashRegistry {
                 },
             },
             SlashCommand {
+                name: "sandbox",
+                aliases: &[],
+                description: "Confine file and shell tools to this directory",
+                usage: "/sandbox [off|ask|strict]",
+                category: SlashCategory::Agent,
+                requires_args: false,
+                // Applied by the TUI, which owns the security engine.
+                handler: |_args| SlashResult::Handled,
+            },
+            SlashCommand {
                 name: "yolo",
                 aliases: &["auto", "approve-all"],
                 description: "Toggle yolo mode (auto-approve all tools)",
                 usage: "/yolo",
                 category: SlashCategory::Agent,
                 requires_args: false,
-                handler: |_args| SlashResult::Toggle {
-                    setting: "yolo".to_string(),
-                    value: true,
+                handler: |args| match args {
+                    "on" => SlashResult::Toggle {
+                        setting: "yolo".to_string(),
+                        value: true,
+                    },
+                    "off" => SlashResult::Toggle {
+                        setting: "yolo".to_string(),
+                        value: false,
+                    },
+                    _ => SlashResult::Toggle {
+                        setting: "yolo_flip".to_string(),
+                        value: true,
+                    },
                 },
             },
             SlashCommand {
@@ -933,6 +959,13 @@ impl SlashRegistry {
         let args = parts.get(1).unwrap_or(&"").trim();
 
         let cmd = self.commands.get(*cmd_name)?;
+        // `/safe` and `/fullsend` are the two settings of `/mode`: the alias
+        // itself says which one is meant.
+        let args = if cmd.name == "mode" && args.is_empty() && *cmd_name != "mode" {
+            cmd_name
+        } else {
+            args
+        };
         Some((cmd.handler)(args))
     }
 
@@ -1046,10 +1079,24 @@ mod tests {
     #[test]
     fn test_slash_mode_toggle() {
         let registry = SlashRegistry::new();
+        // Bare /mode flips; it must not switch autonomy on outright.
         let result = registry.execute("/mode");
         assert!(
-            matches!(result, Some(SlashResult::Toggle { setting, value: true }) if setting == "autonomous")
+            matches!(result, Some(SlashResult::Toggle { setting, .. }) if setting == "autonomous_flip")
         );
+        // /safe always means off, /fullsend always on.
+        assert!(matches!(
+            registry.execute("/safe"),
+            Some(SlashResult::Toggle { setting, value: false }) if setting == "autonomous"
+        ));
+        assert!(matches!(
+            registry.execute("/fullsend"),
+            Some(SlashResult::Toggle { setting, value: true }) if setting == "autonomous"
+        ));
+        assert!(matches!(
+            registry.execute("/yolo off"),
+            Some(SlashResult::Toggle { setting, value: false }) if setting == "yolo"
+        ));
     }
 
     #[test]
@@ -1099,7 +1146,10 @@ mod tests {
     #[test]
     fn test_slash_branch_create() {
         let registry = SlashRegistry::new();
-        let result = registry.execute("/branch feature-x");
+        // /branch belongs to the conversation branches, not to git.
+        assert!(registry.execute("/branch feature-x").is_none());
+        assert!(registry.execute("/multi").is_none());
+        let result = registry.execute("/git-branch feature-x");
         assert!(
             matches!(result, Some(SlashResult::Tool { name, args }) if name == "git" && args.contains("feature-x"))
         );
@@ -1108,9 +1158,10 @@ mod tests {
     #[test]
     fn test_slash_yolo() {
         let registry = SlashRegistry::new();
+        // Bare /yolo flips, so a second /yolo switches it off again.
         let result = registry.execute("/yolo");
         assert!(
-            matches!(result, Some(SlashResult::Toggle { setting, value: true }) if setting == "yolo")
+            matches!(result, Some(SlashResult::Toggle { setting, .. }) if setting == "yolo_flip")
         );
     }
 }

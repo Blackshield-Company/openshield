@@ -22,12 +22,62 @@ pub struct ConsensusEntry {
     pub rejections: Vec<String>,
     pub status: EntryStatus,
     pub timestamp: u64,
+    /// The agents asked to review this entry. Only their votes count.
+    #[serde(default)]
+    pub reviewers: Vec<String>,
+    /// What the reviewers who rejected it said.
+    #[serde(default)]
+    pub feedback: Vec<String>,
 }
 
 /// Shared consensus memory that all agents read and write to.
 pub struct ConsensusMemory {
     mode: String,
     entries: HashMap<String, ConsensusEntry>,
+}
+
+/// Where an entry stands with these votes from `reviewers` reviewers.
+///
+/// - `unanimous`: every reviewer approved; one rejection rejects.
+/// - `leader_decides`: the first vote decides.
+/// - `majority` (and any other value): more than half approved; rejected
+///   once a majority can no longer be reached.
+///
+/// With no reviewer nothing is decided: the author's own opinion of the
+/// work is not a vote.
+fn decide(mode: &str, reviewers: usize, approvals: usize, rejections: usize) -> EntryStatus {
+    if reviewers == 0 {
+        return EntryStatus::Pending;
+    }
+    match mode {
+        "unanimous" => {
+            if rejections > 0 {
+                EntryStatus::Rejected
+            } else if approvals >= reviewers {
+                EntryStatus::Approved
+            } else {
+                EntryStatus::Pending
+            }
+        }
+        "leader_decides" => {
+            if approvals > 0 {
+                EntryStatus::Approved
+            } else if rejections > 0 {
+                EntryStatus::Rejected
+            } else {
+                EntryStatus::Pending
+            }
+        }
+        _ => {
+            if approvals * 2 > reviewers {
+                EntryStatus::Approved
+            } else if rejections * 2 >= reviewers {
+                EntryStatus::Rejected
+            } else {
+                EntryStatus::Pending
+            }
+        }
+    }
 }
 
 impl ConsensusMemory {
@@ -44,48 +94,83 @@ impl ConsensusMemory {
         self.entries.insert(entry.id.clone(), entry);
     }
 
-    /// Approve an entry by a reviewer.
-    pub fn approve_entry(&mut self, entry_id: &str, reviewer: &str) {
-        // Find the pending entry by entry_id
-        if let Some(entry) = self
-            .entries
-            .values_mut()
-            .find(|e| e.id == entry_id && e.status == EntryStatus::Pending)
+    /// Forget everything.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// One entry.
+    pub fn entry(&self, entry_id: &str) -> Option<&ConsensusEntry> {
+        self.entries.get(entry_id)
+    }
+
+    /// Record a reviewer's vote. Returns the entry's new status when this
+    /// vote decided it, `None` when it is still open or the vote does not
+    /// count: the entry is unknown or already decided, or the voter wrote
+    /// the entry or was not asked to review it.
+    pub fn vote(
+        &mut self,
+        entry_id: &str,
+        reviewer: &str,
+        approve: bool,
+        feedback: &str,
+    ) -> Option<EntryStatus> {
+        let entry = self.entries.get_mut(entry_id)?;
+        if entry.status != EntryStatus::Pending
+            || entry.author == reviewer
+            || !entry.reviewers.iter().any(|r| r == reviewer)
         {
-            if !entry.approvals.contains(&reviewer.to_string()) {
-                entry.approvals.push(reviewer.to_string());
-            }
-
-            // Check if consensus is reached
-            let approved = match self.mode.as_str() {
-                "unanimous" => entry.rejections.is_empty(),
-                "majority" => entry.approvals.len() > entry.rejections.len(),
-                "leader_decides" => !entry.approvals.is_empty(),
-                _ => entry.approvals.len() > entry.rejections.len(),
-            };
-
-            if approved {
-                entry.status = EntryStatus::Approved;
+            return None;
+        }
+        // One vote each; the last one stands.
+        entry.approvals.retain(|r| r != reviewer);
+        entry.rejections.retain(|r| r != reviewer);
+        if approve {
+            entry.approvals.push(reviewer.to_string());
+        } else {
+            entry.rejections.push(reviewer.to_string());
+            if !feedback.trim().is_empty() {
+                entry.feedback.push(feedback.trim().to_string());
             }
         }
+        Self::settle(&self.mode, entry)
+    }
+
+    /// A reviewer could not review (its model call failed): the entry is
+    /// decided by the others. Returns the new status when that settles it.
+    pub fn withdraw(&mut self, entry_id: &str, reviewer: &str) -> Option<EntryStatus> {
+        let entry = self.entries.get_mut(entry_id)?;
+        if entry.status != EntryStatus::Pending {
+            return None;
+        }
+        entry.reviewers.retain(|r| r != reviewer);
+        entry.approvals.retain(|r| r != reviewer);
+        entry.rejections.retain(|r| r != reviewer);
+        Self::settle(&self.mode, entry)
+    }
+
+    fn settle(mode: &str, entry: &mut ConsensusEntry) -> Option<EntryStatus> {
+        let status = decide(
+            mode,
+            entry.reviewers.len(),
+            entry.approvals.len(),
+            entry.rejections.len(),
+        );
+        if status == EntryStatus::Pending {
+            return None;
+        }
+        entry.status = status.clone();
+        Some(status)
+    }
+
+    /// Approve an entry by a reviewer.
+    pub fn approve_entry(&mut self, entry_id: &str, reviewer: &str) {
+        self.vote(entry_id, reviewer, true, "");
     }
 
     /// Reject an entry by a reviewer with feedback.
-    pub fn reject_entry(&mut self, entry_id: &str, reviewer: &str, _feedback: &str) {
-        if let Some(entry) = self
-            .entries
-            .values_mut()
-            .find(|e| e.id == entry_id && e.status == EntryStatus::Pending)
-        {
-            if !entry.rejections.contains(&reviewer.to_string()) {
-                entry.rejections.push(reviewer.to_string());
-            }
-
-            // In majority mode, too many rejections can reject the entry
-            if self.mode == "majority" && entry.rejections.len() > entry.approvals.len() {
-                entry.status = EntryStatus::Rejected;
-            }
-        }
+    pub fn reject_entry(&mut self, entry_id: &str, reviewer: &str, feedback: &str) {
+        self.vote(entry_id, reviewer, false, feedback);
     }
 
     /// Get all entries.
@@ -143,84 +228,124 @@ impl ConsensusMemory {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_consensus_add_entry() {
-        let mut mem = ConsensusMemory::new("majority");
-        let entry = ConsensusEntry {
-            id: "test-1".to_string(),
-            author: "agent-1".to_string(),
+    fn entry(id: &str, reviewers: &[&str]) -> ConsensusEntry {
+        ConsensusEntry {
+            id: id.to_string(),
+            author: "author".to_string(),
             task: "Design API".to_string(),
             content: "API spec".to_string(),
             approvals: vec![],
             rejections: vec![],
             status: EntryStatus::Pending,
             timestamp: 0,
-        };
+            reviewers: reviewers.iter().map(|r| r.to_string()).collect(),
+            feedback: vec![],
+        }
+    }
 
-        mem.add_entry(entry);
+    fn status(mem: &ConsensusMemory, id: &str) -> EntryStatus {
+        mem.entry(id).unwrap().status.clone()
+    }
+
+    #[test]
+    fn test_consensus_add_entry() {
+        let mut mem = ConsensusMemory::new("majority");
+        mem.add_entry(entry("test-1", &[]));
         assert_eq!(mem.entry_count(), 1);
+        mem.clear();
+        assert_eq!(mem.entry_count(), 0);
     }
 
     #[test]
-    fn test_consensus_approve_majority() {
+    fn majority_needs_more_than_half_of_the_reviewers() {
         let mut mem = ConsensusMemory::new("majority");
-        let entry = ConsensusEntry {
-            id: "test-1".to_string(),
-            author: "agent-1".to_string(),
-            task: "Design API".to_string(),
-            content: "API spec".to_string(),
-            approvals: vec!["agent-1".to_string()],
-            rejections: vec![],
-            status: EntryStatus::Pending,
-            timestamp: 0,
-        };
+        mem.add_entry(entry("e", &["r1", "r2", "r3"]));
+        assert_eq!(mem.vote("e", "r1", true, ""), None);
+        assert_eq!(status(&mem, "e"), EntryStatus::Pending);
+        assert_eq!(mem.vote("e", "r2", true, ""), Some(EntryStatus::Approved));
+        // Decided: later votes change nothing.
+        assert_eq!(mem.vote("e", "r3", false, "no"), None);
+        assert_eq!(status(&mem, "e"), EntryStatus::Approved);
 
-        mem.add_entry(entry);
-        mem.approve_entry("test-1", "agent-2");
+        mem.add_entry(entry("f", &["r1", "r2", "r3"]));
+        assert_eq!(mem.vote("f", "r1", false, "too vague"), None);
+        assert_eq!(mem.vote("f", "r2", false, " "), Some(EntryStatus::Rejected));
+        assert_eq!(mem.entry("f").unwrap().feedback, vec!["too vague"]);
 
-        let entries = mem.entries();
-        assert_eq!(entries[0].status, EntryStatus::Approved);
+        // One reviewer: its vote is the majority, either way.
+        mem.add_entry(entry("g", &["r1"]));
+        assert_eq!(mem.vote("g", "r1", false, "x"), Some(EntryStatus::Rejected));
+        // Two reviewers who disagree: no majority for it.
+        mem.add_entry(entry("h", &["r1", "r2"]));
+        assert_eq!(mem.vote("h", "r1", true, ""), None);
+        assert_eq!(mem.vote("h", "r2", false, "x"), Some(EntryStatus::Rejected));
     }
 
     #[test]
-    fn test_consensus_reject() {
-        let mut mem = ConsensusMemory::new("majority");
-        let entry = ConsensusEntry {
-            id: "test-1".to_string(),
-            author: "agent-1".to_string(),
-            task: "Design API".to_string(),
-            content: "API spec".to_string(),
-            approvals: vec!["agent-1".to_string()],
-            rejections: vec![],
-            status: EntryStatus::Pending,
-            timestamp: 0,
-        };
+    fn only_the_reviewers_asked_have_a_vote() {
+        for mode in ["majority", "unanimous", "leader_decides", "something-else"] {
+            let mut mem = ConsensusMemory::new(mode);
+            mem.add_entry(entry("e", &["r1"]));
+            // The author approving its own work decides nothing.
+            assert_eq!(mem.vote("e", "author", true, ""), None, "{mode}");
+            assert_eq!(mem.vote("e", "passer-by", true, ""), None, "{mode}");
+            assert_eq!(mem.vote("missing", "r1", true, ""), None, "{mode}");
+            assert_eq!(status(&mem, "e"), EntryStatus::Pending, "{mode}");
+            assert!(mem.entry("e").unwrap().approvals.is_empty());
 
-        mem.add_entry(entry);
-        mem.reject_entry("test-1", "agent-2", "Needs more work");
-        mem.reject_entry("test-1", "agent-3", "Still bad");
+            // An entry nobody was asked to review stays open.
+            mem.add_entry(entry("alone", &[]));
+            mem.approve_entry("alone", "author");
+            assert_eq!(status(&mem, "alone"), EntryStatus::Pending, "{mode}");
+        }
+    }
 
-        let entries = mem.entries();
-        assert_eq!(entries[0].status, EntryStatus::Rejected);
+    #[test]
+    fn unanimous_takes_everyone_and_one_rejection_ends_it() {
+        let mut mem = ConsensusMemory::new("unanimous");
+        mem.add_entry(entry("e", &["r1", "r2"]));
+        assert_eq!(mem.vote("e", "r1", true, ""), None);
+        assert_eq!(mem.vote("e", "r2", true, ""), Some(EntryStatus::Approved));
+
+        mem.add_entry(entry("f", &["r1", "r2"]));
+        assert_eq!(mem.vote("f", "r1", true, ""), None);
+        assert_eq!(
+            mem.vote("f", "r2", false, "no"),
+            Some(EntryStatus::Rejected)
+        );
+    }
+
+    #[test]
+    fn leader_decides_on_the_first_vote() {
+        let mut mem = ConsensusMemory::new("leader_decides");
+        mem.add_entry(entry("e", &["lead"]));
+        mem.reject_entry("e", "lead", "redo it");
+        assert_eq!(status(&mem, "e"), EntryStatus::Rejected);
+    }
+
+    #[test]
+    fn a_vote_can_change_and_a_reviewer_can_drop_out() {
+        let mut mem = ConsensusMemory::new("unanimous");
+        mem.add_entry(entry("e", &["r1", "r2", "r3"]));
+        mem.vote("e", "r1", true, "");
+        mem.vote("e", "r1", true, "");
+        assert_eq!(mem.entry("e").unwrap().approvals.len(), 1);
+        mem.vote("e", "r2", true, "");
+        // The third never answers: the two who did decide.
+        assert_eq!(mem.withdraw("e", "r3"), Some(EntryStatus::Approved));
+
+        // With every reviewer gone nothing is decided.
+        mem.add_entry(entry("f", &["r1"]));
+        assert_eq!(mem.withdraw("f", "r1"), None);
+        assert_eq!(status(&mem, "f"), EntryStatus::Pending);
     }
 
     #[test]
     fn test_consensus_document() {
         let mut mem = ConsensusMemory::new("majority");
-        let entry = ConsensusEntry {
-            id: "test-1".to_string(),
-            author: "agent-1".to_string(),
-            task: "Design API".to_string(),
-            content: "API spec".to_string(),
-            approvals: vec!["agent-1".to_string()],
-            rejections: vec![],
-            status: EntryStatus::Pending,
-            timestamp: 0,
-        };
-
-        mem.add_entry(entry);
+        mem.add_entry(entry("test-1", &["agent-2"]));
         let doc = mem.to_document();
         assert!(doc.contains("Consensus Memory"));
-        assert!(doc.contains("agent-1"));
+        assert!(doc.contains("author"));
     }
 }

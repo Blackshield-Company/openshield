@@ -738,7 +738,9 @@ pub async fn memory_search(
                 .into_response();
         }
     };
-    let limit = params.limit.unwrap_or(10);
+    // Unbounded, a huge value wraps to SQL's "no limit" and returns the
+    // whole database in one response.
+    let limit = params.limit.unwrap_or(10).clamp(1, 200);
 
     if params.recent.unwrap_or(false) {
         match memory.get_recent_sessions(limit) {

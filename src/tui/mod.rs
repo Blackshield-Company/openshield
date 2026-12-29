@@ -28,10 +28,12 @@ mod mouse;
 mod theme;
 mod vim_input;
 
+mod approval;
 mod ascii_art;
 mod chat;
 pub(crate) mod code_display;
 mod render;
+mod splash_art;
 mod sprites;
 mod stream;
 mod syntax_highlight;
@@ -129,6 +131,8 @@ pub(crate) struct App {
     streaming_content: String,
     /// Tool suggestion pending approval.
     pending_suggestion: Option<ToolSuggestion>,
+    /// Tool calls the harness holds until the user answers.
+    approvals: approval::Approvals,
     /// Batch of tool suggestions for multi-file edit approval.
     pending_batch: Option<crate::tools::ToolBatch>,
     /// Currently selected item in batch approval UI.
@@ -552,6 +556,7 @@ impl App {
             is_streaming: false,
             streaming_content: String::new(),
             pending_suggestion: None,
+            approvals: approval::Approvals::default(),
             pending_batch: None,
             batch_selected: 0,
             stream_rx: None,
@@ -1781,10 +1786,12 @@ pub async fn run(config: Config) -> Result<()> {
         crate::tui::theme::set_theme(theme);
     }
 
-    // Enter raw terminal mode
+    // Enter raw terminal mode. The guard puts the terminal back on every way
+    // out of this function, including an early `?` and a panic unwinding
+    // through it; without it the shell is left in raw mode on the alternate
+    // screen with the cursor hidden.
     let mut out = stdout();
-    execute!(out, EnterAlternateScreen, Hide)?;
-    enable_raw_mode()?;
+    let _terminal = TerminalGuard::enter()?;
 
     let mut app = App::new(config.clone())?;
 
@@ -1809,10 +1816,55 @@ pub async fn run(config: Config) -> Result<()> {
         app.mouse_state.disable();
     }
 
-    // Restore terminal
+    // Restore terminal (the guard would do it too; doing it here surfaces
+    // any error from the terminal itself).
+    TUI_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+    let _ = execute!(out, crossterm::event::DisableBracketedPaste);
     disable_raw_mode()?;
     execute!(out, Show, LeaveAlternateScreen)?;
     result
+}
+
+/// True while the TUI owns the terminal.
+static TUI_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Put the terminal back to normal if the TUI still owns it. Safe to call
+/// from a panic hook; does nothing otherwise.
+pub fn restore_terminal() {
+    if !TUI_ACTIVE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let mut out = stdout();
+    let _ = execute!(
+        out,
+        crossterm::event::DisableBracketedPaste,
+        crossterm::event::DisableMouseCapture,
+        Show,
+        LeaveAlternateScreen
+    );
+    let _ = disable_raw_mode();
+}
+
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> Result<Self> {
+        let mut out = stdout();
+        execute!(out, EnterAlternateScreen, Hide)?;
+        TUI_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+        let guard = Self;
+        enable_raw_mode()?;
+        // Pasted text arrives as one event instead of a burst of keys, so a
+        // multi-line paste is not submitted line by line.
+        let _ = execute!(out, crossterm::event::EnableBracketedPaste);
+        Ok(guard)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        restore_terminal();
+    }
 }
 
 async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
@@ -1850,6 +1902,22 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
             crate::tui::render::request_redraw();
         }
 
+        if app.approvals.drop_abandoned() {
+            crate::tui::render::request_redraw();
+        }
+        if let Some(waited) = app.approvals.shown_for() {
+            // The turn waits for the user, so it has not stalled.
+            app.stream_start_time = Some(Instant::now());
+            // Unattended: refuse after a while so the run can go on.
+            let limit = app.config.autonomy.approval_timeout_secs;
+            if app.config.autonomy.enabled && limit > 0 && waited >= Duration::from_secs(limit) {
+                if let Some(note) = app.approvals.answer(approval::Answer::No) {
+                    app.add_system_message(format!("{note} (no answer after {limit}s)"));
+                }
+                crate::tui::render::request_redraw();
+            }
+        }
+
         // Stall watchdog: if a stream has been inactive for over
         // [autonomy] stream_stall_timeout_secs, unwedge the UI no matter where
         // the background task is stuck (hung HTTP request, stuck tool, dead
@@ -1885,9 +1953,33 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
 
         if crossterm::event::poll(timeout)? {
             match event::read()? {
+                // Windows reports key releases as well; acting on them would
+                // enter every key twice.
+                Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Release => {}
+                Event::Paste(text) => {
+                    // Like typing, a paste goes to the input line, not behind
+                    // the splash.
+                    if app.mode == AppMode::Splash {
+                        app.mode = AppMode::Normal;
+                    }
+                    if !app.command_palette.visible
+                        && !app.bookmark_manager.visible
+                        && app.approvals.current().is_none()
+                        && app.mode != AppMode::ToolApproval
+                        && app.mode != AppMode::DiffPreview
+                    {
+                        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                        let at = app.input.floor_char_boundary(app.cursor_position);
+                        app.input.insert_str(at, &text);
+                        app.cursor_position = at + text.len();
+                    }
+                    crate::tui::render::request_redraw();
+                }
+                Event::Resize(..) => crate::tui::render::request_redraw(),
                 Event::Key(key) => {
                     // Vim mode intercepts keys for the input area
                     if app.vim_mode
+                        && app.approvals.current().is_none()
                         && !app.command_palette.visible
                         && !app.bookmark_manager.visible
                         && app.mode != AppMode::ToolApproval
@@ -2275,6 +2367,18 @@ async fn handle_input(app: &mut App, key: KeyEvent) -> Result<bool> {
         if !splash_key_types_text(&key) {
             return Ok(false); // Don't exit
         }
+    }
+
+    // A held tool call: only an answer counts. Ctrl+C still does its job.
+    let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+    if app.approvals.current().is_some() && !ctrl_c {
+        if let Some(answer) = app.approvals.answer_for(&key)
+            && let Some(note) = app.approvals.answer(answer)
+        {
+            app.add_system_message(note);
+        }
+        crate::tui::render::request_redraw();
+        return Ok(false);
     }
 
     // Command palette mode: handle palette navigation
@@ -2786,6 +2890,11 @@ async fn handle_input(app: &mut App, key: KeyEvent) -> Result<bool> {
                 }
             }
         }
+        // An unbound Ctrl or Alt chord is not text: Ctrl+L must not type
+        // "l". Both together is AltGr on some keyboards, which does type.
+        KeyCode::Char(_)
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                != key.modifiers.contains(KeyModifiers::ALT) => {}
         KeyCode::Char(c) => {
             let char_len = c.len_utf8();
             app.input.insert(app.cursor_position, c);
@@ -2924,9 +3033,119 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
         }
     }
 
-    if input == "exit" || input == "quit" {
+    if matches!(input.as_str(), "exit" | "quit" | "/quit" | "/exit" | "/q") {
         app.should_exit = true;
         return Ok(());
+    }
+
+    // Built-in commands the registry only lists. Without these they fell
+    // through every handler and were sent to the model as a prompt.
+    if let Some(command) = input.strip_prefix('/') {
+        let (name, args) = command
+            .split_once(char::is_whitespace)
+            .map_or((command, ""), |(name, args)| (name, args.trim()));
+        match name {
+            "help" | "h" | "?" => {
+                let mut lines = vec!["Commands:".to_string()];
+                for cmd in slash_registry.all_commands() {
+                    lines.push(format!("  {:<28} {}", cmd.usage, cmd.description));
+                }
+                lines.push(
+                    "Also: /new /sessions /branch /branches /switch /mcp /theme /export /import /quit"
+                        .to_string(),
+                );
+                app.add_system_message(lines.join("\n"));
+                return Ok(());
+            }
+            "clear" | "cls" | "reset" => {
+                app.clear_conversation();
+                app.add_system_message("🧹 Conversation cleared.".to_string());
+                return Ok(());
+            }
+            "stats" | "status" | "info" => {
+                let (messages, tokens) = app.session_usage();
+                let (billed_tokens, cost) = crate::providers::get_session_usage();
+                app.add_system_message(format!(
+                    "📊 Session #{}: model {} · {} messages (~{} tokens of text) · {} tokens used, ${:.4} estimated · up {}s",
+                    &app.session_id[..app.session_id.len().min(8)],
+                    app.model,
+                    messages,
+                    tokens,
+                    billed_tokens,
+                    cost,
+                    app.session_start.elapsed().as_secs()
+                ));
+                return Ok(());
+            }
+            "context" | "memory" if args.is_empty() => {
+                let injector = ContextInjector::new(&app.memory);
+                match injector.get_context_summary(&app.session_id) {
+                    Ok(summary) => app.add_system_message(format!("Context:\n{}", summary)),
+                    Err(e) => app.add_system_message(format!("Failed to get context: {}", e)),
+                }
+                return Ok(());
+            }
+            "sandbox" => {
+                let mut config = app.security_engine.config.clone();
+                if args.is_empty() {
+                    app.add_system_message(format!(
+                        "🧱 Sandbox: {}. /sandbox off: tools work anywhere. ask: outside this \
+                         directory needs approval (asked in the desktop app and channels, refused \
+                         in this terminal). strict: outside is always refused, and so are commands \
+                         whose files cannot be told in advance. Programs that a command starts \
+                         are not confined.",
+                        config.sandbox_summary()
+                    ));
+                } else if !config.choose_sandbox(args) {
+                    app.add_system_message("Usage: /sandbox [off|ask|strict]".to_string());
+                } else {
+                    match crate::security::SecurityEngine::new(config.clone()) {
+                        Ok(engine) => {
+                            engine.set_yolo_mode(app.yolo_mode);
+                            engine.set_autonomous_mode(app.autonomous_mode || app.yolo_mode);
+                            app.security_engine = engine;
+                            // Save the choice into the file's own settings:
+                            // the running config may carry a /profile that
+                            // was only meant for this session.
+                            let stored = crate::security::SecurityConfig::load_effective()
+                                .and_then(|mut file| {
+                                    file.choose_sandbox(args);
+                                    file.save()
+                                });
+                            let saved = match stored {
+                                Ok(()) => "saved to security.toml".to_string(),
+                                Err(e) => format!("this session only, not saved: {e}"),
+                            };
+                            let area = config
+                                .sandbox_directory()
+                                .map(|dir| format!(" in {}", dir.display()))
+                                .unwrap_or_default();
+                            app.add_system_message(format!(
+                                "🧱 Sandbox: {}{} ({})",
+                                config.sandbox_summary(),
+                                area,
+                                saved
+                            ));
+                        }
+                        Err(e) => app.add_system_message(format!("❌ Sandbox not changed: {e}")),
+                    }
+                }
+                return Ok(());
+            }
+            "theme" => {
+                let names = crate::tui::theme::Theme::names().join(", ");
+                if args.is_empty() {
+                    app.add_system_message(format!("🎨 Themes: {names}. Use /theme <name>."));
+                } else if let Some(theme) = crate::tui::theme::Theme::by_name(args) {
+                    crate::tui::theme::set_theme(theme);
+                    app.add_system_message(format!("🎨 Theme: {args}"));
+                } else {
+                    app.add_system_message(format!("❌ No theme '{args}'. Themes: {names}"));
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
     }
 
     // Smart context pin/unpin pseudo-prompts from slash command handler
@@ -4279,6 +4498,7 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
                 app.streaming_content.clear();
                 app.reasoning_content.clear();
                 app.is_reasoning = false;
+                app.approvals.clear();
                 app.stream_rx = None; // drop receiver → background task's tx.send() will fail
                 // Abort the background task to prevent memory leak from orphaned task
                 if let Some(handle) = app.stream_task.take() {
@@ -4336,6 +4556,24 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
             Err(e) => app.add_system_message(format!("Test error: {}", e)),
         }
         return Ok(());
+    }
+
+    // A slash command nothing above recognised is a typo, not a prompt:
+    // sending "/hlep" to the model costs a turn and answers nothing. A path
+    // ("/etc/hosts looks wrong") has a second slash and is left alone.
+    if let Some(command) = input.strip_prefix('/') {
+        let name = command.split_whitespace().next().unwrap_or("");
+        if !name.is_empty()
+            && name != "agent"
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '?')
+        {
+            app.add_system_message(format!(
+                "❓ Unknown command /{name}. Type /help for the list."
+            ));
+            return Ok(());
+        }
     }
 
     // ── Busy Guard: one stream at a time ────────────────────────────────────
@@ -4464,7 +4702,10 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
     let compression_notice = if let Some(ref mut compressor) = app.compressor {
         let estimated = crate::memory::compression::estimate_tokens(&model_messages);
         let threshold_trigger = compressor.should_compress(estimated, app.model_context_length);
-        let hard_limit_trigger = estimated > (app.model_context_length * 95 / 100);
+        // A context length of 0 means "unknown" (a local model): there is
+        // no limit to measure against, and dividing by it would panic.
+        let hard_limit_trigger =
+            app.model_context_length > 0 && estimated > (app.model_context_length * 95 / 100);
 
         if threshold_trigger || hard_limit_trigger {
             match compressor.compress(&mut model_messages, &app.provider) {
@@ -5163,13 +5404,6 @@ async fn stream_model_response_task(
             let harness_config = crate::harness::HarnessConfig {
                 primary_model: model_for_blocking,
                 max_tool_loops: 10,
-                // The TUI attaches no approval gate to the harness, so a
-                // RequireApproval decision (Critical risk, sudo, sensitive
-                // paths, sandbox escapes) must be refused here rather than
-                // executed unprompted. Yolo mode already turns everything
-                // except sudo/sensitive paths into Allow, which keeps
-                // those two "never bypassed" as documented.
-                require_tool_approval: true,
                 multi_model_enabled: false,
                 memory_context_limit: 5,
                 skills_enabled: true,
@@ -5188,6 +5422,10 @@ async fn stream_model_response_task(
                 history_for_blocking,
                 security_engine_for_blocking,
             )?;
+
+            // Critical risk, sudo, sensitive paths and sandbox escapes are
+            // held until the user answers in the interface.
+            engine.set_approval_gate(Some(approval::make_gate(tx_for_blocking.clone())));
 
             let (h_tx, mut h_rx) =
                 tokio::sync::mpsc::unbounded_channel::<crate::harness::HarnessEvent>();
@@ -5752,19 +5990,8 @@ async fn handle_slash_result(
                     let provider = app.provider.clone();
                     let model = app.model.clone();
                     let task = args.clone();
-                    let project_path = app.project_path.clone();
 
                     tokio::spawn(async move {
-                        // Create a git worktree for isolated background execution
-                        let worktree_path = match create_worktree(&project_path, &task).await {
-                            Ok(path) => path,
-                            Err(e) => {
-                                tracing::error!("[headless] Worktree creation failed: {}", e);
-                                // Fall back to running in-place
-                                project_path.clone()
-                            }
-                        };
-
                         let config = crate::headless::HeadlessConfig {
                             task: task.to_string(),
                             yolo: true,
@@ -5778,9 +6005,9 @@ async fn handle_slash_result(
                             stream_stall_timeout: None,
                             stream_retry_base_delay: None,
                         };
-                        let security = match crate::security::SecurityEngine::new(
-                            crate::security::SecurityConfig::default(),
-                        ) {
+                        let security = match crate::security::SecurityConfig::load_effective()
+                            .and_then(crate::security::SecurityEngine::new)
+                        {
                             Ok(s) => s,
                             Err(e) => {
                                 tracing::error!("[headless] Security init failed: {}", e);
@@ -5790,20 +6017,18 @@ async fn handle_slash_result(
                         match crate::headless::run_headless(config, provider, model, security, None)
                             .await
                         {
-                            Ok(summary) => {
-                                tracing::info!("[headless] Complete: {}", summary);
-                                // Clean up worktree after completion
-                                let _ = remove_worktree(&project_path, &worktree_path).await;
-                            }
-                            Err(e) => {
-                                tracing::error!("[headless] Failed: {}", e);
-                                let _ = remove_worktree(&project_path, &worktree_path).await;
-                            }
+                            Ok(summary) => tracing::info!("[headless] Complete: {}", summary),
+                            Err(e) => tracing::error!("[headless] Failed: {}", e),
                         }
                     });
 
+                    // Tools act on the process's working directory, so the
+                    // run shares this checkout; saying otherwise would invite
+                    // the user to keep editing the same files.
                     app.add_system_message(
-                        "🤖 Headless task spawned in background (worktree isolated).".to_string(),
+                        "🤖 Headless task started in the background. It works in this checkout \
+                         with tool prompts off (sudo and sensitive paths stay blocked)."
+                            .to_string(),
                     );
                 }
                 _ => {
@@ -5833,6 +6058,19 @@ async fn handle_slash_result(
             Ok(true)
         }
         SlashResult::Toggle { setting, value } => {
+            // A `<name>_flip` setting inverts the current state; a plain
+            // name sets the value the command asked for.
+            let (setting, value) = match setting.as_str() {
+                "autonomous_flip" => ("autonomous".to_string(), !app.autonomous_mode),
+                "yolo_flip" => ("yolo".to_string(), !app.yolo_mode),
+                "auto_context_flip" => (
+                    "auto_context".to_string(),
+                    !app.context_mode_engine
+                        .as_ref()
+                        .is_some_and(|engine| engine.config.enabled),
+                ),
+                _ => (setting, value),
+            };
             match setting.as_str() {
                 "plan_mode" => {
                     app.plan_mode = value;
@@ -5936,9 +6174,18 @@ async fn handle_slash_result(
                 },
                 "yolo" => {
                     app.yolo_mode = value;
+                    // The security engine decides what runs unprompted; the
+                    // flag alone changed only the status line.
+                    app.security_engine.set_yolo_mode(value);
+                    app.security_engine
+                        .set_autonomous_mode(value || app.autonomous_mode);
                     app.add_system_message(format!(
                         "⚡ YOLO mode: {}",
-                        if value { "ON" } else { "OFF" }
+                        if value {
+                            "ON — tools run without asking (sudo and sensitive paths still blocked)"
+                        } else {
+                            "OFF"
+                        }
                     ));
                 }
                 "batch_approve_all" => {
@@ -6782,76 +7029,6 @@ async fn auto_run_tests(app: &mut App) -> Result<()> {
         "🧪 Auto-test results: {}\n```\n{}\n```",
         status, result
     ));
-    Ok(())
-}
-
-/// Create a git worktree for isolated background task execution.
-/// Returns the path to the new worktree directory.
-async fn create_worktree(project_path: &str, task: &str) -> anyhow::Result<String> {
-    // Sanitize task name for directory
-    let sanitized: String = task
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .take(40)
-        .collect();
-    let branch_name = format!("openshield-headless-{}", sanitized);
-    let worktree_path = format!("{}/.openshield-worktrees/{}", project_path, branch_name);
-
-    // Ensure the worktrees directory exists
-    let _ = tokio::fs::create_dir_all(format!("{}/.openshield-worktrees", project_path)).await;
-
-    // Create worktree from current HEAD
-    let output = tokio::process::Command::new("git")
-        .args([
-            "worktree",
-            "add",
-            "-B",
-            &branch_name,
-            &worktree_path,
-            "HEAD",
-        ])
-        .current_dir(project_path)
-        .output()
-        .await
-        .map_err(|e| anyhow::anyhow!("git worktree add failed: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow::anyhow!("git worktree add failed: {}", stderr));
-    }
-
-    tracing::info!("[worktree] Created {} at {}", branch_name, worktree_path);
-    Ok(worktree_path)
-}
-
-/// Remove a git worktree and clean up.
-async fn remove_worktree(project_path: &str, worktree_path: &str) -> anyhow::Result<()> {
-    let output = tokio::process::Command::new("git")
-        .args(["worktree", "remove", "--force", worktree_path])
-        .current_dir(project_path)
-        .output()
-        .await
-        .map_err(|e| anyhow::anyhow!("git worktree remove failed: {}", e))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        tracing::warn!("[worktree] Remove warning: {}", stderr);
-    }
-
-    // Prune orphaned worktrees
-    let _ = tokio::process::Command::new("git")
-        .args(["worktree", "prune"])
-        .current_dir(project_path)
-        .output()
-        .await;
-
-    tracing::info!("[worktree] Removed {}", worktree_path);
     Ok(())
 }
 

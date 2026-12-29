@@ -96,26 +96,13 @@ pub fn redact_text(input: &str, denylist: &[String], report: &mut RedactionRepor
         }
     }
 
-    // The `regex` crate has no lookahead, so skip values already replaced
-    // with `***` when counting leftovers on verify.
-    if let Ok(re) = Regex::new(r"(?i)(API_KEY|SECRET|TOKEN|PASSWORD|PWD)=([^\s]+)") {
-        let n = re
-            .captures_iter(&out)
-            .filter(|c| c.get(2).is_some_and(|m| m.as_str() != "***"))
-            .count();
-        if n > 0 {
-            out = re
-                .replace_all(&out, |caps: &regex::Captures| {
-                    if &caps[2] == "***" {
-                        caps[0].to_string()
-                    } else {
-                        format!("{}=***", &caps[1])
-                    }
-                })
-                .into_owned();
-            report.bump("env", n);
-        }
-    }
+    // Same rules as the host's tool output. Values already masked are not
+    // counted, so `verify` accepts a redacted pack.
+    let (masked, n) = openshield_sdk::redact::mask_url_passwords(&out);
+    report.bump("url_password", n);
+    let (masked, m) = openshield_sdk::redact::mask_named_secrets(&masked);
+    report.bump("env", m);
+    out = masked;
 
     for literal in denylist {
         if literal.is_empty() {
@@ -211,6 +198,21 @@ mod tests {
         assert!(report.categories.contains_key("denylist"));
         // Placeholders must not look like fresh secrets to verify.
         assert!(!contains_unredacted_secret(&out));
+    }
+
+    #[test]
+    fn redacts_secret_names_and_url_passwords() {
+        let mut report = RedactionReport::new();
+        let out = redact_text(
+            "AWS_SECRET_ACCESS_KEY=abc postgres://u:hunter2@db/x",
+            &[],
+            &mut report,
+        );
+        assert_eq!(out, "AWS_SECRET_ACCESS_KEY=*** postgres://u:***@db/x");
+        assert_eq!(report.categories.get("env"), Some(&1));
+        assert_eq!(report.categories.get("url_password"), Some(&1));
+        assert!(!contains_unredacted_secret(&out));
+        assert!(contains_unredacted_secret("SECRET_KEY=abc"));
     }
 
     #[test]

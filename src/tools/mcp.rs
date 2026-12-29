@@ -32,6 +32,9 @@ pub(crate) fn format_call_result(result: &CallToolResult) -> String {
             crate::mcp::protocol::ToolContent::Image { data, mime_type } => {
                 output.push_str(&format!("[Image: {} ({} bytes)]\n", mime_type, data.len()));
             }
+            crate::mcp::protocol::ToolContent::Audio { data, mime_type } => {
+                output.push_str(&format!("[Audio: {} ({} bytes)]\n", mime_type, data.len()));
+            }
             crate::mcp::protocol::ToolContent::Resource { resource } => {
                 output.push_str(&format!("[Resource: {}]\n", resource.uri));
                 if let Some(text) = &resource.text {
@@ -39,7 +42,29 @@ pub(crate) fn format_call_result(result: &CallToolResult) -> String {
                     output.push('\n');
                 }
             }
+            crate::mcp::protocol::ToolContent::ResourceLink {
+                uri,
+                name,
+                description,
+            } => {
+                output.push_str(&format!("[Resource link: {uri}"));
+                for part in [name, description].into_iter().flatten() {
+                    output.push_str(&format!(" - {part}"));
+                }
+                output.push_str("]\n");
+            }
+            crate::mcp::protocol::ToolContent::Unknown => {
+                output.push_str("[Content of a kind this client cannot show]\n");
+            }
         }
+    }
+
+    // A server with an output schema may send the value alone.
+    if output.trim().is_empty()
+        && let Some(value) = &result.structured_content
+    {
+        output.push_str(&serde_json::to_string_pretty(value).unwrap_or_default());
+        output.push('\n');
     }
 
     if result.is_error == Some(true) {

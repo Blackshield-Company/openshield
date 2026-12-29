@@ -116,6 +116,9 @@ Telegram and Discord setup, systemd, and Termux:Boot notes are in [docs/channels
 | `Ctrl+A` | Toggle autonomous mode |
 | `Ctrl+T` | Cycle themes |
 | `/multi` | Toggle multi-model mode |
+| `/branch <name>`, `/branches`, `/switch <n>` | Conversation branches (`/git-branch` is the git one) |
+| `/safe`, `/fullsend` | Autonomous mode off / on; `/mode` and `/yolo` flip |
+| `/help` | List commands |
 | `/compare` | Show multi-model comparison |
 | `↑/↓` | Navigate history |
 
@@ -313,4 +316,6 @@ isolated config whose only provider is that mock, and serves a browser terminal
 | `OPENSHIELD_MOCK_PORT` | `7682` | Port for `mock-provider` |
 
 The web terminal has no authentication and gives a shell-capable agent session, so only
-expose it beyond loopback on a sandboxed host.
+expose it beyond loopback on a sandboxed host. It accepts WebSocket connections from its
+own page only; bound to loopback it also requires a loopback `Host`, so to put it behind a
+reverse proxy bind it to the proxy-facing address instead of 127.0.0.1. At most 8 sessions run at once.

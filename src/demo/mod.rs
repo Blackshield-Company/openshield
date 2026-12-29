@@ -50,9 +50,47 @@ pub fn write_demo_config(root: &Path, mock_base: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Terminals open at once. Each one is a full TUI process.
+const MAX_SESSIONS: usize = 8;
+
 #[derive(Clone)]
 struct DemoState {
     root: PathBuf,
+    sessions: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Bound to loopback: only loopback host names are then accepted.
+    local_only: bool,
+}
+
+/// Host name of an authority (`host`, `host:port`, `[v6]:port`).
+fn host_of(authority: &str) -> &str {
+    if let Some(rest) = authority.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest);
+    }
+    authority
+        .rsplit_once(':')
+        .map_or(authority, |(host, _)| host)
+}
+
+/// May this request open a terminal? The terminal runs commands as the user
+/// who started the demo, so a page on another site must not be able to
+/// connect to it (browsers let any site open a WebSocket to localhost), and
+/// neither must a foreign name resolved to 127.0.0.1 (DNS rebinding).
+fn upgrade_allowed(headers: &axum::http::HeaderMap, local_only: bool) -> bool {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let Some(host) = header("host") else {
+        return false;
+    };
+    if local_only && !matches!(host_of(host), "localhost" | "127.0.0.1" | "::1") {
+        return false;
+    }
+    match header("origin") {
+        // Browsers always send Origin on a WebSocket: it must be this server.
+        Some(origin) => origin
+            .split_once("://")
+            .is_some_and(|(_, authority)| authority.eq_ignore_ascii_case(host)),
+        // Not a browser (curl, a test client): nothing to forge.
+        None => true,
+    }
 }
 
 pub async fn run(bind: Option<String>, port: Option<u16>) -> anyhow::Result<()> {
@@ -69,20 +107,45 @@ pub async fn run(bind: Option<String>, port: Option<u16>) -> anyhow::Result<()> 
     let mock_addr = mock::spawn_ephemeral().await?;
     write_demo_config(&root, &format!("http://{}/v1", mock_addr))?;
 
-    let state = DemoState { root: root.clone() };
+    let local_only = matches!(bind.as_str(), "127.0.0.1" | "localhost" | "::1");
+    let state = DemoState {
+        root: root.clone(),
+        sessions: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_SESSIONS)),
+        local_only,
+    };
     let app = Router::new()
         .route("/", get(|| async { Html(PAGE) }))
         .route("/health", get(|| async { "ok" }))
         .route(
             "/ws",
-            get(move |ws: WebSocketUpgrade| {
-                let st = state.clone();
-                async move { ws.on_upgrade(move |s| session(s, st)).into_response() }
-            }),
+            get(
+                move |headers: axum::http::HeaderMap, ws: WebSocketUpgrade| {
+                    let st = state.clone();
+                    async move {
+                        if !upgrade_allowed(&headers, st.local_only) {
+                            return axum::http::StatusCode::FORBIDDEN.into_response();
+                        }
+                        let Ok(permit) = st.sessions.clone().try_acquire_owned() else {
+                            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        };
+                        ws.on_upgrade(move |s| async move {
+                            session(s, st).await;
+                            drop(permit);
+                        })
+                        .into_response()
+                    }
+                },
+            ),
         );
     let addr = format!("{}:{}", bind, port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     println!("🛡 OpenShield demo web terminal: http://{}", addr);
+    if !local_only {
+        println!(
+            "   ⚠ bound to {bind}: anyone who can reach this port gets a terminal that runs \
+             commands as you. Put it behind authentication or bind to 127.0.0.1."
+        );
+    }
     println!(
         "   mock provider: http://{}/v1  demo dir: {}",
         mock_addr,
@@ -172,10 +235,46 @@ async fn session(mut ws: WebSocket, st: DemoState) {
         }
     }
     let _ = child.kill();
+    // Reap it, or every closed tab leaves a zombie behind.
+    let _ = tokio::task::spawn_blocking(move || child.wait()).await;
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_this_server_s_own_page_may_open_a_terminal() {
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            let mut map = axum::http::HeaderMap::new();
+            for (name, value) in pairs {
+                map.insert(*name, value.parse().unwrap());
+            }
+            map
+        };
+        let own = headers(&[
+            ("host", "127.0.0.1:7681"),
+            ("origin", "http://127.0.0.1:7681"),
+        ]);
+        assert!(super::upgrade_allowed(&own, true));
+        let other_site = headers(&[
+            ("host", "127.0.0.1:7681"),
+            ("origin", "https://evil.example"),
+        ]);
+        assert!(!super::upgrade_allowed(&other_site, true));
+        let rebound = headers(&[
+            ("host", "evil.example:7681"),
+            ("origin", "http://evil.example:7681"),
+        ]);
+        assert!(!super::upgrade_allowed(&rebound, true));
+        assert!(
+            super::upgrade_allowed(&rebound, false),
+            "a public bind serves its own name"
+        );
+        assert!(super::upgrade_allowed(
+            &headers(&[("host", "localhost:7681")]),
+            true
+        ));
+    }
+
     #[test]
     fn writes_loadable_config() {
         let dir = std::env::temp_dir().join(format!("osdemo-test-{}", std::process::id()));

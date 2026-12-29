@@ -84,6 +84,58 @@ impl std::fmt::Display for StalledStreamError {
 
 impl std::error::Error for StalledStreamError {}
 
+/// Give every tool call in a trailing assistant message a result. The tool
+/// loop stops at its cap with the model's last request still unanswered, and
+/// providers reject a history where a call has no matching tool message, which
+/// would break every later turn of the session.
+///
+/// Returns whether there were any: the turn then ended at the cap with the
+/// model still asking for tools, not because it had finished.
+fn close_unanswered_tool_calls(messages: &mut Vec<Message>, max_tool_loops: usize) -> bool {
+    let Some(last) = messages.last() else {
+        return false;
+    };
+    if last.role != "assistant" {
+        return false;
+    }
+    let Some(calls) = last.tool_calls.clone() else {
+        return false;
+    };
+    let any = !calls.is_empty();
+    for call in calls {
+        messages.push(Message {
+            role: "tool".to_string(),
+            content: format!(
+                "Not run: the limit of {max_tool_loops} tool rounds for one turn was reached. \
+                 Summarise what is done and what is left."
+            ),
+            images: None,
+            tool_call_id: Some(call.id),
+            tool_calls: None,
+            reasoning_content: None,
+        });
+    }
+    any
+}
+
+/// The model's reply was cut off by a dropped connection.
+#[derive(Debug)]
+pub(crate) struct InterruptedStreamError {
+    pub(crate) attempts: u32,
+}
+
+impl std::fmt::Display for InterruptedStreamError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "connection to the model dropped before the reply was complete ({} attempt(s) made)",
+            self.attempts
+        )
+    }
+}
+
+impl std::error::Error for InterruptedStreamError {}
+
 struct CollectedStream {
     content: String,
     reasoning: String,
@@ -127,7 +179,6 @@ pub struct HarnessConfig {
     /// Maximum tool calling loops per turn.
     pub max_tool_loops: usize,
     /// Whether to require user approval for tool calls.
-    pub require_tool_approval: bool,
     /// Whether to enable multi-model responses.
     pub multi_model_enabled: bool,
     /// Number of past messages to inject from memory.
@@ -148,7 +199,6 @@ impl Default for HarnessConfig {
     fn default() -> Self {
         Self {
             max_tool_loops: 10,
-            require_tool_approval: false,
             multi_model_enabled: false,
             memory_context_limit: 5,
             skills_enabled: true,
@@ -163,6 +213,9 @@ impl Default for HarnessConfig {
 }
 
 /// The central AI harness engine.
+/// Most of one recalled message that is put into a request.
+const MAX_RECALLED_BYTES: usize = 2000;
+
 impl HarnessEngine {
     /// Build a static system prompt used for tests and headless mode.
     ///
@@ -343,6 +396,7 @@ impl HarnessEngine {
     /// This handles: memory injection → skill triggering → model call → tool execution → response.
     pub async fn run_turn(&mut self, user_message: &str) -> Result<HarnessResponse> {
         self.state.turn_count += 1;
+        self.state.tool_rounds_last_turn = 0;
 
         // Build the conversation messages
         let mut messages = self.build_conversation_messages(user_message)?;
@@ -366,7 +420,7 @@ impl HarnessEngine {
         };
 
         // Query primary model
-        let primary_response = self.query_primary(request).await?;
+        let mut primary_response = self.query_primary(request).await?;
 
         // Handle tool calls if present
         let mut tool_results = Vec::new();
@@ -381,6 +435,9 @@ impl HarnessEngine {
             let mut current_tool_calls = primary_response.tool_calls.clone();
             let mut current_content = primary_response.content.clone();
             let mut current_reasoning = primary_response.reasoning.clone();
+            let mut final_finish_reason = primary_response.finish_reason.clone();
+            let mut follow_up_tokens = 0;
+            let mut had_follow_up = false;
 
             // Add the assistant message with tool_calls
             current_messages.push(Message {
@@ -394,6 +451,7 @@ impl HarnessEngine {
 
             while loop_count < self.config.max_tool_loops {
                 loop_count += 1;
+                self.state.tool_rounds_last_turn = loop_count;
 
                 // Execute all tool calls in this response
                 let mut batch_results = Vec::new();
@@ -435,6 +493,13 @@ impl HarnessEngine {
 
                 current_content = choice.message.content.clone();
                 current_reasoning = choice.message.reasoning_content.clone();
+                final_finish_reason = choice.finish_reason.clone();
+                had_follow_up = true;
+                follow_up_tokens += follow_up
+                    .usage
+                    .as_ref()
+                    .map(|u| u.completion_tokens)
+                    .unwrap_or(0);
 
                 // Update messages with the follow-up
                 current_messages.push(Message {
@@ -458,7 +523,19 @@ impl HarnessEngine {
             }
 
             // Update state messages with the full conversation
+            if close_unanswered_tool_calls(&mut current_messages, self.config.max_tool_loops) {
+                final_finish_reason = Some("tool_calls".to_string());
+            }
             messages = current_messages;
+
+            // The answer of the turn is what the model said after its last
+            // tool round, not what it said before the first.
+            if had_follow_up {
+                primary_response.content = current_content;
+                primary_response.reasoning = current_reasoning;
+                primary_response.metrics.tokens_generated += follow_up_tokens;
+            }
+            primary_response.finish_reason = final_finish_reason;
         } else {
             // No tool calls, just add the assistant response
             messages.push(Message {
@@ -543,6 +620,7 @@ impl HarnessEngine {
             let mut finish_reason = None;
             let mut pending_events = Vec::new();
             let mut stalled = None;
+            let mut interrupted = false;
             while let Some(chunk) = rx.recv().await {
                 match chunk {
                     StreamChunk::Reasoning(r) => {
@@ -586,6 +664,10 @@ impl HarnessEngine {
                             function: crate::providers::ToolCallFunction { name, arguments },
                         });
                     }
+                    StreamChunk::Finish(fr) if fr == crate::providers::FINISH_INTERRUPTED => {
+                        interrupted = true;
+                        break;
+                    }
                     StreamChunk::Finish(fr) => {
                         let terminal = matches!(
                             fr.as_str(),
@@ -606,6 +688,40 @@ impl HarnessEngine {
                         break;
                     }
                 }
+            }
+            if interrupted {
+                // A partial reply is not an answer, and a half-received tool
+                // call must never run. Nothing from this attempt was shown in
+                // headless mode, so it is safe to ask again.
+                let out_of_time = deadline.is_some_and(|end| tokio::time::Instant::now() >= end);
+                if attempt >= max_attempts || out_of_time {
+                    return Err(InterruptedStreamError { attempts: attempt }.into());
+                }
+                let delay = stall_backoff(
+                    attempt,
+                    base_delay,
+                    Duration::ZERO,
+                    deadline.map(|end| end.saturating_duration_since(tokio::time::Instant::now())),
+                );
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                attempt += 1;
+                continue;
+            }
+            if finish_reason.as_deref() == Some("error") {
+                // The provider reported a failure inside a 2xx stream. It is
+                // an error, not something the assistant said: keep it out of
+                // the history and let the caller decide whether to retry.
+                let detail = content.trim();
+                anyhow::bail!(
+                    "{}",
+                    if detail.is_empty() {
+                        "API error: the provider reported a failure mid-stream"
+                    } else {
+                        detail.trim_start_matches('[').trim_end_matches(']')
+                    }
+                );
             }
             if let Some(stall) = stalled {
                 if attempt >= max_attempts {
@@ -684,6 +800,7 @@ impl HarnessEngine {
         deadline: Option<tokio::time::Instant>,
     ) -> Result<HarnessResponse> {
         self.state.turn_count += 1;
+        self.state.tool_rounds_last_turn = 0;
         let _ = tx.send(HarnessEvent::Start);
 
         // Build the conversation messages
@@ -763,6 +880,7 @@ impl HarnessEngine {
 
             while loop_count < self.config.max_tool_loops {
                 loop_count += 1;
+                self.state.tool_rounds_last_turn = loop_count;
 
                 // Execute all tool calls in this response
                 let mut batch_results = Vec::new();
@@ -885,6 +1003,13 @@ impl HarnessEngine {
                 current_tool_calls = follow_tool_calls;
             }
 
+            if close_unanswered_tool_calls(&mut current_messages, self.config.max_tool_loops) {
+                // Whatever the provider said (a stream that ends without a
+                // reason is read as "stop"), a turn cut off with tool calls
+                // waiting has not stopped: a caller that takes "stop" for
+                // "the task is done" would report success.
+                final_finish_reason = Some("tool_calls".to_string());
+            }
             messages = current_messages;
         } else {
             messages.push(Message {
@@ -1055,18 +1180,23 @@ impl HarnessEngine {
             return Ok(Vec::new());
         }
 
-        // Try semantic search first
-        let semantic_results = self.memory.semantic_search(query, limit)?;
-        if !semantic_results.is_empty() {
-            return Ok(semantic_results
-                .into_iter()
-                .map(|(msg, _score)| msg)
-                .collect());
-        }
-
-        // Fall back to keyword search
-        let keyword_results = self.memory.search_messages(query, limit)?;
-        Ok(keyword_results)
+        // Only messages that are about the same thing, and none from this
+        // conversation: its history is in the request already.
+        let recalled = self.memory.recall(query, limit, Some(&self.session_id))?;
+        Ok(recalled
+            .into_iter()
+            .map(|(mut message, _score)| {
+                // An old answer can be a whole file; a part of it is enough
+                // to say what was done.
+                if message.content.len() > MAX_RECALLED_BYTES {
+                    message.content = format!(
+                        "{}\n[... earlier message shortened]",
+                        crate::utils::truncate_str(&message.content, MAX_RECALLED_BYTES)
+                    );
+                }
+                message
+            })
+            .collect())
     }
 
     /// Query the primary model and parse the response.
@@ -1253,6 +1383,24 @@ impl HarnessEngine {
         let tool_name = &tool_call.function.name;
         let args = &tool_call.function.arguments;
 
+        // Arguments that open a JSON object but do not parse were cut off
+        // (output limit, dropped connection). Running them would write a
+        // truncated file or a half command, so hand the problem back.
+        if args.trim_start().starts_with('{')
+            && serde_json::from_str::<serde_json::Value>(args).is_err()
+        {
+            return Ok(ToolExecutionResult {
+                tool_call_id: tool_call.id.clone(),
+                tool_name: tool_name.clone(),
+                args: args.clone(),
+                result: "Not run: the arguments are not complete JSON, so the call was cut off \
+                         before it finished. Send it again; for a large file, write it in smaller parts."
+                    .to_string(),
+                success: false,
+                execution_time_ms: start.elapsed().as_millis() as u64,
+            });
+        }
+
         // Security check
         match self.security_engine.check_tool_call(tool_name, args) {
             SecurityDecision::Allow => {}
@@ -1286,14 +1434,14 @@ impl HarnessEngine {
                             execution_time_ms: start.elapsed().as_millis() as u64,
                         });
                     }
-                    // Approved by a human — record any external paths as
-                    // session-approved (OpenCode "always" parity) so repeat
-                    // access to the same directories doesn't re-ask, then
-                    // fall through to execution; the post-execution audit
-                    // records the override.
-                    self.security_engine
-                        .record_session_approval(tool_name, args);
-                } else if self.config.require_tool_approval {
+                    // A gate's `true` approves this call only. The interface
+                    // owns standing "always" approvals because it alone knows
+                    // whether the answer was "yes" or "always". Do not turn a
+                    // one-time yes into session-wide access to outside paths.
+                } else {
+                    // Nobody can answer: refuse. Unattended modes lower what
+                    // needs approval through the security engine (yolo,
+                    // autonomous); they never run a call it still flags.
                     self.audit_and_persist(
                         tool_name,
                         args,
@@ -1479,6 +1627,11 @@ impl HarnessEngine {
     }
 
     /// Get the current harness state.
+    /// Change how many tool rounds a turn may take, from the next turn on.
+    pub fn set_max_tool_loops(&mut self, limit: usize) {
+        self.config.max_tool_loops = limit;
+    }
+
     pub fn state(&self) -> &HarnessState {
         &self.state
     }
@@ -1499,10 +1652,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tool_calls_left_open_at_the_loop_limit_get_an_answer() {
+        let call = |id: &str| crate::providers::ToolCallRequest {
+            id: id.to_string(),
+            r#type: "function".to_string(),
+            function: crate::providers::ToolCallFunction {
+                name: "fs".to_string(),
+                arguments: "{}".to_string(),
+            },
+        };
+        let mut messages = vec![Message {
+            role: "assistant".to_string(),
+            content: String::new(),
+            images: None,
+            tool_call_id: None,
+            tool_calls: Some(vec![call("one"), call("two")]),
+            reasoning_content: None,
+        }];
+        assert!(close_unanswered_tool_calls(&mut messages, 10));
+        // Every provider rejects a history where a tool call has no result.
+        let answered: Vec<_> = messages[1..]
+            .iter()
+            .map(|m| (m.role.as_str(), m.tool_call_id.clone().unwrap_or_default()))
+            .collect();
+        assert_eq!(
+            answered,
+            [("tool", "one".to_string()), ("tool", "two".to_string())]
+        );
+
+        // Nothing to close: the history is left alone.
+        let before = messages.len();
+        assert!(!close_unanswered_tool_calls(&mut messages, 10));
+        assert_eq!(messages.len(), before);
+    }
+
+    #[test]
     fn test_harness_config_default() {
         let config = HarnessConfig::default();
         assert_eq!(config.max_tool_loops, 10);
-        assert!(!config.require_tool_approval);
         assert!(!config.multi_model_enabled);
         assert_eq!(config.memory_context_limit, 5);
         assert!(config.skills_enabled);
@@ -1696,11 +1883,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_no_gate_preserves_require_tool_approval_block() {
-        let mut engine = gate_test_engine();
-        engine.config.require_tool_approval = true;
-        // No gate installed: historical behavior — the call is refused with
-        // "Approval required" and never executes.
+    async fn test_no_gate_refuses_calls_that_need_approval() {
+        let engine = gate_test_engine();
+        // No gate installed: the call is refused with "Approval required"
+        // and never executes.
         let result = engine
             .execute_tool_call(&critical_tool_call(
                 "rm -rf /tmp/openshield-gate-test-never",
@@ -1709,5 +1895,61 @@ mod tests {
             .expect("tool call result");
         assert!(!result.success);
         assert!(result.result.contains("Approval required"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn one_time_approval_does_not_session_approve_external_paths() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        // `/tmp` is always allowed by the sandbox; `/var/tmp` is a separate,
+        // harmless outside fixture that this test owns.
+        let outside = tempfile::tempdir_in("/var/tmp").expect("outside fixture");
+        let fixture = outside.path().join("fixture.txt");
+        std::fs::write(&fixture, "harmless test data").expect("fixture");
+
+        let security = crate::security::SecurityConfig {
+            working_directory: Some(workspace.path().to_path_buf()),
+            ..Default::default()
+        };
+        let mut engine = gate_test_engine();
+        engine.security_engine = SecurityEngine::new(security).expect("security engine");
+
+        let answers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let answered = answers.clone();
+        let gate: ApprovalGate = std::sync::Arc::new(move |_req| {
+            let number = answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            Box::pin(async move { number == 1 })
+        });
+        engine.set_approval_gate(Some(gate));
+
+        let call = ToolCallRequest {
+            id: "call-1".to_string(),
+            r#type: "function".to_string(),
+            function: crate::providers::ToolCallFunction {
+                name: "fs".to_string(),
+                arguments: serde_json::json!({
+                    "operation": "read",
+                    "path": fixture,
+                })
+                .to_string(),
+            },
+        };
+        let first = engine.execute_tool_call(&call).await.expect("first call");
+        assert!(
+            first.success,
+            "first call was not approved: {}",
+            first.result
+        );
+
+        // The gate says yes only once. A second call must reach it and be
+        // denied, not inherit a session-wide path approval from the first.
+        let second = engine.execute_tool_call(&call).await.expect("second call");
+        assert!(!second.success, "second call ran without another yes");
+        assert!(
+            second.result.contains("Approval denied"),
+            "{}",
+            second.result
+        );
+        assert_eq!(answers.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

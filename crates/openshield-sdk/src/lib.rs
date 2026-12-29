@@ -11,6 +11,7 @@
 pub mod config;
 pub mod hooks;
 pub mod host;
+pub mod redact;
 
 pub use config::{ArmoryModuleConfig, GuardModuleConfig, ModuleToggle, ModulesConfig};
 pub use hooks::{BuiltinModule, HookResult, ModuleHooks, PostToolUse, PreToolUse, SkillLoad};

@@ -246,8 +246,9 @@ pub(crate) fn presented_token_parts(headers: &HeaderMap, uri: &axum::http::Uri) 
 }
 
 /// What a WebSocket connection was authorised with at upgrade time.
-/// Long-lived sockets re-check it before each inbound frame, so a socket
-/// opened with a short-lived pairing token stops working when it expires.
+/// Long-lived sockets re-check it before each inbound frame and before each
+/// message they push, so a socket opened with a short-lived pairing token
+/// stops working, and stops listening, when it expires.
 #[derive(Clone, Debug)]
 pub struct SocketAuth {
     token: Option<String>,

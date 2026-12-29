@@ -83,11 +83,18 @@ impl LspManager {
         lsp_cmd: &str,
         lsp_args: &[&str],
     ) -> Result<Arc<LspServer>> {
-        // Fast path: already have a server for this language.
+        // Fast path: already have a server for this language. One that has
+        // exited (a crash, an out-of-memory kill) is replaced, or every later
+        // request for the language would fail.
         {
-            let servers = self.servers.lock().await;
-            if let Some(server) = servers.get(language_id) {
-                return Ok(Arc::clone(server));
+            let mut servers = self.servers.lock().await;
+            match servers.get(language_id) {
+                Some(server) if server.transport.is_alive() => return Ok(Arc::clone(server)),
+                Some(_) => {
+                    warn!("LSP server for {language_id} has exited; starting a new one");
+                    servers.remove(language_id);
+                }
+                None => {}
             }
         }
 
@@ -105,7 +112,8 @@ impl LspManager {
 
         {
             let mut servers = self.servers.lock().await;
-            // Another task may have raced us — prefer the existing one.
+            // Another task may have raced us — prefer the existing one. Ours
+            // is dropped here, which stops its process.
             if let Some(existing) = servers.get(language_id) {
                 return Ok(Arc::clone(existing));
             }
@@ -141,6 +149,7 @@ impl LspManager {
 pub(crate) struct LspServer {
     transport: AsyncTransport,
     child: Mutex<Option<tokio::process::Child>>,
+    pid: Option<u32>,
     language_id: String,
     initialized: bool,
     open_documents: Mutex<HashSet<String>>,
@@ -158,8 +167,15 @@ impl LspServer {
         diagnostics: Arc<DiagnosticStore>,
     ) -> Result<Self> {
         let (transport, child) = AsyncTransport::spawn(lsp_cmd, lsp_args).await?;
+        // Tracked processes are stopped when OpenShield exits, also on a
+        // signal or a panic, where nothing is dropped.
+        let pid = child.id();
+        if let Some(pid) = pid {
+            crate::process::track(pid, None);
+        }
 
         let mut server = Self {
+            pid,
             transport,
             child: Mutex::new(Some(child)),
             language_id: language_id.to_string(),
@@ -445,7 +461,12 @@ impl LspServer {
         });
 
         self.transport
-            .send_request("initialize", params)
+            .send_request_within(
+                "initialize",
+                params,
+                // Some servers load a whole workspace before they answer.
+                std::time::Duration::from_secs(60),
+            )
             .await
             .context("LSP initialize request failed")?;
 
@@ -459,20 +480,46 @@ impl LspServer {
 
     /// Gracefully shut down the server: send `shutdown` then `exit`.
     pub async fn shutdown(&self) -> Result<()> {
-        if let Err(e) = self.transport.send_request("shutdown", json!({})).await {
-            warn!("LSP shutdown request failed: {e:#}");
-        }
-        if let Err(e) = self.transport.send_notification("exit", json!({})).await {
-            warn!("LSP exit notification failed: {e:#}");
+        // A hung server must not hold up the exit: each step has a limit.
+        let step = std::time::Duration::from_secs(3);
+        if self.transport.is_alive() {
+            if let Err(e) = self
+                .transport
+                .send_request_within("shutdown", json!({}), step)
+                .await
+            {
+                warn!("LSP shutdown request failed: {e:#}");
+            }
+            match tokio::time::timeout(step, self.transport.send_notification("exit", json!({})))
+                .await
+            {
+                Ok(Err(e)) => warn!("LSP exit notification failed: {e:#}"),
+                Err(_) => warn!("LSP exit notification timed out"),
+                Ok(Ok(())) => {}
+            }
         }
 
-        // Kill the child process if it is still running.
+        // Give it a moment to leave on its own, then stop it.
         let mut child_guard = self.child.lock().await;
-        if let Some(mut child) = child_guard.take() {
+        if let Some(mut child) = child_guard.take()
+            && tokio::time::timeout(step, child.wait()).await.is_err()
+        {
             let _ = child.kill().await;
+        }
+        if let Some(pid) = self.pid {
+            crate::process::untrack(pid);
         }
 
         Ok(())
+    }
+}
+
+impl Drop for LspServer {
+    fn drop(&mut self) {
+        // The child is killed by `kill_on_drop`; only the bookkeeping is left.
+        if let Some(pid) = self.pid {
+            crate::process::untrack(pid);
+        }
     }
 }
 

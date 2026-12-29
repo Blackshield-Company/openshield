@@ -23,10 +23,9 @@ pub(crate) fn handle_user_tool_invocation(app: &mut App, input: &str) -> Result<
         }
         crate::security::SecurityDecision::RequireApproval { reason, risk_level } => {
             app.add_system_message(format!(
-                "🔒 Security: Tool '{}' requires approval\n  Reason: {}\n  Risk: {:?}\n  Use 'y' to approve or 'n' to deny",
+                "🔒 Security: Tool '{}' was not run: it needs approval\n  Reason: {}\n  Risk: {:?}\n  Run the command yourself, or change the policy with /profile.",
                 tool_name, reason, risk_level
             ));
-            // Store pending approval state could be added here
             return Ok(());
         }
         crate::security::SecurityDecision::Deny { reason } => {
@@ -45,8 +44,14 @@ pub(crate) fn handle_user_tool_invocation(app: &mut App, input: &str) -> Result<
         }
     }
 
-    let found_tool =
-        find_tool(tool_name).ok_or_else(|| anyhow::anyhow!("Unknown tool: {}", tool_name))?;
+    // A typo here must not end the session: report it and carry on.
+    let Some(found_tool) = find_tool(tool_name) else {
+        app.add_system_message(format!(
+            "⚠️ Unknown tool '{}'. Write it as TOOL:<name> <args>.",
+            tool_name
+        ));
+        return Ok(());
+    };
 
     app.add_system_message(format!("🔧 Using tool: {}", tool_name));
 

@@ -19,6 +19,7 @@ use crossterm::{
 
 use crossterm::style::Color;
 
+use crate::tui::approval;
 use crate::tui::components::{chat, splash};
 use crate::tui::mouse;
 use crate::tui::theme::*;
@@ -118,6 +119,10 @@ pub fn draw_ui(app: &mut App) -> io::Result<()> {
         draw_bookmark_overlay(&mut out, app, term_width, term_height)?;
     }
 
+    if let Some(request) = app.approvals.current() {
+        draw_approval_box(&mut out, request, term_width, term_height)?;
+    }
+
     // ── Mouse selection overlay ──────────────────────────────────────────
     mouse::draw_selection_overlay(&mut out, app)?;
 
@@ -128,12 +133,20 @@ pub fn draw_ui(app: &mut App) -> io::Result<()> {
         let pre_cursor = &app.input[..app.cursor_position.min(app.input.len())];
         let wrapped = chat::wrap_input_text(pre_cursor, available_width);
         let row = wrapped.len().saturating_sub(1) as u16;
-        let col = wrapped.last().map(|s| s.chars().count()).unwrap_or(0) as u16;
+        // Columns, not characters: CJK and emoji are two cells wide.
+        let col = wrapped
+            .last()
+            .map(|s| unicode_width::UnicodeWidthStr::width(s.as_str()))
+            .unwrap_or(0) as u16;
         (row, col)
     };
     let cursor_x = 1 + prompt_width + cursor_col;
     let cursor_y = status_height + chat_height + 1 + cursor_row;
-    queue!(out, MoveTo(cursor_x.min(term_width - 1), cursor_y), Show)?;
+    queue!(
+        out,
+        MoveTo(cursor_x.min(term_width.saturating_sub(1)), cursor_y),
+        Show
+    )?;
 
     // Single flush for the entire frame — no mid-frame flushes anywhere
     out.flush()
@@ -167,31 +180,59 @@ fn draw_top_status_bar(
         ctx_total
     );
 
+    let neon = theme.is_neon();
     let progress = if app.is_streaming {
         let elapsed = app
             .stream_start_time
             .map(|s| s.elapsed().as_secs())
             .unwrap_or(0);
         let bars = (elapsed % 10) as usize;
-        let filled = "█".repeat(bars);
-        let empty = "░".repeat(10 - bars);
         let elapsed_str = format_elapsed(app.stream_start_time);
+        if neon {
+            format!(
+                "{}[{}{}{}{}]{} {}",
+                ansi_fg(muted),
+                gradient_cells(bars, 10),
+                ansi_fg(theme.border),
+                "░".repeat(10 - bars),
+                ansi_fg(muted),
+                ansi_reset(),
+                elapsed_str
+            )
+        } else {
+            let filled = "█".repeat(bars);
+            let empty = "░".repeat(10 - bars);
+            format!(
+                "{}[{}{}]{} {}",
+                ansi_fg(green),
+                filled,
+                empty,
+                ansi_reset(),
+                elapsed_str
+            )
+        }
+    } else if neon {
+        // Idle: the bar shows how much of the context window is used.
+        let bars = ((ctx_pct as usize) * 10 / 100).min(10);
+        let bars = if bars == 0 && ctx_used > 0 { 1 } else { bars };
         format!(
-            "{}[{}{}]{} {}",
-            ansi_fg(green),
-            filled,
-            empty,
-            ansi_reset(),
-            elapsed_str
+            "{}[{}{}{}{}]{} --",
+            ansi_fg(muted),
+            gradient_cells(bars, 10),
+            ansi_fg(theme.border),
+            "░".repeat(10 - bars),
+            ansi_fg(muted),
+            ansi_reset()
         )
     } else {
         format!("{}[░░░░░░░░░░]{} --", ansi_fg(muted), ansi_reset())
     };
 
+    let ok_color = if neon { theme.accent } else { green };
     let status = if app.is_streaming {
         format!("{}[STREAM]{}", ansi_fg(gold), ansi_reset())
     } else {
-        format!("{}[OK]{}", ansi_fg(green), ansi_reset())
+        format!("{}[OK]{}", ansi_fg(ok_color), ansi_reset())
     };
 
     let mcp_part = match app.mcp_badge() {
@@ -205,7 +246,17 @@ fn draw_top_status_bar(
     };
 
     let left = format!("{} {} | {}{}", model_part, ctx_part, progress, mcp_part);
-    let right = format!("{} | 🛡 v{}", status, env!("CARGO_PKG_VERSION"));
+    let right = if neon {
+        format!(
+            "{} | {}>_ v{}{}",
+            status,
+            ansi_fg(theme.accent),
+            env!("CARGO_PKG_VERSION"),
+            ansi_reset()
+        )
+    } else {
+        format!("{} | 🛡 v{}", status, env!("CARGO_PKG_VERSION"))
+    };
 
     let left_width = visible_width(&left);
     let right_width = visible_width(&right);
@@ -215,6 +266,17 @@ fn draw_top_status_bar(
 
     queue!(out, MoveTo(0, 0), Print(&line), ResetColor)?;
     Ok(())
+}
+
+/// Filled cells of a bar, each colored along the neon gradient.
+fn gradient_cells(filled: usize, total: usize) -> String {
+    let mut out = String::new();
+    let last = total.saturating_sub(1).max(1) as f32;
+    for i in 0..filled.min(total) {
+        out.push_str(&ansi_fg(crate::tui::theme::neon_gradient(i as f32 / last)));
+        out.push('█');
+    }
+    out
 }
 
 fn format_elapsed(start: Option<std::time::Instant>) -> String {
@@ -244,16 +306,49 @@ fn visible_width(s: &str) -> usize {
     width
 }
 
+/// The box that asks before a held tool call runs. The keys stay visible on a
+/// small screen: lines above them give way.
+fn draw_approval_box(
+    out: &mut impl Write,
+    request: &crate::harness::ApprovalRequest,
+    term_width: u16,
+    term_height: u16,
+) -> io::Result<()> {
+    let width = 76u16.min(term_width.saturating_sub(2));
+    if width < 8 || term_height < 3 {
+        return Ok(());
+    }
+    let mut lines = approval::box_lines(request, width as usize - 4);
+    let room = term_height as usize - 2;
+    if lines.len() > room {
+        lines.drain(..lines.len() - room);
+    }
+    let height = lines.len() as u16 + 2;
+    let x = (term_width - width) / 2;
+    let y = (term_height - height) / 2;
+    let theme = current_theme();
+    draw_popup_frame(out, x, y, width, height, " Allow this? ", theme.warning)?;
+    for (row, line) in lines.iter().enumerate() {
+        queue!(
+            out,
+            MoveTo(x + 2, y + 1 + row as u16),
+            SetForegroundColor(theme.fg),
+            Print(line)
+        )?;
+    }
+    queue!(out, ResetColor)
+}
+
 fn draw_tool_approval_popup(
     out: &mut impl Write,
     _app: &App,
     term_width: u16,
     term_height: u16,
 ) -> io::Result<()> {
-    let popup_width = 60u16.min(term_width - 4);
-    let popup_height = 20u16.min(term_height - 4);
-    let popup_x = (term_width - popup_width) / 2;
-    let popup_y = (term_height - popup_height) / 2;
+    let popup_width = 60u16.min(term_width.saturating_sub(4));
+    let popup_height = 20u16.min(term_height.saturating_sub(4));
+    let popup_x = term_width.saturating_sub(popup_width) / 2;
+    let popup_y = term_height.saturating_sub(popup_height) / 2;
 
     draw_popup_frame(
         out,
@@ -273,10 +368,10 @@ fn draw_diff_preview_popup(
     term_width: u16,
     term_height: u16,
 ) -> io::Result<()> {
-    let popup_width = 80u16.min(term_width - 4);
-    let popup_height = 30u16.min(term_height - 4);
-    let popup_x = (term_width - popup_width) / 2;
-    let popup_y = (term_height - popup_height) / 2;
+    let popup_width = 80u16.min(term_width.saturating_sub(4));
+    let popup_height = 30u16.min(term_height.saturating_sub(4));
+    let popup_x = term_width.saturating_sub(popup_width) / 2;
+    let popup_y = term_height.saturating_sub(popup_height) / 2;
 
     draw_popup_frame(
         out,
@@ -296,10 +391,10 @@ fn draw_comparison_overlay(
     term_width: u16,
     term_height: u16,
 ) -> io::Result<()> {
-    let overlay_width = 100u16.min(term_width - 4);
-    let overlay_height = 40u16.min(term_height - 4);
-    let overlay_x = (term_width - overlay_width) / 2;
-    let overlay_y = (term_height - overlay_height) / 2;
+    let overlay_width = 100u16.min(term_width.saturating_sub(4));
+    let overlay_height = 40u16.min(term_height.saturating_sub(4));
+    let overlay_x = term_width.saturating_sub(overlay_width) / 2;
+    let overlay_y = term_height.saturating_sub(overlay_height) / 2;
 
     draw_popup_frame(
         out,
@@ -320,9 +415,9 @@ fn draw_command_palette_overlay(
     term_height: u16,
 ) -> io::Result<()> {
     let popup_width = (term_width as f32 * 0.6) as u16;
-    let popup_height = 20u16.min(term_height - 4);
-    let popup_x = (term_width - popup_width) / 2;
-    let popup_y = (term_height - popup_height) / 3;
+    let popup_height = 20u16.min(term_height.saturating_sub(4));
+    let popup_x = term_width.saturating_sub(popup_width) / 2;
+    let popup_y = term_height.saturating_sub(popup_height) / 3;
 
     draw_popup_frame(
         out,
@@ -351,7 +446,7 @@ fn draw_command_palette_overlay(
     // Commands list
     let filtered = app.command_palette.filtered();
     let list_start_y = popup_y + 4;
-    let max_items = (popup_height - 6) as usize;
+    let max_items = popup_height.saturating_sub(6) as usize;
 
     for (i, cmd) in filtered.iter().take(max_items).enumerate() {
         let row = list_start_y + i as u16;
@@ -415,9 +510,9 @@ fn draw_bookmark_overlay(
     term_height: u16,
 ) -> io::Result<()> {
     let popup_width = (term_width as f32 * 0.6) as u16;
-    let popup_height = 20u16.min(term_height - 4);
-    let popup_x = (term_width - popup_width) / 2;
-    let popup_y = (term_height - popup_height) / 3;
+    let popup_height = 20u16.min(term_height.saturating_sub(4));
+    let popup_x = term_width.saturating_sub(popup_width) / 2;
+    let popup_y = term_height.saturating_sub(popup_height) / 3;
 
     let title = match app.bookmark_manager.mode {
         crate::tui::bookmarks::BookmarkMode::List => " Bookmarks ",
@@ -453,7 +548,7 @@ fn draw_bookmark_overlay(
         // Bookmark list
         let filtered = app.bookmark_manager.filtered();
         let list_start_y = popup_y + 4;
-        let max_items = (popup_height - 6) as usize;
+        let max_items = popup_height.saturating_sub(6) as usize;
 
         for (i, bm) in filtered.iter().take(max_items).enumerate() {
             let row = list_start_y + i as u16;
@@ -527,8 +622,9 @@ fn draw_popup_frame(
     }
 
     // Top border with title
-    let title_len = title.len();
-    let left = ((width as usize - title_len) / 2).saturating_sub(1);
+    // Display columns, not bytes: titles carry emoji and box characters.
+    let title_len = unicode_width::UnicodeWidthStr::width(title);
+    let left = ((width as usize).saturating_sub(title_len) / 2).saturating_sub(1);
     let right = (width as usize).saturating_sub(left + title_len + 2);
     let top = format!("┌{} {} {}", "─".repeat(left), title, "─".repeat(right));
 
@@ -540,6 +636,9 @@ fn draw_popup_frame(
     )?;
 
     // Side borders
+    if width < 2 || height < 2 {
+        return Ok(());
+    }
     for row in 1..height - 1 {
         queue!(out, MoveTo(x, y + row), Print("│"))?;
         queue!(out, MoveTo(x + width - 1, y + row), Print("│"))?;

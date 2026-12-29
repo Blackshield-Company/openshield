@@ -1,10 +1,10 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-use crate::memory::embeddings::{cosine_similarity, generate_embedding};
+use crate::memory::embeddings::{content_terms, cosine_similarity, generate_embedding};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
@@ -85,6 +85,52 @@ pub struct SessionSummary {
 
 pub struct MemoryStore {
     conn: Connection,
+    /// Embeddings read so far, shared by every store open on the same file.
+    embeddings: std::sync::Arc<std::sync::Mutex<EmbeddingCache>>,
+}
+
+/// A recalled message must be at least this similar to the question.
+const RECALL_MIN_SIMILARITY: f32 = 0.1;
+
+/// And share this many distinct meaningful words with it. One shared word
+/// ("tests", "file") or a hash collision made unrelated messages look
+/// relevant, and they were put into the conversation.
+const RECALL_MIN_SHARED_TERMS: usize = 2;
+
+/// Message embeddings kept in memory, so that a turn reads only the rows
+/// added since the last one. Each row is a 1000-number JSON text; parsing
+/// all of them on every turn grew with the whole history.
+#[derive(Default)]
+struct EmbeddingCache {
+    /// Highest `rowid` of `message_embeddings` read so far.
+    last_rowid: i64,
+    /// Message id to the non-zero entries of its embedding.
+    vectors: std::collections::HashMap<String, Vec<(u16, f32)>>,
+}
+
+static EMBEDDING_CACHES: std::sync::LazyLock<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            std::path::PathBuf,
+            std::sync::Arc<std::sync::Mutex<EmbeddingCache>>,
+        >,
+    >,
+> = std::sync::LazyLock::new(Default::default);
+
+fn embedding_cache_for(db_path: &Path) -> std::sync::Arc<std::sync::Mutex<EmbeddingCache>> {
+    // An in-memory database is its own world.
+    if db_path.to_str() == Some(":memory:") {
+        return Default::default();
+    }
+    let key = db_path
+        .canonicalize()
+        .unwrap_or_else(|_| db_path.to_path_buf());
+    EMBEDDING_CACHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key)
+        .or_default()
+        .clone()
 }
 
 fn parse_dt(raw: String) -> DateTime<Utc> {
@@ -107,32 +153,187 @@ fn map_audit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditRecord> {
     })
 }
 
+/// `%text%` for a LIKE search, with the user's own `%`, `_` and `\\` taken
+/// literally (queries use `ESCAPE '\\'`).
+fn like_pattern(query: &str) -> String {
+    let mut pattern = String::with_capacity(query.len() + 2);
+    pattern.push('%');
+    for ch in query.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    pattern
+}
+
+/// Best-effort chmod 600 of a data file and SQLite's side files.
+fn restrict_to_owner(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if path.to_str() == Some(":memory:") {
+            return;
+        }
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            let file = std::path::PathBuf::from(name);
+            if file.is_file() {
+                let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// The schema version this build reads and writes (SQLite `user_version`).
+/// Add a step to `migrate_locked` and raise this for every schema change.
+const SCHEMA_VERSION: i64 = 2;
+
 impl MemoryStore {
     pub fn new(db_path: &Path) -> Result<Self> {
         std::fs::create_dir_all(db_path.parent().unwrap_or(Path::new(".")))
             .context("Failed to create memory directory")?;
 
         let conn = Connection::open(db_path).context("Failed to open memory database")?;
+        // Prompts, tool arguments and tool output live here, some of it
+        // secret: keep the file to its owner, like config.toml and the log.
+        restrict_to_owner(db_path);
 
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            embeddings: embedding_cache_for(db_path),
+        };
         store.init_tables()?;
         Ok(store)
     }
 
+    /// Bring the file to the schema this build uses.
+    ///
+    /// The schema's version is kept in SQLite's `user_version`. A file at
+    /// the current version is left alone. An older one, or one from before
+    /// versions were kept (version 0, whatever shape it has), is moved up
+    /// step by step inside one transaction: when a step fails, or the
+    /// process dies, the file is as it was. A file written by a newer build
+    /// is used as it is; schema changes so far only add.
     fn init_tables(&self) -> Result<()> {
-        // Migration: add project_path column if it doesn't exist (for existing DBs)
-        let _ = self
-            .conn
-            .execute("ALTER TABLE sessions ADD COLUMN project_path TEXT", []);
-        // Migration: add archived column if it doesn't exist
-        let _ = self.conn.execute(
-            "ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
-
+        // The TUI, `serve`, a gateway and a headless run can share the file:
+        // wait for a writer instead of failing with "database is locked".
         self.conn
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS sessions (
+            .busy_timeout(std::time::Duration::from_secs(10))
+            .context("Failed to set the database busy timeout")?;
+        let version = self.schema_version()?;
+        if version > SCHEMA_VERSION {
+            tracing::warn!(
+                "memory database has schema version {version}, newer than this build's \
+                 {SCHEMA_VERSION}; using it as it is"
+            );
+        }
+        if version >= SCHEMA_VERSION {
+            return Ok(());
+        }
+        // IMMEDIATE takes the write lock now, so two processes starting at
+        // once do the work one after the other and not half each.
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .context("Failed to lock the memory database for a schema update")?;
+        match self.migrate_locked() {
+            Ok(()) => self
+                .conn
+                .execute_batch("COMMIT")
+                .context("Failed to save the memory database schema update"),
+            Err(error) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(error)
+            }
+        }
+    }
+
+    fn schema_version(&self) -> Result<i64> {
+        self.conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .context("Failed to read the memory database schema version")
+    }
+
+    fn migrate_locked(&self) -> Result<()> {
+        // Another process may have done it while this one waited.
+        let version = self.schema_version()?;
+        if version < 1 {
+            self.migrate_to_baseline()
+                .context("Failed to create the memory database tables")?;
+        }
+        if version < 2 {
+            // An index on whole message texts: as large as the messages, and
+            // of no use to the one query on `content`, a `LIKE '%…%'`.
+            self.conn
+                .execute_batch("DROP INDEX IF EXISTS idx_messages_content")
+                .context("Failed to drop the message text index")?;
+        }
+        if version < SCHEMA_VERSION {
+            self.conn
+                .pragma_update(None, "user_version", SCHEMA_VERSION)
+                .context("Failed to record the memory database schema version")?;
+        }
+        Ok(())
+    }
+
+    fn has_table(&self, table: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get::<_, i64>(0),
+        )? > 0)
+    }
+
+    fn has_column(&self, table: &str, column: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+            [table, column],
+            |row| row.get::<_, i64>(0),
+        )? > 0)
+    }
+
+    /// Version 1: every table and index, from an empty file or from any
+    /// file an earlier build left behind. Rows are kept.
+    fn migrate_to_baseline(&self) -> Result<()> {
+        // A `messages` table made by an old `doctor --fix` has an INTEGER id
+        // and no `tokens_used`; uuid inserts do not fit it. It is set aside
+        // (its rows stay readable) and a new one is made below.
+        if self.has_table("messages")? && !self.has_column("messages", "tokens_used")? {
+            let mut aside = "messages_legacy".to_string();
+            let mut n = 1;
+            while self.has_table(&aside)? {
+                n += 1;
+                aside = format!("messages_legacy_{n}");
+            }
+            // Embeddings point at message ids that are about to go away, and
+            // a rename would make their foreign key follow the old table.
+            self.conn.execute_batch(&format!(
+                "DROP TABLE IF EXISTS message_embeddings;
+                 ALTER TABLE messages RENAME TO {aside};"
+            ))?;
+        }
+        // An index follows its table through a rename. Earlier builds set the
+        // old table aside and then found the index names taken, so the new
+        // `messages` table had no index at all.
+        let misplaced: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'index'
+                 AND name IN ('idx_messages_session', 'idx_messages_content')
+                 AND tbl_name != 'messages'",
+            )?;
+            stmt.query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for index in misplaced {
+            self.conn.execute_batch(&format!("DROP INDEX {index}"))?;
+        }
+
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
                 started_at TEXT NOT NULL,
                 model TEXT NOT NULL,
@@ -140,7 +341,7 @@ impl MemoryStore {
                 project_path TEXT,
                 archived INTEGER NOT NULL DEFAULT 0
             );
-            
+
             CREATE TABLE IF NOT EXISTS messages (
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL,
@@ -150,7 +351,7 @@ impl MemoryStore {
                 tokens_used INTEGER,
                 FOREIGN KEY (session_id) REFERENCES sessions(id)
             );
-            
+
             CREATE TABLE IF NOT EXISTS tool_calls (
                 id TEXT PRIMARY KEY,
                 session_id TEXT NOT NULL,
@@ -170,7 +371,7 @@ impl MemoryStore {
                 created_at TEXT NOT NULL,
                 UNIQUE(category, key)
             );
-            
+
             CREATE TABLE IF NOT EXISTS message_embeddings (
                 message_id TEXT PRIMARY KEY,
                 embedding_json TEXT NOT NULL,
@@ -209,55 +410,32 @@ impl MemoryStore {
                 approved INTEGER NOT NULL,
                 risk_level TEXT NOT NULL,
                 reason TEXT NOT NULL
-            );
+            );",
+        )?;
 
-            CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
-            CREATE INDEX IF NOT EXISTS idx_messages_content ON messages(content);
-            CREATE INDEX IF NOT EXISTS idx_tool_calls_session ON tool_calls(session_id);
-            CREATE INDEX IF NOT EXISTS idx_analysis_results_category ON analysis_results(category);
-            CREATE INDEX IF NOT EXISTS idx_perf_metrics_type ON performance_metrics(metric_type);
-            CREATE INDEX IF NOT EXISTS idx_perf_metrics_time ON performance_metrics(created_at);
-            CREATE INDEX IF NOT EXISTS idx_approvals_session ON approvals(session_id);
-            CREATE INDEX IF NOT EXISTS idx_audit_log_session ON audit_log(session_id);
-            CREATE INDEX IF NOT EXISTS idx_audit_log_time ON audit_log(timestamp);
-            ",
-            )
-            .context("Failed to create tables")?;
-
-        // Legacy DBs (created by old doctor fixer) have a messages table without
-        // tokens_used and with INTEGER id — incompatible with TEXT uuid inserts.
-        // Rename aside and recreate; old rows stay readable in messages_legacy.
-        let has_tokens_used = {
-            let mut stmt = self.conn.prepare("PRAGMA table_info(messages)")?;
-            let names = stmt
-                .query_map([], |row| row.get::<_, String>(1))?
-                .filter_map(|n| n.ok())
-                .collect::<Vec<_>>();
-            names.iter().any(|n| n == "tokens_used")
-        };
-        if !has_tokens_used {
-            self.conn
-                .execute_batch(
-                    "ALTER TABLE messages RENAME TO messages_legacy;
-                     CREATE TABLE IF NOT EXISTS messages (
-                        id TEXT PRIMARY KEY,
-                        session_id TEXT NOT NULL,
-                        role TEXT NOT NULL,
-                        content TEXT NOT NULL,
-                        created_at TEXT NOT NULL,
-                        tokens_used INTEGER,
-                        FOREIGN KEY (session_id) REFERENCES sessions(id)
-                     );
-                     DROP TABLE IF EXISTS message_embeddings;
-                     CREATE TABLE message_embeddings (
-                        message_id TEXT PRIMARY KEY,
-                        embedding_json TEXT NOT NULL,
-                        FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
-                     );",
-                )
-                .context("Failed to migrate legacy messages table")?;
+        // Columns added after the first release. Only a missing column is
+        // added: an error here is a real one (a full disk, a locked file).
+        for (column, definition) in [
+            ("project_path", "TEXT"),
+            ("archived", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            if !self.has_column("sessions", column)? {
+                self.conn.execute_batch(&format!(
+                    "ALTER TABLE sessions ADD COLUMN {column} {definition}"
+                ))?;
+            }
         }
 
+        self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
+             CREATE INDEX IF NOT EXISTS idx_tool_calls_session ON tool_calls(session_id);
+             CREATE INDEX IF NOT EXISTS idx_analysis_results_category ON analysis_results(category);
+             CREATE INDEX IF NOT EXISTS idx_perf_metrics_type ON performance_metrics(metric_type);
+             CREATE INDEX IF NOT EXISTS idx_perf_metrics_time ON performance_metrics(created_at);
+             CREATE INDEX IF NOT EXISTS idx_approvals_session ON approvals(session_id);
+             CREATE INDEX IF NOT EXISTS idx_audit_log_session ON audit_log(session_id);
+             CREATE INDEX IF NOT EXISTS idx_audit_log_time ON audit_log(timestamp);",
+        )?;
         Ok(())
     }
 
@@ -389,12 +567,12 @@ impl MemoryStore {
         project_path: &str,
         limit: usize,
     ) -> Result<Vec<Message>> {
-        let pattern = format!("%{}%", query);
+        let pattern = like_pattern(query);
         let mut stmt = self.conn.prepare(
             "SELECT m.id, m.session_id, m.role, m.content, m.created_at, m.tokens_used
              FROM messages m
              JOIN sessions s ON m.session_id = s.id
-             WHERE m.content LIKE ?1 AND s.project_path = ?2
+             WHERE m.content LIKE ?1 ESCAPE '\\' AND s.project_path = ?2
              ORDER BY m.created_at DESC
              LIMIT ?3",
         )?;
@@ -604,11 +782,11 @@ impl MemoryStore {
     }
 
     pub fn search_messages(&self, query: &str, limit: usize) -> Result<Vec<Message>> {
-        let pattern = format!("%{query}%");
+        let pattern = like_pattern(query);
         let mut stmt = self.conn.prepare(
             "SELECT id, session_id, role, content, created_at, tokens_used 
              FROM messages 
-             WHERE content LIKE ?1 
+             WHERE content LIKE ?1 ESCAPE '\\' 
              ORDER BY created_at DESC 
              LIMIT ?2",
         )?;
@@ -631,6 +809,123 @@ impl MemoryStore {
             .context("Failed to search messages")?;
 
         Ok(messages)
+    }
+
+    /// Bring the embedding cache up to date with the table.
+    fn refresh_embeddings(&self, cache: &mut EmbeddingCache) -> Result<()> {
+        let (highest, rows): (i64, i64) = self.conn.query_row(
+            "SELECT COALESCE(MAX(rowid), 0), COUNT(*) FROM message_embeddings",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        // The table was rebuilt, or most of it deleted: start over.
+        if highest < cache.last_rowid || (rows as usize) < cache.vectors.len() / 2 {
+            *cache = EmbeddingCache::default();
+        }
+        if highest == cache.last_rowid {
+            return Ok(());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT rowid, message_id, embedding_json FROM message_embeddings
+             WHERE rowid > ?1 ORDER BY rowid",
+        )?;
+        let mut rows = stmt.query([cache.last_rowid])?;
+        while let Some(row) = rows.next()? {
+            let rowid: i64 = row.get(0)?;
+            let id: String = row.get(1)?;
+            let json: String = row.get(2)?;
+            cache.last_rowid = rowid;
+            // A row that cannot be read is never recalled; it does not stop
+            // the others.
+            let Ok(dense) = serde_json::from_str::<Vec<f32>>(&json) else {
+                continue;
+            };
+            let sparse = dense
+                .iter()
+                .enumerate()
+                .filter(|(_, value)| **value != 0.0)
+                .filter_map(|(index, value)| Some((u16::try_from(index).ok()?, *value)))
+                .collect();
+            cache.vectors.insert(id, sparse);
+        }
+        Ok(())
+    }
+
+    /// Past messages worth putting in front of the model for `query`, best
+    /// first: similar enough ([`RECALL_MIN_SIMILARITY`]), sharing at least
+    /// [`RECALL_MIN_SHARED_TERMS`] meaningful words with it, and not from
+    /// `exclude_session` (the running conversation is already in the
+    /// request). A question with fewer meaningful words ("ok", "thanks",
+    /// "what's next") recalls nothing.
+    pub fn recall(
+        &self,
+        query: &str,
+        limit: usize,
+        exclude_session: Option<&str>,
+    ) -> Result<Vec<(Message, f32)>> {
+        let query_terms = content_terms(query);
+        if limit == 0 || query_terms.len() < RECALL_MIN_SHARED_TERMS {
+            return Ok(Vec::new());
+        }
+        let query_embedding = generate_embedding(query);
+
+        let mut candidates: Vec<(String, f32)> = {
+            let mut cache = self.embeddings.lock().unwrap_or_else(|e| e.into_inner());
+            self.refresh_embeddings(&mut cache)?;
+            cache
+                .vectors
+                .iter()
+                .filter_map(|(id, sparse)| {
+                    let similarity: f32 = sparse
+                        .iter()
+                        .map(|(index, value)| {
+                            query_embedding.get(*index as usize).copied().unwrap_or(0.0) * value
+                        })
+                        .sum();
+                    (similarity >= RECALL_MIN_SIMILARITY).then(|| (id.clone(), similarity))
+                })
+                .collect()
+        };
+        candidates.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, role, content, created_at, tokens_used
+             FROM messages WHERE id = ?1",
+        )?;
+        let mut recalled = Vec::new();
+        // Only the best few are read back; the rest were less similar still.
+        for (id, similarity) in candidates.into_iter().take(limit.saturating_mul(8)) {
+            let found = stmt
+                .query_row([&id], |row| {
+                    Ok(Message {
+                        id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        role: row.get(2)?,
+                        content: row.get(3)?,
+                        created_at: parse_dt(row.get::<_, String>(4)?),
+                        tokens_used: row.get(5)?,
+                    })
+                })
+                .optional()?;
+            // Deleted since it was cached.
+            let Some(message) = found else {
+                continue;
+            };
+            if exclude_session == Some(message.session_id.as_str()) {
+                continue;
+            }
+            let shared = content_terms(&message.content)
+                .intersection(&query_terms)
+                .count();
+            if shared < RECALL_MIN_SHARED_TERMS {
+                continue;
+            }
+            recalled.push((message, similarity));
+            if recalled.len() == limit {
+                break;
+            }
+        }
+        Ok(recalled)
     }
 
     pub fn semantic_search(&self, query: &str, limit: usize) -> Result<Vec<(Message, f32)>> {
@@ -1146,13 +1441,23 @@ impl MemoryStore {
             "SELECT
                 s.model,
                 COUNT(DISTINCT s.id) as session_count,
-                COUNT(m.id) as message_count,
-                COALESCE(SUM(m.tokens_used), 0) as total_tokens,
-                COUNT(tc.id) as tool_call_count,
-                SUM(CASE WHEN tc.success = 1 THEN 1 ELSE 0 END) as successful_tool_calls
+                COALESCE(SUM(m.message_count), 0) as message_count,
+                COALESCE(SUM(m.total_tokens), 0) as total_tokens,
+                COALESCE(SUM(tc.tool_call_count), 0) as tool_call_count,
+                COALESCE(SUM(tc.successful), 0) as successful_tool_calls
              FROM sessions s
-             LEFT JOIN messages m ON s.id = m.session_id
-             LEFT JOIN tool_calls tc ON s.id = tc.session_id
+             LEFT JOIN (
+                SELECT session_id,
+                       COUNT(*) as message_count,
+                       COALESCE(SUM(tokens_used), 0) as total_tokens
+                FROM messages GROUP BY session_id
+             ) m ON s.id = m.session_id
+             LEFT JOIN (
+                SELECT session_id,
+                       COUNT(*) as tool_call_count,
+                       SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END) as successful
+                FROM tool_calls GROUP BY session_id
+             ) tc ON s.id = tc.session_id
              GROUP BY s.model
              ORDER BY session_count DESC",
         )?;
@@ -1350,10 +1655,464 @@ fn calculate_p95(values: &[u64]) -> u64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+#[derive(Debug, Clone)]
+pub struct SessionQualityMetrics {
+    pub session_id: String,
+    pub model: String,
+    pub task_type: String,
+    #[allow(dead_code)]
+    pub started_at: DateTime<Utc>,
+    pub message_count: usize,
+    #[allow(dead_code)]
+    pub tool_call_count: usize,
+    #[allow(dead_code)]
+    pub tool_success_count: usize,
+    pub tool_success_rate: f64,
+    pub quality_score: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelTrendData {
+    pub model: String,
+    pub day: String,
+    pub session_count: usize,
+    pub total_calls: usize,
+    #[allow(dead_code)]
+    pub success_calls: usize,
+    pub success_rate: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MemoryStats {
+    pub total_sessions: usize,
+    pub total_messages: usize,
+    pub total_tool_calls: usize,
+    pub successful_tool_calls: usize,
+    pub total_tokens: u64,
+    pub unique_models: usize,
+    pub first_session: Option<DateTime<Utc>>,
+    pub latest_session: Option<DateTime<Utc>>,
+    pub tool_success_rate: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelUsageStats {
+    pub model: String,
+    pub session_count: usize,
+    pub message_count: usize,
+    pub total_tokens: u64,
+    #[allow(dead_code)]
+    pub tool_call_count: usize,
+    pub tool_success_rate: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolUsageStats {
+    pub tool_name: String,
+    pub total_calls: usize,
+    pub successful_calls: usize,
+    pub success_rate: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DailyActivity {
+    pub day: String,
+    pub session_count: usize,
+    pub model_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct PerformanceMetric {
+    #[allow(dead_code)]
+    pub metric_type: String,
+    #[allow(dead_code)]
+    pub metric_name: String,
+    #[allow(dead_code)]
+    pub value_ms: u64,
+    #[allow(dead_code)]
+    pub metadata: Option<String>,
+    #[allow(dead_code)]
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PerformanceSummary {
+    pub avg_first_token_ms: u64,
+    pub avg_total_latency_ms: u64,
+    pub avg_tool_execution_ms: u64,
+    pub total_requests: usize,
+    pub total_tools: usize,
+    pub p95_first_token_ms: u64,
+    pub p95_tool_execution_ms: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// The tables as the release before schema versions made them.
+    const UNVERSIONED: &str = "
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at TEXT NOT NULL,
+            model TEXT NOT NULL, task_type TEXT NOT NULL DEFAULT 'general',
+            project_path TEXT, archived INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+            role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL,
+            tokens_used INTEGER, FOREIGN KEY (session_id) REFERENCES sessions(id));
+        CREATE INDEX idx_messages_session ON messages(session_id);
+        CREATE INDEX idx_messages_content ON messages(content);
+        INSERT INTO sessions VALUES ('s', '2026-01-01T00:00:00Z', 'm', 'general', NULL, 0);
+        INSERT INTO messages VALUES ('1', 's', 'user', 'kept', '2026-01-01T00:00:00Z', NULL);";
+
+    /// What an old `doctor --fix` made, and a first-release `sessions`.
+    const LEGACY: &str = "
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at TEXT NOT NULL,
+            model TEXT NOT NULL, task_type TEXT NOT NULL DEFAULT 'general');
+        CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL,
+            role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL);
+        CREATE INDEX idx_messages_session ON messages(session_id);
+        INSERT INTO sessions VALUES ('s', '2026-01-01T00:00:00Z', 'm', 'general');
+        INSERT INTO messages VALUES (7, 's', 'user', 'old row', '2026-01-01T00:00:00Z');";
+
+    fn database_with(sql: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+        (dir, path)
+    }
+
+    fn one<T: rusqlite::types::FromSql>(conn: &Connection, sql: &str) -> T {
+        conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn a_new_database_gets_the_current_schema_version() {
+        let store = create_test_store();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        assert!(store.has_table("audit_log").unwrap());
+        assert_eq!(
+            one::<i64>(
+                &store.conn,
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_messages_content'"
+            ),
+            0
+        );
+        // Opening it again changes nothing.
+        store.init_tables().unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn a_database_from_before_versions_keeps_its_rows() {
+        let (_dir, path) = database_with(UNVERSIONED);
+        let store = MemoryStore::new(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        assert_eq!(
+            one::<String>(&store.conn, "SELECT content FROM messages"),
+            "kept"
+        );
+        assert_eq!(
+            one::<i64>(
+                &store.conn,
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_messages_content'"
+            ),
+            0
+        );
+        store
+            .save_message(&create_test_message("s", "2", "user", "new"))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_legacy_database_is_brought_up_and_its_rows_stay_readable() {
+        let (_dir, path) = database_with(LEGACY);
+        let store = MemoryStore::new(&path).unwrap();
+        assert_eq!(
+            one::<String>(&store.conn, "SELECT content FROM messages_legacy"),
+            "old row"
+        );
+        assert_eq!(one::<i64>(&store.conn, "SELECT COUNT(*) FROM messages"), 0);
+        assert!(store.has_column("sessions", "project_path").unwrap());
+        assert!(store.has_column("sessions", "archived").unwrap());
+        assert_eq!(
+            one::<String>(&store.conn, "SELECT model FROM sessions WHERE archived = 0"),
+            "m"
+        );
+        // The new table has its index; it used to stay on the old one.
+        assert_eq!(
+            one::<String>(
+                &store.conn,
+                "SELECT tbl_name FROM sqlite_master WHERE name = 'idx_messages_session'"
+            ),
+            "messages"
+        );
+        store
+            .save_message(&create_test_message("s", "1", "user", "new row"))
+            .unwrap();
+        drop(store);
+        // And a second open leaves all of it alone.
+        let store = MemoryStore::new(&path).unwrap();
+        assert_eq!(one::<i64>(&store.conn, "SELECT COUNT(*) FROM messages"), 1);
+        assert!(!store.has_table("messages_legacy_2").unwrap());
+    }
+
+    #[test]
+    fn a_database_an_earlier_build_half_migrated_gets_its_index_back() {
+        // Earlier builds renamed the table and its index went with it.
+        let (_dir, path) = database_with(&format!(
+            "{UNVERSIONED}
+             ALTER TABLE messages RENAME TO messages_legacy;
+             CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL,
+                tokens_used INTEGER);"
+        ));
+        let store = MemoryStore::new(&path).unwrap();
+        assert_eq!(
+            one::<String>(
+                &store.conn,
+                "SELECT tbl_name FROM sqlite_master WHERE name = 'idx_messages_session'"
+            ),
+            "messages"
+        );
+        assert_eq!(
+            one::<String>(&store.conn, "SELECT content FROM messages_legacy"),
+            "kept"
+        );
+    }
+
+    #[test]
+    fn a_failed_migration_leaves_the_database_as_it_was() {
+        // `sessions` is a view here, so adding its columns fails, after the
+        // old `messages` table has already been set aside.
+        let (_dir, path) = database_with(
+            "CREATE TABLE real_sessions (id TEXT PRIMARY KEY);
+             CREATE VIEW sessions AS SELECT id FROM real_sessions;
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, content TEXT NOT NULL);
+             INSERT INTO messages VALUES (7, 'old row');",
+        );
+        assert!(MemoryStore::new(&path).is_err());
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(one::<i64>(&conn, "PRAGMA user_version"), 0);
+        assert_eq!(
+            one::<String>(&conn, "SELECT content FROM messages WHERE id = 7"),
+            "old row"
+        );
+        assert_eq!(
+            one::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE name IN ('messages_legacy', 'tool_calls', 'audit_log')"
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn a_database_from_a_newer_build_is_used_as_it_is() {
+        let (_dir, path) = database_with(&format!(
+            "{UNVERSIONED}
+             CREATE TABLE from_the_future (x);
+             PRAGMA user_version = 99;"
+        ));
+        let store = MemoryStore::new(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 99);
+        assert!(store.has_table("from_the_future").unwrap());
+        // Not touched: the index this build would drop is still there.
+        assert_eq!(
+            one::<i64>(
+                &store.conn,
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_messages_content'"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn processes_starting_at_once_migrate_one_after_the_other() {
+        let (_dir, path) = database_with(LEGACY);
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || MemoryStore::new(&path).map(|_| ()))
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap().unwrap();
+        }
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(one::<i64>(&conn, "PRAGMA user_version"), SCHEMA_VERSION);
+        assert_eq!(
+            one::<i64>(
+                &conn,
+                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'messages_legacy%'"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn recall_leaves_unrelated_messages_out() {
+        let store = create_test_store();
+        for session in ["old", "now"] {
+            store.create_session(session, "m", "general").unwrap();
+        }
+        let save = |session: &str, id: &str, text: &str| {
+            store
+                .save_message(&create_test_message(session, id, "assistant", text))
+                .unwrap()
+        };
+        save(
+            "old",
+            "auth",
+            "I fixed the login bug in the auth module: expired session tokens were accepted. Tests added in tests/auth.rs.",
+        );
+        save(
+            "old",
+            "bread",
+            "Feed the sourdough starter twice a day and proof the dough overnight in the fridge.",
+        );
+        save("old", "hello", "Hello! How can I help you today?");
+        save("old", "thanks", "ok thanks");
+        save(
+            "now",
+            "same",
+            "The auth module login bug is what we are fixing right now.",
+        );
+
+        let ids = |query: &str| -> Vec<String> {
+            store
+                .recall(query, 5, Some("now"))
+                .unwrap()
+                .into_iter()
+                .map(|(message, _)| message.id)
+                .collect()
+        };
+        assert_eq!(ids("fix the bug in the auth module"), vec!["auth"]);
+        // One shared word, or none, is not relevance.
+        assert!(ids("run the tests").is_empty());
+        assert!(ids("make the shadows sharper").is_empty());
+        // Nothing to go on.
+        for trivial in ["ok", "thanks", "what's next", ""] {
+            assert!(ids(trivial).is_empty(), "{trivial}");
+        }
+        // Without the exclusion the running session would repeat itself.
+        assert_eq!(
+            store
+                .recall("fix the bug in the auth module", 5, None)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(store.recall("auth module bug", 0, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recall_reads_only_new_rows_and_forgets_deleted_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        let store = MemoryStore::new(&path).unwrap();
+        store.create_session("s", "m", "general").unwrap();
+        let save = |store: &MemoryStore, id: &str, text: &str| {
+            store
+                .save_message(&create_test_message("s", id, "user", text))
+                .unwrap()
+        };
+        save(
+            &store,
+            "1",
+            "the deploy pipeline pushes the docker image to staging",
+        );
+        let found = |store: &MemoryStore| {
+            store
+                .recall("deploy the docker image", 5, None)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(found(&store), 1);
+        let read_so_far = store.embeddings.lock().unwrap().last_rowid;
+
+        // A second store on the same file (each chat turn opens one) shares
+        // what was read, and sees what is added later.
+        let second = MemoryStore::new(&path).unwrap();
+        assert_eq!(second.embeddings.lock().unwrap().last_rowid, read_so_far);
+        save(
+            &second,
+            "2",
+            "rolling back the docker image deploy with helm",
+        );
+        assert_eq!(found(&store), 2);
+        assert!(store.embeddings.lock().unwrap().last_rowid > read_so_far);
+
+        // Saved again with other text: the old vector is replaced.
+        store
+            .conn
+            .execute("DELETE FROM messages WHERE id = '2'", [])
+            .unwrap();
+        save(&store, "2", "nothing to do with it at all");
+        assert_eq!(found(&second), 1);
+        // Deleted behind the cache's back.
+        store.conn.execute("DELETE FROM messages", []).unwrap();
+        assert_eq!(found(&store), 0);
+        // And a table emptied and refilled starts the cache over.
+        store
+            .conn
+            .execute("DELETE FROM message_embeddings", [])
+            .unwrap();
+        store.conn.execute("DELETE FROM sqlite_sequence", []).ok();
+        save(&store, "3", "deploy the docker image again");
+        assert_eq!(found(&second), 1);
+        assert_eq!(second.embeddings.lock().unwrap().vectors.len(), 1);
+    }
+
+    #[test]
+    fn search_takes_percent_and_underscore_literally() {
+        let store = create_test_store();
+        store.create_session("s", "m", "general").unwrap();
+        store
+            .save_message(&create_test_message(
+                "s",
+                "1",
+                "user",
+                "progress is 100% today",
+            ))
+            .unwrap();
+        store
+            .save_message(&create_test_message(
+                "s",
+                "2",
+                "user",
+                "progress is 1000 today",
+            ))
+            .unwrap();
+        let hits = store.search_messages("100%", 10).unwrap();
+        assert_eq!(hits.len(), 1, "% must not act as a wildcard");
+        assert_eq!(hits[0].id, "1");
+    }
+
+    #[test]
+    fn model_usage_counts_each_message_and_tool_call_once() {
+        let store = create_test_store();
+        store.create_session("s", "model-x", "general").unwrap();
+        for id in ["1", "2", "3"] {
+            store
+                .save_message(&create_test_message("s", id, "user", "hello"))
+                .unwrap();
+        }
+        for n in 0..2 {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO tool_calls (id, session_id, tool_name, args, result, success, created_at)
+                     VALUES (?1, 's', 'fs', '', '', 1, '2026-01-01T00:00:00Z')",
+                    params![format!("t{n}")],
+                )
+                .unwrap();
+        }
+        let stats = store.get_model_usage_stats().unwrap();
+        let row = stats.iter().find(|s| s.model == "model-x").unwrap();
+        // The old three-way join reported 6 messages and 6 tool calls.
+        assert_eq!((row.message_count, row.tool_call_count), (3, 2));
+    }
 
     fn create_test_store() -> MemoryStore {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1855,95 +2614,4 @@ mod tests {
                 .is_empty()
         );
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct SessionQualityMetrics {
-    pub session_id: String,
-    pub model: String,
-    pub task_type: String,
-    #[allow(dead_code)]
-    pub started_at: DateTime<Utc>,
-    pub message_count: usize,
-    #[allow(dead_code)]
-    pub tool_call_count: usize,
-    #[allow(dead_code)]
-    pub tool_success_count: usize,
-    pub tool_success_rate: f64,
-    pub quality_score: f64,
-}
-
-#[derive(Debug, Clone)]
-pub struct ModelTrendData {
-    pub model: String,
-    pub day: String,
-    pub session_count: usize,
-    pub total_calls: usize,
-    #[allow(dead_code)]
-    pub success_calls: usize,
-    pub success_rate: f64,
-}
-
-#[derive(Debug, Clone)]
-pub struct MemoryStats {
-    pub total_sessions: usize,
-    pub total_messages: usize,
-    pub total_tool_calls: usize,
-    pub successful_tool_calls: usize,
-    pub total_tokens: u64,
-    pub unique_models: usize,
-    pub first_session: Option<DateTime<Utc>>,
-    pub latest_session: Option<DateTime<Utc>>,
-    pub tool_success_rate: f64,
-}
-
-#[derive(Debug, Clone)]
-pub struct ModelUsageStats {
-    pub model: String,
-    pub session_count: usize,
-    pub message_count: usize,
-    pub total_tokens: u64,
-    #[allow(dead_code)]
-    pub tool_call_count: usize,
-    pub tool_success_rate: f64,
-}
-
-#[derive(Debug, Clone)]
-pub struct ToolUsageStats {
-    pub tool_name: String,
-    pub total_calls: usize,
-    pub successful_calls: usize,
-    pub success_rate: f64,
-}
-
-#[derive(Debug, Clone)]
-pub struct DailyActivity {
-    pub day: String,
-    pub session_count: usize,
-    pub model_count: usize,
-}
-
-#[derive(Debug, Clone)]
-pub struct PerformanceMetric {
-    #[allow(dead_code)]
-    pub metric_type: String,
-    #[allow(dead_code)]
-    pub metric_name: String,
-    #[allow(dead_code)]
-    pub value_ms: u64,
-    #[allow(dead_code)]
-    pub metadata: Option<String>,
-    #[allow(dead_code)]
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone)]
-pub struct PerformanceSummary {
-    pub avg_first_token_ms: u64,
-    pub avg_total_latency_ms: u64,
-    pub avg_tool_execution_ms: u64,
-    pub total_requests: usize,
-    pub total_tools: usize,
-    pub p95_first_token_ms: u64,
-    pub p95_tool_execution_ms: u64,
 }

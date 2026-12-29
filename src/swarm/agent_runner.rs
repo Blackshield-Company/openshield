@@ -224,7 +224,6 @@ impl AgentRunner {
                             agent.status = AgentStatus::Error {
                                 message: err_msg.clone(),
                             };
-                            agent.errors_count += 1;
                         }
                     }
                     return Err(anyhow::anyhow!(err_msg));
@@ -242,7 +241,6 @@ impl AgentRunner {
                             agent.status = AgentStatus::Error {
                                 message: err_msg.clone(),
                             };
-                            agent.errors_count += 1;
                         }
                     }
                     return Err(anyhow::anyhow!(err_msg));
@@ -415,44 +413,53 @@ impl AgentRunner {
         Ok(final_result)
     }
 
-    /// Review another agent's work.
+    /// Review another agent's work: `(approved, feedback)`.
+    ///
+    /// The review is asked on its own, with this agent's role but outside
+    /// its running conversation, so a review neither disturbs the agent's
+    /// own task nor fills its context with other agents' work.
     pub async fn review_work(
         &self,
-        target_agent: AgentId,
+        target_agent: &AgentId,
+        task: &str,
         work_content: &str,
-        agent_ref: &Arc<RwLock<SwarmAgent>>,
-        entry_id: &str,
     ) -> Result<(bool, String)> {
         info!("🐝 Agent {} reviewing {}", self.agent_id, target_agent);
 
-        {
-            let mut agent = agent_ref.write().await;
-            agent.status = AgentStatus::Reviewing {
-                target_agent: target_agent.clone(),
-                started_at: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-            };
-        }
-
         let review_prompt = format!(
-            "Review the following work from agent {}. Provide your assessment:\n\n{}\n\n\
-             Respond with either:\n\
+            "Review the following work from agent {target_agent}.\n\nTheir task: {task}\n\n\
+             Their work:\n{}\n\n\
+             Start your answer with exactly one of:\n\
              APPROVED: <brief reason>\n\
-             or\n\
              REJECTED: <specific feedback for improvement>",
-            target_agent, work_content
+            crate::utils::truncate_str(work_content, MAX_REVIEWED_BYTES)
         );
 
-        let mut ctx = self.context.write().await;
-        ctx.add_user_message(&review_prompt);
-        ctx.trim_context(20);
-        let messages = ctx.messages.clone();
-        drop(ctx);
+        let mut messages: Vec<Message> = self
+            .context
+            .read()
+            .await
+            .messages
+            .iter()
+            .filter(|message| message.role == "system")
+            .take(1)
+            .cloned()
+            .collect();
+        messages.push(Message {
+            role: "user".to_string(),
+            content: review_prompt,
+            images: None,
+            tool_call_id: None,
+            tool_calls: None,
+            reasoning_content: None,
+        });
 
         let request = ChatRequest::new(self.model.clone(), messages, false);
-        let response = self.provider.chat(request).await?;
+        let response = tokio::time::timeout(REVIEW_TIMEOUT, self.provider.chat(request))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("review timed out after {} s", REVIEW_TIMEOUT.as_secs())
+            })??;
 
         let content = response
             .choices
@@ -460,50 +467,62 @@ impl AgentRunner {
             .next()
             .map(|c| c.message.content)
             .unwrap_or_default();
-
-        let approved = content.to_uppercase().starts_with("APPROVED");
-        let feedback = if approved {
-            content
-                .strip_prefix("APPROVED:")
-                .unwrap_or(&content)
-                .trim()
-                .to_string()
-        } else {
-            content
-                .strip_prefix("REJECTED:")
-                .unwrap_or(&content)
-                .trim()
-                .to_string()
-        };
-
-        {
-            let mut agent = agent_ref.write().await;
-            agent.status = AgentStatus::Idle;
-            agent.last_activity = Some(format!(
-                "Reviewed {}: {}",
-                target_agent,
-                if approved { "approved" } else { "rejected" }
-            ));
+        let content = crate::swarm::persona_filter::strip_persona_preamble(&content);
+        if content.trim().is_empty() {
+            anyhow::bail!("the reviewer gave no answer");
         }
 
-        // Send review completed event
-        let _ = self.event_tx.send(SwarmEvent::ReviewCompleted {
-            reviewer: self.agent_id.clone(),
-            target_agent: target_agent.clone(),
-            approval: approved,
-            feedback: feedback.clone(),
-            entry_id: entry_id.to_string(),
-        });
-
+        let (approved, feedback) = parse_verdict(&content);
         info!(
             "🐝 Agent {} review of {}: {}",
             self.agent_id,
             target_agent,
             if approved { "APPROVED" } else { "REJECTED" }
         );
-
         Ok((approved, feedback))
     }
+}
+
+/// How long one review may take.
+const REVIEW_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Most of an agent's work that is shown to a reviewer.
+const MAX_REVIEWED_BYTES: usize = 24_000;
+
+/// Read a reviewer's answer: `(approved, what it said after the verdict)`.
+///
+/// Models decorate the verdict ("**APPROVED**: …", "Verdict: REJECTED"), so
+/// the first of the two words in the text decides. "NOT APPROVED" and
+/// "DISAPPROVED" are rejections, and an answer with neither word is one too:
+/// work is not accepted on an answer that never says so.
+pub(crate) fn parse_verdict(answer: &str) -> (bool, String) {
+    let upper = answer.to_uppercase();
+    let approved_at = upper
+        .match_indices("APPROVED")
+        .map(|(at, _)| at)
+        .find(|at| {
+            let before = &upper[..*at];
+            // "DISAPPROVED", "UNAPPROVED".
+            let glued = before.chars().next_back().is_some_and(char::is_alphabetic);
+            let negated = before.trim_end().ends_with("NOT") || before.trim_end().ends_with("N'T");
+            !glued && !negated
+        });
+    let rejected_at = upper.find("REJECTED");
+    let (approved, verdict_end) = match (approved_at, rejected_at) {
+        (Some(a), Some(r)) if a < r => (true, a + "APPROVED".len()),
+        (Some(a), None) => (true, a + "APPROVED".len()),
+        (_, Some(r)) => (false, r + "REJECTED".len()),
+        (None, None) => (false, 0),
+    };
+    // Uppercasing can change byte lengths in a few scripts; fall back to
+    // the whole answer when the position does not fit the original.
+    let rest = answer
+        .get(verdict_end..)
+        .unwrap_or(answer)
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '*' | '-' | '_' | '.'))
+        .trim();
+    let feedback = if rest.is_empty() { answer.trim() } else { rest };
+    (approved, feedback.to_string())
 }
 
 /// Build a provider for a swarm agent from global config.
@@ -538,4 +557,56 @@ pub fn build_agent_provider(config: &Config) -> Result<Provider> {
         provider_config.kind,
         provider_config.headers,
     ))
+}
+
+#[cfg(test)]
+mod verdict_tests {
+    use super::parse_verdict;
+
+    #[test]
+    fn verdicts_are_read_however_they_are_dressed() {
+        for (answer, approved, feedback) in [
+            ("APPROVED: solid design", true, "solid design"),
+            ("approved - fine", true, "fine"),
+            ("**APPROVED**: covers the cases", true, "covers the cases"),
+            (
+                "Verdict: REJECTED: no error handling",
+                false,
+                "no error handling",
+            ),
+            ("REJECTED", false, "REJECTED"),
+            (
+                "This is NOT APPROVED: missing tests",
+                false,
+                "This is NOT APPROVED: missing tests",
+            ),
+            (
+                "DISAPPROVED: wrong approach",
+                false,
+                "DISAPPROVED: wrong approach",
+            ),
+            ("It isn't approved yet.", false, "It isn't approved yet."),
+            (
+                "Looks fine to me overall.",
+                false,
+                "Looks fine to me overall.",
+            ),
+            (
+                "REJECTED: it could be APPROVED after fixes",
+                false,
+                "it could be APPROVED after fixes",
+            ),
+            (
+                "APPROVED: nothing was REJECTED",
+                true,
+                "nothing was REJECTED",
+            ),
+        ] {
+            assert_eq!(
+                parse_verdict(answer),
+                (approved, feedback.to_string()),
+                "{answer}"
+            );
+        }
+    }
 }

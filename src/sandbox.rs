@@ -32,25 +32,58 @@ pub fn extract_code_blocks(content: &str) -> Vec<(String, String)> {
     blocks
 }
 
-/// Execute code in a sandboxed environment.
+/// Run one code block with the user's own rights (there is no isolation) in
+/// a private scratch directory, under a time limit.
 /// Returns (stdout, stderr, success).
 pub fn execute_code(lang: &str, code: &str) -> Result<(String, String, bool)> {
-    let tmp_dir = std::env::temp_dir().join("openshield_sandbox");
-    std::fs::create_dir_all(&tmp_dir)?;
+    // A fresh owner-only directory per run: a fixed, shared name in the
+    // system temp dir could be pre-created or swapped by another local user.
+    let tmp_dir = std::env::temp_dir().join(format!("openshield_run_{}", uuid::Uuid::new_v4()));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&tmp_dir)?;
 
-    match lang {
+    let result = match lang {
         "rust" | "rs" => execute_rust(code, &tmp_dir),
-        "python" | "py" => execute_python(code, &tmp_dir),
-        "bash" | "sh" | "shell" => execute_bash(code, &tmp_dir),
+        "python" | "py" | "python3" => execute_python(code, &tmp_dir),
+        "bash" | "sh" | "shell" | "zsh" => execute_bash(code, &tmp_dir),
         "javascript" | "js" | "node" => execute_javascript(code, &tmp_dir),
-        _ => {
-            // Try to detect shebang or fallback to bash
-            if code.starts_with("#!/") {
-                execute_shebang(code, &tmp_dir)
-            } else {
-                execute_bash(code, &tmp_dir)
-            }
+        _ if code.starts_with("#!/") => execute_shebang(code, &tmp_dir),
+        // Data and prose fences (json, diff, toml, text, none) are not
+        // programs; running them as shell would execute whatever they hold.
+        other => Ok((
+            String::new(),
+            format!(
+                "Skipped: no runner for a `{}` block (rust, python, bash and javascript are run).",
+                if other.is_empty() { "plain" } else { other }
+            ),
+            false,
+        )),
+    };
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    result
+}
+
+/// Run `program args...` and stop it, with everything it started, after
+/// `secs`. Does not rely on a `timeout` binary, which stock macOS and Windows
+/// lack.
+fn run_limited(
+    program: &std::ffi::OsStr,
+    args: &[&std::ffi::OsStr],
+    secs: u64,
+) -> Result<std::process::Output> {
+    let mut command = Command::new(program);
+    command.args(args);
+    match crate::process::output(&mut command, Some(std::time::Duration::from_secs(secs))) {
+        Ok(output) => Ok(output),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            anyhow::bail!("stopped after {secs}s")
         }
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -63,11 +96,18 @@ fn execute_rust(code: &str, tmp_dir: &Path) -> Result<(String, String, bool)> {
     };
     std::fs::write(&file_path, full_code)?;
 
-    let output = Command::new("timeout")
-        .args(["10", "rustc", "--edition", "2021", "-o"])
-        .arg(tmp_dir.join("sandbox"))
-        .arg(&file_path)
-        .output()?;
+    let binary = tmp_dir.join("sandbox");
+    let output = run_limited(
+        "rustc".as_ref(),
+        &[
+            "--edition".as_ref(),
+            "2021".as_ref(),
+            "-o".as_ref(),
+            binary.as_os_str(),
+            file_path.as_os_str(),
+        ],
+        60,
+    )?;
 
     if !output.status.success() {
         return Ok((
@@ -77,13 +117,7 @@ fn execute_rust(code: &str, tmp_dir: &Path) -> Result<(String, String, bool)> {
         ));
     }
 
-    let sandbox_path = tmp_dir.join("sandbox");
-    let sandbox_path_str = sandbox_path
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("Sandbox path contains invalid UTF-8 characters"))?;
-    let run_output = Command::new("timeout")
-        .args(["5", sandbox_path_str])
-        .output()?;
+    let run_output = run_limited(binary.as_os_str(), &[], 10)?;
 
     Ok((
         String::from_utf8_lossy(&run_output.stdout).to_string(),
@@ -96,10 +130,7 @@ fn execute_python(code: &str, tmp_dir: &Path) -> Result<(String, String, bool)> 
     let file_path = tmp_dir.join("sandbox.py");
     std::fs::write(&file_path, code)?;
 
-    let output = Command::new("timeout")
-        .args(["10", "python3"])
-        .arg(&file_path)
-        .output()?;
+    let output = run_limited("python3".as_ref(), &[file_path.as_os_str()], 10)?;
 
     Ok((
         String::from_utf8_lossy(&output.stdout).to_string(),
@@ -112,10 +143,7 @@ fn execute_bash(code: &str, tmp_dir: &Path) -> Result<(String, String, bool)> {
     let file_path = tmp_dir.join("sandbox.sh");
     std::fs::write(&file_path, code)?;
 
-    let output = Command::new("timeout")
-        .args(["10", "bash"])
-        .arg(&file_path)
-        .output()?;
+    let output = run_limited("bash".as_ref(), &[file_path.as_os_str()], 10)?;
 
     Ok((
         String::from_utf8_lossy(&output.stdout).to_string(),
@@ -128,10 +156,7 @@ fn execute_javascript(code: &str, tmp_dir: &Path) -> Result<(String, String, boo
     let file_path = tmp_dir.join("sandbox.js");
     std::fs::write(&file_path, code)?;
 
-    let output = Command::new("timeout")
-        .args(["10", "node"])
-        .arg(&file_path)
-        .output()?;
+    let output = run_limited("node".as_ref(), &[file_path.as_os_str()], 10)?;
 
     Ok((
         String::from_utf8_lossy(&output.stdout).to_string(),
@@ -152,10 +177,7 @@ fn execute_shebang(code: &str, tmp_dir: &Path) -> Result<(String, String, bool)>
         std::fs::set_permissions(&file_path, perms)?;
     }
 
-    let output = Command::new("timeout")
-        .args(["10"])
-        .arg(&file_path)
-        .output()?;
+    let output = run_limited(file_path.as_os_str(), &[], 10)?;
 
     Ok((
         String::from_utf8_lossy(&output.stdout).to_string(),

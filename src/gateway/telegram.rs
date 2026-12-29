@@ -138,8 +138,7 @@ impl ChannelAdapter for TelegramAdapter {
             msg.reply_to.as_deref(),
             &msg.text,
         )
-        .await;
-        Ok(())
+        .await
     }
 
     async fn send_approval(
@@ -242,24 +241,22 @@ fn format_approval(req: &ApprovalView) -> String {
     )
 }
 
+/// Telegram's limit for one message, in UTF-16 code units.
+const MAX_MESSAGE_UNITS: usize = 4096;
+
+/// Send `text` as one or more messages. Stops at the first part Telegram
+/// refuses and reports it: the parts after it would arrive without their
+/// beginning, and the caller once heard "sent" for a reply that was not.
 async fn send_chunks(
     bot: &Bot,
     chat_id: ChatId,
     thread_id: Option<&str>,
     reply_to: Option<&str>,
     text: &str,
-) {
-    const MAX_LEN: usize = 4096;
-    let chunks: Vec<String> = if text.len() <= MAX_LEN {
-        vec![text.to_string()]
-    } else {
-        text.chars()
-            .collect::<Vec<_>>()
-            .chunks(MAX_LEN)
-            .map(|c| c.iter().collect())
-            .collect()
-    };
-    for (i, chunk) in chunks.into_iter().enumerate() {
+) -> Result<()> {
+    let parts = super::adapter::split_message(text, MAX_MESSAGE_UNITS);
+    let total = parts.len();
+    for (i, chunk) in parts.into_iter().enumerate() {
         let mut req = bot.send_message(chat_id, chunk);
         if let Some(thread) = thread_id
             && let Ok(id) = thread.parse::<i32>()
@@ -274,10 +271,10 @@ async fn send_chunks(
                 teloxide::types::MessageId(id),
             ));
         }
-        if let Err(e) = req.await {
-            error!("Failed to send Telegram message: {e}");
-        }
+        req.await
+            .with_context(|| format!("sending Telegram message (part {} of {total})", i + 1))?;
     }
+    Ok(())
 }
 
 async fn handle_message(
@@ -536,7 +533,9 @@ pub struct TelegramReplySender {
 #[allow(dead_code)]
 impl TelegramReplySender {
     pub async fn send_message(&self, chat_id: i64, text: &str) {
-        send_chunks(&self.bot, ChatId(chat_id), None, None, text).await;
+        if let Err(e) = send_chunks(&self.bot, ChatId(chat_id), None, None, text).await {
+            error!("Failed to send Telegram message: {e:#}");
+        }
     }
 }
 

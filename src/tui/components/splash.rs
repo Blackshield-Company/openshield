@@ -17,6 +17,7 @@ use crossterm::{
 
 use crate::tui::App;
 use crate::tui::ascii_art;
+use crate::tui::splash_art::{self, Depth, Design};
 use crate::tui::sprites::Sprite;
 
 static SPLASH_DRAWN: AtomicBool = AtomicBool::new(false);
@@ -34,6 +35,11 @@ static SPRITE_FRAME: AtomicUsize = AtomicUsize::new(0);
 /// First row below everything the splash draws (banner and sprite), so the
 /// MCP status block can stay clear of it on small terminals.
 static CONTENT_BOTTOM: AtomicUsize = AtomicUsize::new(0);
+/// Window size of the last full draw, as columns << 16 | rows.
+static DRAWN_SIZE: AtomicUsize = AtomicUsize::new(0);
+/// Prompt position of a `splash_art` design, with the same packing. MCP
+/// status goes under it. 0 means the classic layout.
+static PROMPT_AT: AtomicUsize = AtomicUsize::new(0);
 
 /// Frames advance every N splash ticks (~60fps tick → ~6fps animation).
 const TICKS_PER_FRAME: usize = 10;
@@ -46,6 +52,11 @@ const TICKS_PER_FRAME: usize = 10;
 /// sprite region, which is re-drawn in place when the sprite animates.
 pub fn draw_splash_screen(app: &App, term_width: u16, term_height: u16) -> io::Result<()> {
     let mut out = stdout();
+
+    let window = (term_width as usize) << 16 | term_height as usize;
+    if DRAWN_SIZE.swap(window, Ordering::Relaxed) != window {
+        reset_splash();
+    }
 
     if !SPLASH_DRAWN.load(Ordering::Relaxed) {
         // Hide cursor for clean splash
@@ -71,6 +82,14 @@ pub fn draw_splash_screen(app: &App, term_width: u16, term_height: u16) -> io::R
             directory,
             show_shield: app.sprite.is_none(),
         };
+
+        // A mascot sprite is laid out against the classic banner.
+        let design = Design::from_env();
+        if app.sprite.is_none() && design != Design::Classic {
+            draw_design(&mut out, design, &info, term_width, term_height)?;
+            SPLASH_DRAWN.store(true, Ordering::Relaxed);
+            return draw_mcp_status(&mut out, app, term_width, term_height);
+        }
 
         // Get banner text
         let banner_text = ascii_art::banner(term_width as usize, &info);
@@ -240,6 +259,35 @@ pub fn draw_splash_screen(app: &App, term_width: u16, term_height: u16) -> io::R
     Ok(())
 }
 
+/// Draw a `splash_art` design, centered, with the prompt right under it.
+fn draw_design(
+    out: &mut impl Write,
+    design: Design,
+    info: &ascii_art::SplashInfo,
+    term_width: u16,
+    term_height: u16,
+) -> io::Result<()> {
+    let (cols, rows) = (term_width as usize, term_height as usize);
+    let splash = splash_art::splash(design, cols, rows, info, Depth::from_env());
+    let height = splash.lines.len() + splash_art::ROWS_BELOW;
+    let top = rows.saturating_sub(height) / 2;
+    for (i, line) in splash.lines.iter().enumerate() {
+        queue!(out, MoveTo(0, (top + i) as u16), Print(line), ResetColor)?;
+    }
+    let row = (top + splash.lines.len() + 1).min(rows.saturating_sub(1));
+    let prompt_width = visible_width(&splash.prompt);
+    if splash.prompt_left + prompt_width <= cols {
+        queue!(
+            out,
+            MoveTo(splash.prompt_left as u16, row as u16),
+            Print(&splash.prompt),
+            ResetColor
+        )?;
+    }
+    PROMPT_AT.store(splash.prompt_left << 16 | row, Ordering::Relaxed);
+    out.flush()
+}
+
 /// Last MCP status block drawn on the splash, so it is only rewritten when
 /// it changes (the splash is otherwise static to avoid flicker).
 static MCP_STATUS_DRAWN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -272,7 +320,14 @@ fn draw_mcp_status(
 
     let theme = crate::tui::theme::current_theme();
     let content_bottom = CONTENT_BOTTOM.load(Ordering::Relaxed) as u16;
-    let Some((top, bottom)) = mcp_block_rows(term_height, content_bottom) else {
+    let prompt_at = PROMPT_AT.load(Ordering::Relaxed);
+    let under_prompt = prompt_at != 0;
+    let free = if under_prompt {
+        mcp_rows_under_prompt(term_height, (prompt_at & 0xffff) as u16)
+    } else {
+        mcp_block_rows(term_height, content_bottom)
+    };
+    let Some((top, bottom)) = free else {
         return Ok(());
     };
     let rows = bottom - top + 1;
@@ -286,10 +341,19 @@ fn draw_mcp_status(
     if shown > 1 {
         visible.extend(lines.iter().skip(lines.len() - (shown - 1)));
     }
-    let start = bottom + 1 - shown.max(1) as u16;
+    let left = (prompt_at >> 16) as u16;
+    let start = if under_prompt {
+        top
+    } else {
+        bottom + 1 - shown.max(1) as u16
+    };
     for (i, (text, all_up)) in visible.iter().enumerate() {
-        let text = truncate_visible(text, term_width.saturating_sub(2) as usize);
-        let x = (term_width.saturating_sub(visible_width(&text) as u16)) / 2;
+        let text = truncate_visible(text, term_width.saturating_sub(left + 2) as usize);
+        let x = if under_prompt {
+            left
+        } else {
+            (term_width.saturating_sub(visible_width(&text) as u16)) / 2
+        };
         let color = if *all_up {
             theme.success
         } else {
@@ -318,6 +382,14 @@ fn mcp_block_rows(term_height: u16, content_bottom: u16) -> Option<(u16, u16)> {
     let free = bottom - content_bottom + 1;
     let rows = free.min(4);
     Some((bottom + 1 - rows, bottom))
+}
+
+/// Rows for the MCP status block under the prompt of a `splash_art` design:
+/// after a blank row, at most 4, or None when the window ends first.
+fn mcp_rows_under_prompt(term_height: u16, prompt_row: u16) -> Option<(u16, u16)> {
+    let top = prompt_row + 2;
+    let last = term_height.checked_sub(1)?;
+    (top <= last).then(|| (top, last.min(top + 3)))
 }
 
 /// Cut `text` to `max` visible columns (ANSI-free input), adding an ellipsis.
@@ -397,8 +469,7 @@ pub(crate) fn sprite_max_frame_width(sprite: &Sprite) -> usize {
         .unwrap_or(0)
 }
 
-/// Reset the splash drawn flag so it can be drawn again (e.g., on restart).
-#[allow(dead_code)]
+/// Reset the splash so the next call draws it again, such as after a resize.
 pub fn reset_splash() {
     SPLASH_DRAWN.store(false, Ordering::Relaxed);
     SPRITE_TOP.store(0, Ordering::Relaxed);
@@ -407,6 +478,10 @@ pub fn reset_splash() {
     SPRITE_X.store(0, Ordering::Relaxed);
     SPLASH_TICK.store(0, Ordering::Relaxed);
     SPRITE_FRAME.store(0, Ordering::Relaxed);
+    PROMPT_AT.store(0, Ordering::Relaxed);
+    if let Ok(mut last) = MCP_STATUS_DRAWN.lock() {
+        *last = None;
+    }
 }
 
 /// Detect the current git branch in the given directory.
@@ -573,5 +648,13 @@ mod tests {
         assert_eq!(mcp_block_rows(24, 22), None);
         // Tiny terminal.
         assert_eq!(mcp_block_rows(3, 0), None);
+    }
+
+    #[test]
+    fn mcp_block_sits_under_the_prompt_of_a_design() {
+        assert_eq!(mcp_rows_under_prompt(50, 30), Some((32, 35)));
+        assert_eq!(mcp_rows_under_prompt(24, 21), Some((23, 23)));
+        assert_eq!(mcp_rows_under_prompt(24, 22), None);
+        assert_eq!(mcp_rows_under_prompt(0, 0), None);
     }
 }

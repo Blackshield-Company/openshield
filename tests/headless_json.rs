@@ -93,7 +93,12 @@ async fn run_headless_scripted_capture(
     let config = toml::to_string_pretty(&config).unwrap();
     std::fs::write(dir.join("config.toml"), config).unwrap();
 
-    let mut args = vec!["headless", "--json", "-n", "2", "-t", "60"];
+    // `-n` is the number of model requests for the whole run; a test that
+    // is about the limit passes its own.
+    let mut args = vec!["headless", "--json", "-t", "60"];
+    if !extra.contains(&"-n") {
+        args.extend_from_slice(&["-n", "6"]);
+    }
     args.extend_from_slice(extra);
     args.push("say hello");
     let args: Vec<String> = args.into_iter().map(String::from).collect();
@@ -336,6 +341,38 @@ fn stalled_partial(content: &str) -> common::MockScript {
             "choices": [{"index": 0, "delta": {"content": content}}]
         })
     ))
+}
+
+/// `-n 2` once allowed two turns of two tool rounds each.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_turn_limit_counts_every_model_request_of_the_run() {
+    let tool_call = |n: usize| {
+        common::MockScript::Message(serde_json::json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": format!("call-{n}"),
+                "type": "function",
+                "function": {
+                    "name": "terminal",
+                    "arguments": serde_json::json!({"command": format!("printf {n}")}).to_string()
+                }
+            }]
+        }))
+    };
+    // A model that asks for a tool every time, for longer than allowed.
+    let scripts = (0..6).map(tool_call).collect();
+    let (status, stdout, stderr, requests) =
+        run_headless_scripted_capture(&["--yolo", "-n", "2"], scripts, 60).await;
+    assert_eq!(requests.len(), 2, "two requests were asked for: {stdout}");
+    assert!(
+        !status.success(),
+        "out of requests is not success: {stdout}\n{stderr}"
+    );
+    assert!(
+        format!("{stdout}{stderr}").contains("limit of 2 model request"),
+        "{stdout}\n{stderr}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

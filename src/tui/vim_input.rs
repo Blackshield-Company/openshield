@@ -205,7 +205,7 @@ fn handle_normal_mode(
         }
         KeyCode::Char('a') => {
             if *cursor < input.len() {
-                *cursor += 1;
+                *cursor = next_char_boundary(input, *cursor);
             }
             vim.mode = VimMode::Insert;
             (true, false)
@@ -423,12 +423,16 @@ fn handle_visual_mode(
         }
         KeyCode::Char('d') | KeyCode::Char('x') => {
             if let Some(start) = vim.visual_start {
+                // The selection includes the character under its far end,
+                // which may be several bytes long.
                 let (lo, hi) = if start <= *cursor {
-                    (start, *cursor + 1)
+                    (start, next_char_boundary(input, *cursor))
                 } else {
-                    (*cursor, start + 1)
+                    (*cursor, next_char_boundary(input, start))
                 };
-                if hi <= input.len() {
+                let lo = input.floor_char_boundary(lo.min(input.len()));
+                let hi = hi.min(input.len());
+                if lo < hi {
                     vim.yank_register = input[lo..hi].to_string();
                     input.replace_range(lo..hi, "");
                     *cursor = lo;
@@ -440,12 +444,16 @@ fn handle_visual_mode(
         }
         KeyCode::Char('y') => {
             if let Some(start) = vim.visual_start {
+                // The selection includes the character under its far end,
+                // which may be several bytes long.
                 let (lo, hi) = if start <= *cursor {
-                    (start, *cursor + 1)
+                    (start, next_char_boundary(input, *cursor))
                 } else {
-                    (*cursor, start + 1)
+                    (*cursor, next_char_boundary(input, start))
                 };
-                if hi <= input.len() {
+                let lo = input.floor_char_boundary(lo.min(input.len()));
+                let hi = hi.min(input.len());
+                if lo < hi {
                     vim.yank_register = input[lo..hi].to_string();
                 }
             }

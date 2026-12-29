@@ -79,18 +79,26 @@ impl PiiDetector {
 
     /// Redact all PII in text, replacing with [REDACTED_ CATEGORY].
     pub fn redact(&self, text: &str) -> String {
-        let mut result = text.to_string();
-        let findings = self.scan(text);
+        let mut findings = self.scan(text);
+        findings.sort_by_key(|f| f.position.0);
 
-        // Sort by position descending to replace from end to start
-        let mut sorted = findings;
-        sorted.sort_by_key(|f| std::cmp::Reverse(f.position.0));
-
-        for finding in sorted {
-            let replacement = format!("[REDACTED_{}]", finding.category);
-            result.replace_range(finding.position.0..finding.position.1, &replacement);
+        // Two patterns can match the same text (the default config repeats
+        // the e-mail pattern). Overlapping findings become one replacement,
+        // named after the first; replacing each of them would cut into the
+        // text that follows, or past its end.
+        let mut result = String::with_capacity(text.len());
+        let mut done = 0;
+        let mut findings = findings.into_iter().peekable();
+        while let Some(finding) = findings.next() {
+            let (start, mut end) = finding.position;
+            while let Some(next) = findings.next_if(|next| next.position.0 < end) {
+                end = end.max(next.position.1);
+            }
+            result.push_str(&text[done..start]);
+            result.push_str(&format!("[REDACTED_{}]", finding.category));
+            done = end;
         }
-
+        result.push_str(&text[done..]);
         result
     }
 
@@ -192,6 +200,22 @@ mod tests {
         let summary = detector.summary(text);
         assert_eq!(summary.get("EMAIL"), Some(&2));
         assert_eq!(summary.get("SSN"), Some(&1));
+    }
+
+    #[test]
+    fn overlapping_findings_are_replaced_once() {
+        let email = r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b".to_string();
+        let detector = PiiDetector::new(&[email]);
+        // The second replacement used to run past the end (a panic) or eat
+        // the words after the address.
+        assert_eq!(
+            detector.redact("to a.rather.long.address.here@example.com"),
+            "to [REDACTED_EMAIL]"
+        );
+        assert_eq!(
+            detector.redact("a.rather.long.address.here@example.com and more, x@example.com."),
+            "[REDACTED_EMAIL] and more, [REDACTED_EMAIL]."
+        );
     }
 
     #[test]

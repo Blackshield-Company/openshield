@@ -223,7 +223,7 @@ enum Commands {
         /// Max seconds to run
         #[arg(short, long, default_value_t = 300)]
         timeout: u64,
-        /// Max agent turns
+        /// Max model requests for the whole run, tool rounds included
         #[arg(short = 'n', long, default_value_t = 50)]
         max_turns: usize,
         /// Override model for this run
@@ -330,9 +330,42 @@ enum Commands {
     },
 }
 
+/// config.toml for display: the value of every key that names a secret is
+/// replaced, except `${VAR}` references, which hold no secret themselves.
+fn redact_config_secrets(contents: &str) -> String {
+    contents
+        .lines()
+        .map(|line| {
+            let Some((key, value)) = line.split_once('=') else {
+                return line.to_string();
+            };
+            let name = key.trim().trim_matches('"').to_ascii_lowercase();
+            let secret = ["key", "token", "secret", "password", "authorization"]
+                .iter()
+                .any(|word| name.contains(word));
+            let value = value.trim();
+            let shown = value.trim_matches(['"', '\'']);
+            if !secret
+                || line.trim_start().starts_with('#')
+                || shown.is_empty()
+                || shown.starts_with("${")
+                || matches!(shown, "true" | "false")
+            {
+                return line.to_string();
+            }
+            format!("{}= \"[redacted]\"", key)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt::init();
+    // Logs go to stderr: stdout belongs to the command's own output (JSON
+    // events in headless mode, the JSON-RPC stream of `mcp-server`).
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .init();
     paths::migrate_legacy();
 
     // Panics in background tasks are invisible inside the TUI's alternate
@@ -340,6 +373,10 @@ async fn main() -> anyhow::Result<()> {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         debug_log(&format!("PANIC: {}", info));
+        // Leave raw mode and the alternate screen first, so the message is
+        // readable and the shell usable afterwards.
+        #[cfg(not(target_os = "android"))]
+        crate::tui::restore_terminal();
         default_hook(info);
     }));
 
@@ -348,8 +385,8 @@ async fn main() -> anyhow::Result<()> {
     // `doctor` is the recovery tool for a broken config.toml, so it must run
     // before the config is loaded: otherwise a parse error makes
     // `openshield doctor --fix` fail with the very error it is meant to fix.
-    if let Some(Commands::Doctor { fix, .. }) = &cli.command {
-        let report = crate::doctor::run_checks(*fix).await?;
+    if let Some(Commands::Doctor { fix, component }) = &cli.command {
+        let report = crate::doctor::run_checks(*fix).await?.only(component);
         report.print();
         return Ok(());
     }
@@ -439,7 +476,9 @@ async fn main() -> anyhow::Result<()> {
             println!("Config file: {}", config_path.display());
             if config_path.exists() {
                 match std::fs::read_to_string(&config_path) {
-                    Ok(contents) => println!("{}", contents),
+                    // Keys typed straight into the file are masked: this
+                    // output gets pasted into bug reports and screen shares.
+                    Ok(contents) => println!("{}", redact_config_secrets(&contents)),
                     Err(e) => println!("❌ Error reading config: {}", e),
                 }
             } else {
@@ -743,9 +782,18 @@ async fn main() -> anyhow::Result<()> {
         }
         Some(Commands::Test { cmd, path }) => {
             let test_tool = tools::test_runner::TestTool;
+            // The exit status is what CI and shell scripts read.
             match test_tool.execute(&format!("{} {}", cmd, path)) {
-                Ok(result) => println!("{}", result),
-                Err(e) => println!("❌ Error: {}", e),
+                Ok(result) => {
+                    println!("{}", result);
+                    if result.starts_with("Test run: FAILED") {
+                        std::process::exit(1);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("❌ Error: {}", e);
+                    std::process::exit(1);
+                }
             }
         }
         Some(Commands::Models) => {
@@ -1165,46 +1213,33 @@ async fn main() -> anyhow::Result<()> {
                             }
                             println!();
                             println!(
-                                "  Run `openshield swarm start` to begin the autonomous loop."
+                                "  This only checked the setup. To run it: /swarm init <prompt> and /swarm start in the TUI."
                             );
                         }
                         Err(e) => println!("❌ Failed to initialize swarm: {}", e),
                     }
                 }
             }
-            "start" => {
-                println!("🐝 Starting swarm...");
-                let swarm_config = config.swarm.clone();
-                let engine = swarm::SwarmEngine::new(swarm_config);
-                match engine.start().await {
-                    Ok(()) => {
-                        println!("✅ Swarm loop started");
-                        println!("  Run `openshield swarm status` to check progress.");
-                    }
-                    Err(e) => println!("❌ Failed to start swarm: {}", e),
-                }
-            }
-            "stop" => {
-                println!("🐝 Stopping swarm...");
-                let swarm_config = config.swarm.clone();
-                let engine = swarm::SwarmEngine::new(swarm_config);
-                match engine.stop().await {
-                    Ok(()) => println!("✅ Swarm stopped"),
-                    Err(e) => println!("❌ Failed to stop swarm: {}", e),
-                }
-            }
-            "status" => {
-                let swarm_config = config.swarm.clone();
-                let engine = swarm::SwarmEngine::new(swarm_config);
-                let status = engine.status().await;
-                println!("{}", status);
+            // A swarm lives inside a running OpenShield: each of these
+            // once built an empty engine in a process about to exit and
+            // reported success.
+            "start" | "stop" | "status" => {
+                println!("🐝 A swarm runs inside a session, not from a one-off command.");
+                println!("  In the TUI:   /swarm init <prompt>, then /swarm start | stop | status");
+                println!("  Over the API: POST /api/v1/swarm/start | stop, GET /api/v1/swarm");
+                println!();
+                println!(
+                    "  Configured: max_agents={}, roles={:?}",
+                    config.swarm.max_agents, config.swarm.roles
+                );
             }
             _ => {
                 println!("🐝 Swarm Commands");
-                println!("  openshield swarm init 'prompt'  - Initialize swarm with seed prompt");
-                println!("  openshield swarm start           - Start autonomous loop");
-                println!("  openshield swarm stop            - Stop swarm");
-                println!("  openshield swarm status          - Show swarm status");
+                println!(
+                    "  openshield swarm init 'prompt'  - Check that a swarm can be built from a prompt"
+                );
+                println!("  Run one from the TUI (/swarm init <prompt>, /swarm start)");
+                println!("  or the web API (POST /api/v1/swarm/start).");
                 println!();
                 println!("  Roles: {:?}", config.swarm.roles);
             }
@@ -1237,8 +1272,8 @@ async fn main() -> anyhow::Result<()> {
                 println!("  openshield tools list  - Show all available tools");
             }
         },
-        Some(Commands::Doctor { fix, component: _ }) => {
-            let report = crate::doctor::run_checks(fix).await?;
+        Some(Commands::Doctor { fix, component }) => {
+            let report = crate::doctor::run_checks(fix).await?.only(&component);
             report.print();
         }
         Some(Commands::Plugins { cmd, name }) => match cmd.as_str() {
@@ -1373,9 +1408,12 @@ async fn main() -> anyhow::Result<()> {
                     std::process::exit(1);
                 }
             };
-            let security = match crate::security::SecurityEngine::new(
-                crate::security::SecurityConfig::default(),
-            ) {
+            // The user's security.toml applies to unattended runs too; a
+            // file that cannot be read stops the run instead of falling back
+            // to the defaults.
+            let security = match crate::security::SecurityConfig::load_effective()
+                .and_then(crate::security::SecurityEngine::new)
+            {
                 Ok(s) => s,
                 Err(e) => {
                     eprintln!("❌ Failed to initialize security engine: {}", e);
@@ -1501,7 +1539,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Some(Commands::McpServer) => {
-            println!("🛡 OpenShield MCP Server");
+            eprintln!("🛡 OpenShield MCP Server");
             let server = crate::mcp_server::McpServer::new();
             if let Err(e) = server.run_stdio().await {
                 eprintln!("❌ MCP server error: {}", e);

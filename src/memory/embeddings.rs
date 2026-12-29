@@ -200,6 +200,14 @@ fn tokenize(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The distinct words of a text that carry meaning (no stop words).
+pub fn content_terms(text: &str) -> std::collections::HashSet<String> {
+    tokenize(text)
+        .into_iter()
+        .filter(|token| !is_stop_word(token))
+        .collect()
+}
+
 /// Hash a token to an index in [0, EMBEDDING_DIM).
 fn hash_token(token: &str) -> usize {
     // Use a simple but well-distributed hash.

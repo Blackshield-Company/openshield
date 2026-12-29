@@ -278,10 +278,16 @@ impl ApprovalsState {
         });
 
         if matches!(decision, ApprovalDecision::ApproveAlways) {
-            self.approved_always
+            let mut always = self
+                .approved_always
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert((session.clone(), req.tool_name.clone()));
+                .unwrap_or_else(|e| e.into_inner());
+            // Sessions come and go for as long as the server runs; standing
+            // approvals of long-gone sessions must not pile up for ever.
+            if always.len() >= MAX_STANDING_APPROVALS {
+                always.clear();
+            }
+            always.insert((session.clone(), req.tool_name.clone()));
         }
 
         let decision_str = decision.as_str();
@@ -314,6 +320,9 @@ impl ApprovalsState {
     }
 }
 
+/// Most (session, tool) standing approvals kept at once.
+const MAX_STANDING_APPROVALS: usize = 4096;
+
 impl Default for ApprovalsState {
     fn default() -> Self {
         Self::new()
@@ -323,21 +332,20 @@ impl Default for ApprovalsState {
 /// Build the async gate the harness engine awaits inside `execute_tool_call`.
 ///
 /// Engagement rules (design doc §3.1/§4):
-/// - Only High/Critical risk requests reach the human.
+/// - Every call the security engine flags reaches the human, whatever its
+///   risk: a write outside the workspace or a tool set to "ask" is flagged at
+///   Medium, and approving those unseen would make the setting meaningless.
 /// - The gate is only installed for turns started by a human surface. If no
 ///   surface (`/ws/v1/chat` client or channel supervisor) is connected when
 ///   a High/Critical call arrives — the user closed the app mid-turn — the
 ///   call is denied: nobody is there to approve it.
-/// - `approve_always` decisions short-circuit per (session, tool).
+/// - `approve_always` decisions short-circuit per (session, tool), except
+///   for Critical-risk calls, which are always shown.
 pub fn make_gate(approvals: Arc<ApprovalsState>, session: String) -> ApprovalGate {
     Arc::new(move |req| {
         let approvals = approvals.clone();
         let session = session.clone();
         Box::pin(async move {
-            use crate::security::RiskLevel;
-            if req.risk < RiskLevel::High {
-                return true;
-            }
             if approvals.connected_count() == 0 {
                 tracing::warn!(
                     "denied {} (risk {:?}): no approval client is connected",
@@ -346,7 +354,12 @@ pub fn make_gate(approvals: Arc<ApprovalsState>, session: String) -> ApprovalGat
                 );
                 return false;
             }
-            if approvals.is_approved_always(&session, &req.tool_name) {
+            // "Always" was said about an ordinary call to this tool. It does
+            // not carry over to a critical one (`rm -rf`, a pipe to a
+            // shell): those are shown every time.
+            if req.risk < crate::security::RiskLevel::Critical
+                && approvals.is_approved_always(&session, &req.tool_name)
+            {
                 return true;
             }
             approvals.request(session, req).await
@@ -498,7 +511,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_gate_passthrough_without_ws_clients_or_lower_risk() {
+    async fn test_gate_denies_without_clients_and_asks_at_every_risk() {
         let state = Arc::new(ApprovalsState::with_timeout(Duration::from_secs(5)));
         // No approval client connected (closed mid-turn) → deny, never
         // auto-approve.
@@ -513,17 +526,22 @@ mod tests {
         assert!(!allowed, "no approval client must deny, not fail open");
         assert!(state.pending_list().is_empty());
 
-        // Medium risk → auto-passthrough even with clients connected.
+        // Medium risk with a client connected: the human is asked, and
+        // silence until the timeout is a denial.
+        let state = Arc::new(ApprovalsState::with_timeout(Duration::from_millis(50)));
         state.client_connected();
         let gate = make_gate(state.clone(), "sess-3".to_string());
         let allowed = gate(ApprovalRequest {
-            tool_name: "git".to_string(),
-            args: "git push".to_string(),
+            tool_name: "fs".to_string(),
+            args: "write /home/u/.bashrc x".to_string(),
             risk: crate::security::RiskLevel::Medium,
-            reason: "Medium".to_string(),
+            reason: "outside the working directory".to_string(),
         })
         .await;
-        assert!(allowed, "below High risk never reaches the human gate");
+        assert!(
+            !allowed,
+            "a flagged call is never approved without an answer"
+        );
     }
 
     #[tokio::test]
