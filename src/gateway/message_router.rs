@@ -1268,7 +1268,7 @@ Use `/help` for the full slash command list.
 }
 
 fn is_keyword_command(content: &str) -> bool {
-    content.starts_with("!model ")
+    content == "!model" || content.starts_with("!model ")
         || content.starts_with("!tools")
         || content.starts_with("!status")
         || content.starts_with("!help")
@@ -1297,6 +1297,11 @@ fn get_string_option<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_model_keyword_is_routed_as_a_command() {
+        assert!(is_keyword_command("!model"));
+    }
 
     #[test]
     fn multi_model_keyword_is_routed_as_a_command() {
