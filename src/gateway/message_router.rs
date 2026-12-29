@@ -309,10 +309,10 @@ impl MessageRouter {
         reply_tx: &mpsc::UnboundedSender<String>,
     ) {
         let parts: Vec<&str> = arg.splitn(2, ' ').collect();
-        let subcmd = parts.first().copied().unwrap_or("").trim();
+        let subcmd = parts.first().copied().unwrap_or("").trim().to_lowercase();
         let subarg = parts.get(1).copied().unwrap_or("").trim();
 
-        match subcmd {
+        match subcmd.as_str() {
             "save" => {
                 if subarg.is_empty() {
                     let _ = reply_tx.send("❌ Usage: `!branch save <name>`".to_string());
@@ -405,6 +405,16 @@ Branches are per-channel and last until restart."#;
             }
         }
     }
+    fn resolve_model_name(&self, model_name: &str) -> String {
+        self.config
+            .providers
+            .values()
+            .flat_map(|provider| provider.models.iter())
+            .find(|model| model.name.eq_ignore_ascii_case(model_name))
+            .map(|model| model.name.clone())
+            .unwrap_or_else(|| model_name.to_lowercase())
+    }
+
     fn handle_keyword_command(
         &self,
         content: &str,
@@ -432,10 +442,12 @@ Branches are per-channel and last until restart."#;
                     let _ = reply_tx.send(lines.join("\n"));
                 } else {
                     let mut state = self.channel_states.get_or_create(channel_id);
-                    match state.switch_model(arg, &self.config) {
+                    let model_name = self.resolve_model_name(arg);
+                    match state.switch_model(&model_name, &self.config) {
                         Ok(()) => {
                             self.channel_states.update(channel_id, state);
-                            let _ = reply_tx.send(format!("🤖 Model switched to: `{}`", arg));
+                            let _ =
+                                reply_tx.send(format!("🤖 Model switched to: `{}`", model_name));
                         }
                         Err(e) => {
                             let _ = reply_tx.send(format!("❌ {}", e));
@@ -518,16 +530,18 @@ Use `/help` for the full slash command list.
                             state.multi_model_secondary.join(", ")
                         }
                     ));
-                } else if arg == "on" {
+                } else if arg.eq_ignore_ascii_case("on") {
                     state.multi_model_enabled = true;
                     let _ = reply_tx.send("🤖 Multi-model mode: ✅ ON".to_string());
-                } else if arg == "off" {
+                } else if arg.eq_ignore_ascii_case("off") {
                     state.multi_model_enabled = false;
                     let _ = reply_tx.send("🤖 Multi-model mode: ❌ OFF".to_string());
                 } else {
                     // Set secondary models
-                    let models: Vec<String> =
-                        arg.split(',').map(|s| s.trim().to_string()).collect();
+                    let models: Vec<String> = arg
+                        .split(',')
+                        .map(|s| self.resolve_model_name(s.trim()))
+                        .collect();
                     state.multi_model_secondary = models.clone();
                     let _ = reply_tx.send(format!(
                         "🤖 Secondary models set to: {}\nUse `!multi on` to enable.",
@@ -1275,7 +1289,8 @@ fn is_keyword_command(content: &str) -> bool {
         || content.starts_with("!help")
         || content.starts_with("!new")
         || content.starts_with("!reset")
-        || content.starts_with("!multi")
+        || content == "!multi"
+        || content.starts_with("!multi ")
         || content.starts_with("!branch")
         || content.starts_with("!custom")
 }
@@ -1298,6 +1313,60 @@ fn get_string_option<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{ModelConfig, ProviderConfig, ProviderKind};
+
+    fn model(name: &str) -> ModelConfig {
+        ModelConfig {
+            name: name.to_string(),
+            context_length: 4096,
+            cost_per_1k_input: 0.0,
+            cost_per_1k_output: 0.0,
+            capabilities: Vec::new(),
+        }
+    }
+
+    fn test_router() -> (tempfile::TempDir, MessageRouter) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            default_model: "Default-Model".to_string(),
+            memory_db_path: temp_dir.path().join("memory.db"),
+            ..Config::default()
+        };
+        config.providers.clear();
+        config.providers.insert(
+            "test".to_string(),
+            ProviderConfig {
+                base_url: "http://127.0.0.1:1/v1".to_string(),
+                api_key: "test".to_string(),
+                models: vec![
+                    model("Default-Model"),
+                    model("Mixed-Case-Model"),
+                    model("plain-model"),
+                ],
+                kind: ProviderKind::OpenAiCompatible,
+                headers: Default::default(),
+                env_file: None,
+            },
+        );
+        config.gateway.discord.multi_model_enabled = false;
+        config.gateway.discord.multi_model_secondary.clear();
+
+        (temp_dir, MessageRouter::new(config).unwrap())
+    }
+
+    async fn send_keyword(router: &mut MessageRouter, content: &str) -> String {
+        let (reply_tx, mut reply_rx) = mpsc::unbounded_channel();
+        router
+            .handle_event(GatewayEvent::UserMessage {
+                channel_id: 42,
+                user_id: 7,
+                username: "user".to_string(),
+                content: content.to_string(),
+                reply_tx,
+            })
+            .await;
+        reply_rx.try_recv().unwrap()
+    }
 
     #[test]
     fn bare_model_keyword_is_routed_as_a_command() {
@@ -1332,5 +1401,59 @@ mod tests {
         let branches = router.branches.list(42);
         assert_eq!(branches.len(), 1);
         assert_eq!(branches[0].name, "ReleaseCandidate");
+    }
+
+    #[test]
+    fn multi_keyword_requires_whole_command() {
+        assert!(is_keyword_command("!multi"));
+        assert!(!is_keyword_command("!multiple"));
+    }
+
+    #[tokio::test]
+    async fn branch_subcommands_ignore_case_and_preserve_branch_names() {
+        let (_temp_dir, mut router) = test_router();
+
+        let save_reply = send_keyword(&mut router, "!BrAnCh SAVE ReleaseCandidate").await;
+        assert!(save_reply.contains("Branch `ReleaseCandidate` saved"));
+        let load_reply = send_keyword(&mut router, "!branch Load ReleaseCandidate").await;
+        assert!(load_reply.contains("Branch `ReleaseCandidate` loaded"));
+    }
+
+    #[tokio::test]
+    async fn model_names_ignore_case_and_resolve_configured_names() {
+        let (_temp_dir, mut router) = test_router();
+
+        let reply = send_keyword(&mut router, "!MODEL mixed-case-model").await;
+        assert_eq!(
+            router.channel_states.get_or_create(42).model,
+            "Mixed-Case-Model"
+        );
+        assert!(reply.contains("Model switched to: `Mixed-Case-Model`"));
+
+        send_keyword(&mut router, "!model PLAIN-MODEL").await;
+        assert_eq!(router.channel_states.get_or_create(42).model, "plain-model");
+    }
+
+    #[tokio::test]
+    async fn multi_subcommands_and_model_names_ignore_case() {
+        let (_temp_dir, mut router) = test_router();
+
+        send_keyword(&mut router, "!multi ON").await;
+        assert!(router.channel_states.get_or_create(42).multi_model_enabled);
+
+        send_keyword(&mut router, "!multi oFf").await;
+        assert!(!router.channel_states.get_or_create(42).multi_model_enabled);
+
+        send_keyword(&mut router, "!MULTI mixed-case-model, PLAIN-MODEL").await;
+        assert_eq!(
+            router
+                .channel_states
+                .get_or_create(42)
+                .multi_model_secondary,
+            vec!["Mixed-Case-Model", "plain-model"]
+        );
+
+        send_keyword(&mut router, "!MuLtI").await;
+        assert!(router.channel_states.get_or_create(42).multi_model_enabled);
     }
 }
