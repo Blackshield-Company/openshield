@@ -159,12 +159,15 @@ impl CodeIndex {
 
     /// Search symbols by name (partial match).
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<IndexedSymbol>> {
-        let escaped = query.replace('%', "\\%").replace('_', "\\_");
+        let escaped = query
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
         let pattern = format!("%{}%", escaped);
         let conn = self.db.lock().expect("CodeIndex db mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT name, kind, file, line, context FROM symbols
-             WHERE name LIKE ?1
+             WHERE name LIKE ?1 ESCAPE '\\'
              ORDER BY name
              LIMIT ?2",
         )?;
@@ -324,6 +327,36 @@ mod tests {
 
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_dir_all(&proj_dir);
+    }
+
+    #[test]
+    fn test_search_treats_like_wildcards_and_escape_as_literals() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.db");
+        let index = CodeIndex::open(db_path.to_str().unwrap(), "").unwrap();
+        {
+            let conn = index.db.lock().unwrap();
+            for name in ["alpha_beta", "alphaXbeta", "100%_done", "alpha\\beta"] {
+                conn.execute(
+                    "INSERT INTO symbols (name, kind, file, line, context) VALUES (?1, 'function', 'main.rs', 1, '')",
+                    [name],
+                )
+                .unwrap();
+            }
+        }
+
+        let names = |query: &str| {
+            index
+                .search(query, 10)
+                .unwrap()
+                .into_iter()
+                .map(|symbol| symbol.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names("alpha_beta"), ["alpha_beta"]);
+        assert_eq!(names("_"), ["100%_done", "alpha_beta"]);
+        assert_eq!(names("%"), ["100%_done"]);
+        assert_eq!(names("\\"), ["alpha\\beta"]);
     }
 
     #[test]
