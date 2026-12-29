@@ -108,7 +108,7 @@ impl MessageRouter {
 
         // Handle command keywords directly
         if is_command_keyword {
-            self.handle_keyword_command(&content_lower, channel_id, &reply_tx);
+            self.handle_keyword_command(&content, channel_id, &reply_tx);
             return Ok(());
         }
 
@@ -419,10 +419,10 @@ Branches are per-channel and last until restart."#;
         reply_tx: &mpsc::UnboundedSender<String>,
     ) {
         let parts: Vec<&str> = content.splitn(2, ' ').collect();
-        let cmd = parts[0];
+        let cmd = parts[0].to_lowercase();
         let arg = parts.get(1).unwrap_or(&"").trim();
 
-        match cmd {
+        match cmd.as_str() {
             "!model" => {
                 if arg.is_empty() {
                     let state = self.channel_states.get_or_create(channel_id);
@@ -1287,4 +1287,32 @@ fn get_string_option<'a>(
             serenity::all::CommandDataOptionValue::String(s) => Some(s.as_str()),
             _ => None,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn keyword_commands_preserve_argument_case() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.memory_db_path = temp_dir.path().join("memory.db");
+        let mut router = MessageRouter::new(config).unwrap();
+        let (reply_tx, _reply_rx) = mpsc::unbounded_channel();
+
+        router
+            .handle_event(GatewayEvent::UserMessage {
+                channel_id: 42,
+                user_id: 7,
+                username: "user".to_string(),
+                content: "!branch save ReleaseCandidate".to_string(),
+                reply_tx,
+            })
+            .await;
+
+        let branches = router.branches.list(42);
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0].name, "ReleaseCandidate");
+    }
 }
