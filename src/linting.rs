@@ -221,14 +221,10 @@ fn parse_short_format(line: &str, tool: &str) -> Option<LintResult> {
     let location = parts[0];
     let message = parts[1];
 
-    let loc_parts: Vec<&str> = location.split(':').collect();
-    if loc_parts.len() < 3 {
-        return None;
-    }
-
-    let file = loc_parts[0].to_string();
-    let line_num = loc_parts[1].parse().unwrap_or(0);
-    let col = loc_parts[2].parse().unwrap_or(0);
+    let mut loc_parts = location.rsplitn(3, ':');
+    let col = loc_parts.next()?.parse().unwrap_or(0);
+    let line_num = loc_parts.next()?.parse().unwrap_or(0);
+    let file = loc_parts.next()?.to_string();
 
     let severity = if message.contains("error") {
         Severity::Error
@@ -282,14 +278,10 @@ fn parse_ruff_output(line: &str) -> Option<LintResult> {
     let location = parts[0];
     let rest = parts[1];
 
-    let loc_parts: Vec<&str> = location.split(':').collect();
-    if loc_parts.len() < 3 {
-        return None;
-    }
-
-    let file = loc_parts[0].to_string();
-    let line_num = loc_parts[1].parse().unwrap_or(0);
-    let col = loc_parts[2].parse().unwrap_or(0);
+    let mut loc_parts = location.rsplitn(3, ':');
+    let col = loc_parts.next()?.parse().unwrap_or(0);
+    let line_num = loc_parts.next()?.parse().unwrap_or(0);
+    let file = loc_parts.next()?.to_string();
 
     let code_msg: Vec<&str> = rest.splitn(2, ' ').collect();
     let code = code_msg.first().map(|s| s.to_string());
@@ -350,6 +342,25 @@ mod tests {
         assert_eq!(result.file, "src/main.rs");
         assert_eq!(result.line, 42);
         assert_eq!(result.severity, Severity::Warning);
+    }
+
+    #[test]
+    fn test_parse_locations_with_windows_drive_prefix() {
+        let clippy = parse_short_format(
+            r"C:\project\src\main.rs:42:5: warning: unused variable",
+            "clippy",
+        )
+        .unwrap();
+        assert_eq!(clippy.file, r"C:\project\src\main.rs");
+        assert_eq!(clippy.line, 42);
+        assert_eq!(clippy.column, 5);
+
+        let ruff = parse_ruff_output(r"C:\project\src\main.py:7:9: E501 Line too long").unwrap();
+        assert_eq!(ruff.file, r"C:\project\src\main.py");
+        assert_eq!(ruff.line, 7);
+        assert_eq!(ruff.column, 9);
+        assert_eq!(ruff.code.as_deref(), Some("E501"));
+        assert_eq!(ruff.message, "Line too long");
     }
 
     #[test]
