@@ -175,7 +175,7 @@ static SYMBOL_PATTERNS: LazyLock<HashMap<&'static str, Vec<(SymbolKind, regex::R
                 compile(SymbolKind::Module, r"^\s*(?:pub\s+)?mod\s+(\w+)"),
                 compile(
                     SymbolKind::Const,
-                    r"^\s*(?:pub\s+)?const\s+\w+:\s+[^=]+=\s+",
+                    r"^\s*(?:pub\s+)?const\s+(\w+)\s*:\s*[^=]+=\s+",
                 ),
                 compile(SymbolKind::Macro, r"^\s*macro_rules!\s+(\w+)"),
                 compile(SymbolKind::Type, r"^\s*(?:pub\s+)?type\s+(\w+)"),
@@ -209,7 +209,7 @@ static SYMBOL_PATTERNS: LazyLock<HashMap<&'static str, Vec<(SymbolKind, regex::R
         m.insert(
             "go",
             vec![
-                compile(SymbolKind::Trait, r"^\s*func\s+(?:\([^)]+\)\s+)?(\w+)"),
+                compile(SymbolKind::Function, r"^\s*func\s+(?:\([^)]+\)\s+)?(\w+)"),
                 compile(SymbolKind::Struct, r"^\s*type\s+(\w+)\s+struct"),
                 compile(SymbolKind::Trait, r"^\s*type\s+(\w+)\s+interface"),
             ],
@@ -501,6 +501,23 @@ version = "0.1.0"
         assert_eq!(detect_language(Path::new("foo.go")), "go");
         assert_eq!(detect_language(Path::new("foo.c")), "c");
         assert_eq!(detect_language(Path::new("foo.cpp")), "cpp");
+    }
+
+    #[test]
+    fn test_extract_symbols_records_const_names_and_go_function_kinds() {
+        let rust = extract_symbols(
+            "pub const MAX_RETRIES: usize = 3;\n",
+            "src/lib.rs",
+            "rust",
+        );
+        assert_eq!(rust.len(), 1);
+        assert_eq!(rust[0].name, "MAX_RETRIES");
+        assert_eq!(rust[0].kind, SymbolKind::Const);
+
+        let go = extract_symbols("func main() {}\n", "main.go", "go");
+        assert_eq!(go.len(), 1);
+        assert_eq!(go[0].name, "main");
+        assert_eq!(go[0].kind, SymbolKind::Function);
     }
 
     #[test]
