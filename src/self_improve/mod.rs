@@ -308,8 +308,7 @@ fn compute_model_trends(memory: &MemoryStore) -> Result<Vec<ModelTrend>> {
             TrendDirection::Stable
         };
 
-        let days = trend_points.len().max(1) as f64;
-        let improvement_rate = (last_rate - first_rate) / days;
+        let improvement_rate = calculate_improvement_rate(&trend_points);
 
         model_trends.push(ModelTrend {
             model,
@@ -320,6 +319,20 @@ fn compute_model_trends(memory: &MemoryStore) -> Result<Vec<ModelTrend>> {
     }
 
     Ok(model_trends)
+}
+
+fn calculate_improvement_rate(trend_points: &[TrendDataPoint]) -> f64 {
+    let (Some(first), Some(last)) = (trend_points.first(), trend_points.last()) else {
+        return 0.0;
+    };
+    let days = match (
+        chrono::NaiveDate::parse_from_str(&first.day, "%Y-%m-%d"),
+        chrono::NaiveDate::parse_from_str(&last.day, "%Y-%m-%d"),
+    ) {
+        (Ok(first_day), Ok(last_day)) => (last_day - first_day).num_days().max(1) as f64,
+        _ => trend_points.len().saturating_sub(1).max(1) as f64,
+    };
+    (last.success_rate - first.success_rate) / days
 }
 
 fn compute_prompt_effectiveness(memory: &MemoryStore) -> Result<Vec<PromptEffectiveness>> {
@@ -1117,6 +1130,32 @@ mod tests {
         assert!(!recs.is_empty());
         assert!(recs[0].contains("model-a"));
         assert!(recs[0].contains("model-b"));
+    }
+
+    #[test]
+    fn test_improvement_rate_uses_elapsed_days() {
+        let points = vec![
+            TrendDataPoint {
+                day: "2024-01-01".to_string(),
+                session_count: 1,
+                total_calls: 10,
+                success_rate: 50.0,
+            },
+            TrendDataPoint {
+                day: "2024-01-02".to_string(),
+                session_count: 1,
+                total_calls: 10,
+                success_rate: 60.0,
+            },
+            TrendDataPoint {
+                day: "2024-01-03".to_string(),
+                session_count: 1,
+                total_calls: 10,
+                success_rate: 90.0,
+            },
+        ];
+
+        assert!((calculate_improvement_rate(&points) - 20.0).abs() < f64::EPSILON);
     }
 
     #[test]
