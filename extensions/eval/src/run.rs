@@ -778,7 +778,7 @@ fn sanitize(value: &str) -> String {
             }
         })
         .collect();
-    if out.is_empty() {
+    if out.is_empty() || out.chars().all(|ch| ch == '.') {
         out = "task".to_string();
     }
     out
@@ -874,6 +874,35 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn dot_only_names_stay_inside_output_directories() {
+        let root = temp_root();
+        for kind in ["work", "runs"] {
+            let case_root = root.join(kind);
+            let base = case_root.join("out").join(kind);
+            std::fs::create_dir_all(&base).unwrap();
+            let sentinel = case_root.join("keep");
+            std::fs::write(&sentinel, "keep").unwrap();
+            let path = base.join(sanitize("..")).join(sanitize(".."));
+            let _ = std::fs::remove_dir_all(path);
+            assert!(
+                sentinel.is_file(),
+                "{kind} path escaped its output directory"
+            );
+        }
+        for value in [".", "..", "...", "....."] {
+            let sanitized = sanitize(value);
+            assert!(
+                sanitized.chars().any(|ch| ch != '.'),
+                "{value:?} sanitized to unsafe component {sanitized:?}"
+            );
+        }
+        for value in ["a.b", ".hidden", "v1.2", "plain-task", "under_score"] {
+            assert_eq!(sanitize(value), value);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn init_repo(path: &Path) {
