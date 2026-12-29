@@ -1268,7 +1268,8 @@ Use `/help` for the full slash command list.
 }
 
 fn is_keyword_command(content: &str) -> bool {
-    content == "!model" || content.starts_with("!model ")
+    content == "!model"
+        || content.starts_with("!model ")
         || content.starts_with("!tools")
         || content.starts_with("!status")
         || content.starts_with("!help")
@@ -1311,8 +1312,10 @@ mod tests {
     #[tokio::test]
     async fn keyword_commands_preserve_argument_case() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let mut config = Config::default();
-        config.memory_db_path = temp_dir.path().join("memory.db");
+        let config = Config {
+            memory_db_path: temp_dir.path().join("memory.db"),
+            ..Config::default()
+        };
         let mut router = MessageRouter::new(config).unwrap();
         let (reply_tx, _reply_rx) = mpsc::unbounded_channel();
 
