@@ -432,4 +432,136 @@ mod tests {
         assert!(csv.contains("src/app.openshield_backup"));
         assert_eq!(csv.lines().count(), 5);
     }
+
+    fn parse_csv(text: &str) -> Vec<Vec<String>> {
+        let mut rows = Vec::new();
+        let mut row = Vec::new();
+        let mut field = String::new();
+        let mut chars = text.chars().peekable();
+        let mut quoted = false;
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' if quoted && chars.peek() == Some(&'"') => {
+                    chars.next();
+                    field.push('"');
+                }
+                '"' => quoted = !quoted,
+                ',' if !quoted => row.push(std::mem::take(&mut field)),
+                '\n' if !quoted => {
+                    row.push(std::mem::take(&mut field));
+                    rows.push(std::mem::take(&mut row));
+                }
+                _ => field.push(ch),
+            }
+        }
+        assert!(!quoted, "unterminated quoted CSV field");
+        if !field.is_empty() || !row.is_empty() {
+            row.push(field);
+            rows.push(row);
+        }
+        rows
+    }
+
+    #[test]
+    fn csv_quotes_multiline_and_delimiter_heavy_fields() {
+        let mut record = rec("task,\"one\"\nnext", "openshield", "fail", 4, true, false);
+        record.started_at = "2020-01-02T03:04:05Z".into();
+        record.source = "source;with;semicolons".into();
+        record.error = Some("said \"no\"\r\nretry, please".into());
+        record.event_type_counts.insert("tool,call".into(), 2);
+        record.event_type_counts.insert("complete".into(), 1);
+        record.changed_files = vec!["a.rs".into(), "b,c.rs".into()];
+
+        let rows = parse_csv(&records_to_csv(&[record]));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].len(), 30);
+        assert_eq!(rows[1].len(), 30);
+        assert_eq!(rows[1][0], "task,\"one\"\nnext");
+        assert_eq!(rows[1][1], "source;with;semicolons");
+        assert_eq!(rows[1][5], "2020-01-02T03:04:05Z");
+        assert_eq!(rows[1][20], "said \"no\"\r\nretry, please");
+        assert_eq!(rows[1][21], "complete=1;tool,call=2");
+        assert_eq!(rows[1][22], "a.rs;b,c.rs");
+    }
+
+    #[test]
+    fn apply_metrics_copies_results_without_erasing_an_existing_error() {
+        let mut metrics = Metrics {
+            input_tokens: 10,
+            output_tokens: 20,
+            reasoning_tokens: 3,
+            cache_read_tokens: 4,
+            cache_write_tokens: 5,
+            cost_usd: Some(0.125),
+            tool_calls: 6,
+            approvals_requested: 2,
+            turns: Some(7),
+            exit_code: Some(1),
+            timed_out: true,
+            error: Some("transcript failed".into()),
+            ..Default::default()
+        };
+        metrics.event_type_counts.insert("error".into(), 1);
+
+        let mut existing = rec("task", "openshield", "fail", 0, false, false);
+        existing.error = Some("setup failed".into());
+        existing.apply_metrics(&metrics);
+        assert_eq!(existing.input_tokens, 10);
+        assert_eq!(existing.output_tokens, 20);
+        assert_eq!(existing.reasoning_tokens, 3);
+        assert_eq!(existing.cache_read_tokens, 4);
+        assert_eq!(existing.cache_write_tokens, 5);
+        assert_eq!(existing.cost_usd, Some(0.125));
+        assert_eq!(existing.tool_calls, 6);
+        assert_eq!(existing.approvals_requested, 2);
+        assert_eq!(existing.turns, Some(7));
+        assert_eq!(existing.exit_code, Some(1));
+        assert!(existing.timed_out);
+        assert_eq!(existing.error.as_deref(), Some("setup failed"));
+        assert_eq!(existing.event_type_counts, metrics.event_type_counts);
+
+        let mut empty = rec("task", "openshield", "fail", 0, false, false);
+        empty.apply_metrics(&metrics);
+        assert_eq!(empty.error.as_deref(), Some("transcript failed"));
+    }
+
+    #[test]
+    fn results_bundle_round_trips_and_loads_missing_or_empty_results() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "openshield-eval-record-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+
+        let missing = root.join("missing.json");
+        assert_eq!(load_results(&missing).unwrap(), Vec::new());
+        let empty = root.join("empty.json");
+        std::fs::write(&empty, " \n\t").unwrap();
+        assert_eq!(load_results(&empty).unwrap(), Vec::new());
+        let malformed = root.join("malformed.json");
+        std::fs::write(&malformed, "not json").unwrap();
+        assert!(load_results(&malformed).is_err());
+
+        let mut record = rec("task", "openshield", "pass", 4, false, false);
+        record.started_at = "2020-01-02T03:04:05Z".into();
+        record.cache_write_tokens = 9;
+        record.turns = Some(2);
+        let bundle = root.join("nested").join("bundle");
+        write_results_bundle(&bundle, std::slice::from_ref(&record)).unwrap();
+        assert_eq!(
+            load_results(&bundle.join("results.json")).unwrap(),
+            vec![record]
+        );
+        assert!(bundle.join("results.csv").is_file());
+        assert!(bundle.join("summary.md").is_file());
+        assert!(!bundle.join("results.json.tmp").exists());
+        assert!(!bundle.join("results.csv.tmp").exists());
+        assert!(!bundle.join("summary.md.tmp").exists());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

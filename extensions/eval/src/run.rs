@@ -1179,4 +1179,74 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn harness_selection_splits_trims_dedups_and_validates() {
+        let selected = normalize_harnesses(&[
+            " openshield, opencode,openshield ".into(),
+            ",opencode,".into(),
+        ])
+        .unwrap();
+        assert_eq!(selected, vec!["openshield", "opencode"]);
+        assert!(
+            normalize_harnesses(&["openshield,unknown".into()])
+                .unwrap_err()
+                .to_string()
+                .contains("unknown harness unknown")
+        );
+        for names in [vec![], vec![", ,".into()], vec![" , ".into()]] {
+            assert_eq!(
+                normalize_harnesses(&names).unwrap_err().to_string(),
+                "no harness selected"
+            );
+        }
+    }
+
+    fn selected_task(id: &str) -> Task {
+        toml::from_str(&format!(
+            "id = \"{id}\"\nsource = \"source\"\norigin = \"origin\"\nrepo = \"repo\"\nbase_commit = \"base\"\nprompt = \"prompt\"\ntest_cmd = \"test\"\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn task_selection_preserves_requested_order_and_rejects_unknown_ids() {
+        let all = vec![selected_task("alpha"), selected_task("beta")];
+        let selected = select_tasks(all.clone(), &[]).unwrap();
+        assert_eq!(
+            selected
+                .iter()
+                .map(|task| task.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha", "beta"]
+        );
+        let selected =
+            select_tasks(all.clone(), &["beta".into(), "alpha".into(), "beta".into()]).unwrap();
+        assert_eq!(
+            selected
+                .iter()
+                .map(|task| task.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["beta", "alpha"]
+        );
+        assert_eq!(
+            select_tasks(all, &["missing".into()])
+                .unwrap_err()
+                .to_string(),
+            "unknown task id missing"
+        );
+    }
+
+    #[test]
+    fn repository_errors_hide_url_credentials() {
+        assert_eq!(
+            redact_repo("https://user:secret@example.test/org/repo.git"),
+            "https://***@example.test/org/repo.git"
+        );
+        assert_eq!(
+            redact_repo("https://example.test/org/repo.git"),
+            "https://example.test/org/repo.git"
+        );
+        assert_eq!(redact_repo("local@repo"), "local@repo");
+    }
 }

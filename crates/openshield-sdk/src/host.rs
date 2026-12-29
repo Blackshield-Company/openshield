@@ -86,4 +86,46 @@ mod tests {
         assert!(host.armory_enabled());
         assert!(host.guard_enabled());
     }
+
+    #[test]
+    fn runtime_switches_map_to_their_own_modules() {
+        let mut host = ModuleHost::new(PathBuf::from("memory.db"), ModulesConfig::default(), None);
+        host.modules.replay.enabled = false;
+        assert!(!host.replay_enabled());
+        assert!(host.eval_enabled() && host.armory_enabled() && host.guard_enabled());
+        host.modules.replay.enabled = true;
+        host.modules.eval.enabled = false;
+        assert!(host.replay_enabled());
+        assert!(!host.eval_enabled());
+        assert!(host.armory_enabled() && host.guard_enabled());
+        host.modules.eval.enabled = true;
+        host.modules.armory.enabled = false;
+        assert!(!host.armory_enabled());
+        assert!(host.replay_enabled() && host.eval_enabled() && host.guard_enabled());
+        host.modules.armory.enabled = true;
+        host.modules.guard.enabled = false;
+        assert!(!host.guard_enabled());
+        assert!(host.replay_enabled() && host.eval_enabled() && host.armory_enabled());
+    }
+
+    #[test]
+    fn model_rates_are_exact_matches_and_can_be_replaced() {
+        let host = ModuleHost::new(
+            PathBuf::from("memory.db"),
+            ModulesConfig::default(),
+            Some(PathBuf::from("config")),
+        )
+        .with_model_cost_rates(vec![
+            ("model-a".into(), 0.1, 0.2),
+            ("model-a".into(), 0.3, 0.4),
+        ]);
+        assert_eq!(host.cost_rates_for("model-a"), Some((0.1, 0.2)));
+        assert_eq!(host.cost_rates_for("Model-A"), None);
+        assert_eq!(host.cost_rates_for("model"), None);
+
+        let host = host.with_model_cost_rates(vec![("model-b".into(), 1.0, 2.0)]);
+        assert_eq!(host.cost_rates_for("model-a"), None);
+        assert_eq!(host.cost_rates_for("model-b"), Some((1.0, 2.0)));
+        assert_eq!(host.config_dir, Some(PathBuf::from("config")));
+    }
 }

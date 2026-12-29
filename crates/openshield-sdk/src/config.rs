@@ -198,4 +198,36 @@ guard = { enabled = true, policy = "/tmp/[modules]/guard.toml" }
         assert!(m.armory.is_enabled());
         assert!(m.guard.is_enabled());
     }
+
+    #[test]
+    fn flat_tables_keep_partial_defaults_and_round_trip() {
+        let raw = r#"
+[replay]
+enabled = false
+
+[armory]
+require_signatures = true
+
+[guard]
+policy = "policies/guard.toml"
+"#;
+        let config = ModulesConfig::from_toml_str(raw).unwrap();
+        assert!(!config.replay.enabled);
+        assert!(config.eval.enabled);
+        assert!(config.armory.enabled);
+        assert!(config.armory.require_signatures);
+        assert!(config.guard.enabled);
+        assert_eq!(config.guard.policy, PathBuf::from("policies/guard.toml"));
+
+        let serialized = toml::to_string(&config).unwrap();
+        let round_trip = ModulesConfig::from_toml_str(&serialized).unwrap();
+        assert_eq!(round_trip, config);
+    }
+
+    #[test]
+    fn malformed_or_wrongly_typed_tables_return_errors() {
+        assert!(ModulesConfig::from_toml_str("[modules.replay\nenabled = false").is_err());
+        assert!(ModulesConfig::from_toml_str("modules = false").is_err());
+        assert!(ModulesConfig::from_toml_str("[modules.replay]\nenabled = \"no\"").is_err());
+    }
 }

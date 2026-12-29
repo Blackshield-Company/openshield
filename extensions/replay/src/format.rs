@@ -147,3 +147,135 @@ fn trunc(s: &str, max: usize) -> String {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{DateTime, Utc};
+
+    fn timestamp() -> DateTime<Utc> {
+        "2020-01-02T03:04:05Z".parse().unwrap()
+    }
+
+    fn pack() -> SharePack {
+        serde_json::from_value(serde_json::json!({
+            "version": "1",
+            "exported_at": "2020-01-02T03:04:05Z",
+            "session_id": "session-1",
+            "model": "model-1"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn list_formats_empty_truncated_and_multiline_rows() {
+        assert_eq!(format_list(&[]), "no sessions found");
+        let items = vec![
+            SessionListItem {
+                id: "abcdefghijklmnopqrstuvwxyz".into(),
+                started_at: "2020-01-02T03:04:05Z".into(),
+                model: "model-name-that-is-long".into(),
+                message_count: 12,
+                title: Some("first line\nsecond line".into()),
+                tokens_used: 3456,
+                estimated_cost_usd: Some(0.0125),
+                cost_is_estimate: true,
+            },
+            SessionListItem {
+                id: "short".into(),
+                started_at: "2020-01-02T03:04:05Z".into(),
+                model: "m".into(),
+                message_count: 0,
+                title: None,
+                tokens_used: 0,
+                estimated_cost_usd: None,
+                cost_is_estimate: false,
+            },
+        ];
+        let output = format_list(&items);
+        let lines: Vec<&str> = output.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[0],
+            "SESSION                  MODEL              MSGS   TOKENS    COST(est)  TITLE"
+        );
+        assert!(lines[1].contains("abcdefghijklmnopqrstuvw…"));
+        assert!(lines[1].contains("model-name-that…"));
+        assert!(lines[1].contains("12"));
+        assert!(lines[1].contains("3456"));
+        assert!(lines[1].contains("$0.0125"));
+        assert!(lines[1].ends_with("first line second line"));
+        assert!(lines[2].starts_with("short"));
+        assert!(lines[2].contains("         -"));
+    }
+
+    #[test]
+    fn timeline_formats_metadata_failures_and_indented_content() {
+        let mut pack = pack();
+        pack.metadata.tokens_used = 99;
+        pack.metadata.estimated_cost_usd = Some(0.125);
+        pack.metadata.cost_is_estimate = true;
+        pack.redaction = Some(crate::redact::RedactionReport {
+            redacted: true,
+            replacements: 2,
+            categories: [("api_key".to_string(), 2)].into_iter().collect(),
+        });
+        pack.timeline = vec![
+            TimelineEvent::Message {
+                timestamp: timestamp(),
+                role: "assistant".into(),
+                content: "hello\nworld".into(),
+                tokens_used: Some(12),
+                estimated_cost_usd: Some(0.001),
+            },
+            TimelineEvent::Message {
+                timestamp: timestamp(),
+                role: "user".into(),
+                content: "next".into(),
+                tokens_used: Some(3),
+                estimated_cost_usd: None,
+            },
+            TimelineEvent::ToolCall {
+                timestamp: timestamp(),
+                id: "tool-1".into(),
+                tool_name: "edit".into(),
+                args: "{\"path\":\"a\"}".into(),
+                result: "first\nsecond".into(),
+                success: false,
+            },
+            TimelineEvent::Approval {
+                timestamp: timestamp(),
+                id: "approval-1".into(),
+                tool: "bash".into(),
+                args: "rm file".into(),
+                risk: "high".into(),
+                reason: "destructive".into(),
+                decision: "denied".into(),
+            },
+            TimelineEvent::Audit {
+                timestamp: timestamp(),
+                tool: "write".into(),
+                approved: false,
+                risk_level: "critical".into(),
+                reason: "blocked".into(),
+            },
+        ];
+
+        let output = format_timeline(&pack);
+        assert!(output.starts_with(
+            "session: session-1  model: model-1  tokens: 99  cost: 0.125000 (estimate)"
+        ));
+        assert!(output.contains("redaction: 2 replacement(s) in {\"api_key\": 2}"));
+        assert!(output.contains(
+            "[2020-01-02T03:04:05+00:00] message assistant  tokens=12 cost≈$0.001000\n    hello\n    world"
+        ));
+        assert!(output.contains("message user  tokens=3\n    next"));
+        assert!(output.contains(
+            "tool edit fail  id=tool-1\n    args: {\"path\":\"a\"}\n    result: first\n    second"
+        ));
+        assert!(output.contains(
+            "approval denied  tool=bash risk=high id=approval-1\n    reason: destructive\n    args: rm file"
+        ));
+        assert!(output.contains("audit denied  tool=write risk=critical\n    reason: blocked"));
+    }
+}

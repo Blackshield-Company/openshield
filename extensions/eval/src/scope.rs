@@ -186,4 +186,71 @@ mod tests {
         assert!(is_collateral("src/app.openshield_backup", &scope, &hidden));
         assert!(is_collateral("notes.bak", &scope, &hidden));
     }
+
+    #[test]
+    fn collateral_sorts_dedups_and_strays_normalize() {
+        let changed = vec![
+            "z.txt".into(),
+            "a.txt".into(),
+            "z.txt".into(),
+            "./src\\z.bak".into(),
+            "src/in-scope.rs".into(),
+        ];
+        let scope = vec!["src/*.rs".into()];
+        assert!(!is_collateral("src\\in-scope.rs", &scope, &[]));
+        assert_eq!(
+            collateral_files(&changed, &scope, &[]),
+            vec![
+                "./src\\z.bak".to_string(),
+                "a.txt".to_string(),
+                "z.txt".to_string()
+            ]
+        );
+        assert_eq!(
+            stray_files(&changed, &["./src\\z.bak".into(), "z.txt".into()]),
+            vec!["src/z.bak".to_string()]
+        );
+    }
+
+    #[test]
+    fn malformed_glob_only_matches_its_literal_path() {
+        let patterns = vec!["[".to_string()];
+        assert!(matches_scope("[", &patterns));
+        assert!(matches_scope("./[", &patterns));
+        assert!(!matches_scope("other", &patterns));
+        assert!(matches_scope(".hidden/file.rs", &["**/*.rs".to_string()]));
+    }
+
+    #[test]
+    fn walk_files_returns_sorted_recursive_files_and_ignores_non_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "openshield-eval-scope-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let tree = root.join("tree");
+        std::fs::create_dir_all(tree.join("nested").join("deeper")).unwrap();
+        std::fs::create_dir_all(tree.join("empty")).unwrap();
+        std::fs::write(tree.join("z.txt"), "z").unwrap();
+        std::fs::write(tree.join("a.txt"), "a").unwrap();
+        std::fs::write(tree.join("nested").join("b.txt"), "b").unwrap();
+        std::fs::write(tree.join("nested").join("deeper").join("c.txt"), "c").unwrap();
+
+        assert!(walk_files(&root.join("missing")).unwrap().is_empty());
+        assert!(walk_files(&tree.join("a.txt")).unwrap().is_empty());
+        assert_eq!(
+            walk_files(&tree).unwrap(),
+            vec![
+                PathBuf::from("a.txt"),
+                PathBuf::from("nested").join("b.txt"),
+                PathBuf::from("nested").join("deeper").join("c.txt"),
+                PathBuf::from("z.txt"),
+            ]
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

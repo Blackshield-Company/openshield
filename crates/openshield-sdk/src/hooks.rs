@@ -105,4 +105,72 @@ mod tests {
         assert!(!HookResult::Skip.is_deny());
         assert!(!HookResult::Skip.is_ask());
     }
+
+    #[test]
+    fn every_hook_result_has_a_stable_tagged_json_shape() {
+        let cases = [
+            (
+                HookResult::Skip,
+                serde_json::json!({"result": "skip"}),
+                false,
+                false,
+            ),
+            (
+                HookResult::Allow,
+                serde_json::json!({"result": "allow"}),
+                false,
+                false,
+            ),
+            (
+                HookResult::Deny {
+                    reason: "policy".into(),
+                },
+                serde_json::json!({"result": "deny", "reason": "policy"}),
+                true,
+                false,
+            ),
+            (
+                HookResult::Ask {
+                    reason: "review".into(),
+                    risk: "high".into(),
+                },
+                serde_json::json!({"result": "ask", "reason": "review", "risk": "high"}),
+                false,
+                true,
+            ),
+        ];
+        for (result, expected, is_deny, is_ask) in cases {
+            let value = serde_json::to_value(&result).unwrap();
+            assert_eq!(value, expected);
+            assert_eq!(serde_json::from_value::<HookResult>(value).unwrap(), result);
+            assert_eq!(result.is_deny(), is_deny);
+            assert_eq!(result.is_ask(), is_ask);
+        }
+    }
+
+    #[test]
+    fn tool_payloads_omit_absent_sessions_and_round_trip_present_ones() {
+        let pre = PreToolUse {
+            tool_name: "edit".into(),
+            args: "{}".into(),
+            session_id: None,
+        };
+        let value = serde_json::to_value(&pre).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"tool_name": "edit", "args": "{}"})
+        );
+        assert_eq!(serde_json::from_value::<PreToolUse>(value).unwrap(), pre);
+
+        let post = PostToolUse {
+            tool_name: "edit".into(),
+            args: "{}".into(),
+            result: "ok".into(),
+            success: true,
+            session_id: Some(String::new()),
+        };
+        let value = serde_json::to_value(&post).unwrap();
+        assert_eq!(value["session_id"], "");
+        assert_eq!(serde_json::from_value::<PostToolUse>(value).unwrap(), post);
+    }
 }

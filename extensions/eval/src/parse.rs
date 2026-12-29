@@ -434,4 +434,94 @@ not json
             Some(&1)
         );
     }
+
+    #[test]
+    fn openshield_nested_usage_uses_maximums_and_saturates_cached_input() {
+        let text = r#"[
+{"type":"summary","total_turns":3,"input_tokens":5,"output_tokens":2,"cache_read_tokens":20,"usage":{"input":11,"output":7,"cache_read":20,"cost":0.25}},
+{"type":"error","message":"first"},
+{"type":"error","message":"final"}
+]"#;
+        let metrics = parse_openshield_str(text);
+        assert_eq!(metrics.input_tokens, 0);
+        assert_eq!(metrics.output_tokens, 7);
+        assert_eq!(metrics.cache_read_tokens, 20);
+        assert_eq!(metrics.cost_usd, Some(0.25));
+        assert_eq!(metrics.turns, Some(3));
+        assert_eq!(metrics.error.as_deref(), Some("final"));
+    }
+
+    #[test]
+    fn recovers_concatenated_events_from_noisy_transcript() {
+        let text = concat!(
+            "launcher output {\"type\":\"tool_call\"}\n",
+            "more output {\"type\":\"complete\",\"total_turns\":2,",
+            "\"usage\":{\"output_tokens\":6}} trailing output"
+        );
+        let metrics = parse_openshield_str(text);
+        assert_eq!(metrics.tool_calls, 1);
+        assert_eq!(metrics.turns, Some(2));
+        assert_eq!(metrics.output_tokens, 6);
+        assert_eq!(metrics.event_type_counts.get("tool_call"), Some(&1));
+        assert_eq!(metrics.event_type_counts.get("complete"), Some(&1));
+    }
+
+    #[test]
+    fn opencode_reads_data_parts_aliases_and_bare_tool_events() {
+        let text = r#"[
+{"type":"message.part.updated","data":{"part":{"type":"step_finish","tokens":{"prompt_tokens":8,"completion_tokens":3,"reasoning_tokens":2,"cache.read":1,"cache_write":4},"cost":0.5}}},
+{"type":"tool_use"},
+{"type":"approval.requested","data":{"part":{"type":"tool"}}}
+]"#;
+        let metrics = parse_opencode_str(text);
+        assert_eq!(metrics.tool_calls, 2);
+        assert_eq!(metrics.approvals_requested, 1);
+        assert_eq!(metrics.turns, Some(1));
+        assert_eq!(metrics.input_tokens, 8);
+        assert_eq!(metrics.output_tokens, 3);
+        assert_eq!(metrics.reasoning_tokens, 2);
+        assert_eq!(metrics.cache_read_tokens, 1);
+        assert_eq!(metrics.cache_write_tokens, 4);
+        assert_eq!(metrics.cost_usd, Some(0.5));
+    }
+
+    #[test]
+    fn transcript_files_are_read_lossily_and_missing_files_are_empty() {
+        let root = std::env::temp_dir().join(format!(
+            "openshield-eval-parse-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let missing = root.join("missing.jsonl");
+        assert_eq!(parse_openshield_transcript(&missing), Metrics::default());
+        assert_eq!(parse_opencode_transcript(&missing), Metrics::default());
+
+        let openshield = root.join("openshield.jsonl");
+        std::fs::write(
+            &openshield,
+            b"\xff{\"type\":\"complete\",\"total_turns\":1,\"output_tokens\":4}\n",
+        )
+        .unwrap();
+        let metrics = parse_openshield_transcript(&openshield);
+        assert_eq!(metrics.turns, Some(1));
+        assert_eq!(metrics.output_tokens, 4);
+
+        let opencode = root.join("opencode.jsonl");
+        std::fs::write(
+            &opencode,
+            b"\xff{\"type\":\"step_finish\",\"tokens\":{\"input\":7,\"output\":2}}\n",
+        )
+        .unwrap();
+        let metrics = parse_opencode_transcript(&opencode);
+        assert_eq!(metrics.turns, Some(1));
+        assert_eq!(metrics.input_tokens, 7);
+        assert_eq!(metrics.output_tokens, 2);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

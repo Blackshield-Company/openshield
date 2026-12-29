@@ -768,6 +768,25 @@ mod integrity_tests {
         .unwrap()
     }
 
+    fn temp_dir() -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..100 {
+            let path = std::env::temp_dir().join(format!(
+                "openshield-replay-store-{}-{}",
+                std::process::id(),
+                NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return path,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => panic!("failed to create test directory: {err}"),
+            }
+        }
+        panic!("could not allocate a unique test directory");
+    }
+
     #[test]
     fn corrupt_database_errors_instead_of_looking_empty() {
         let path = std::env::temp_dir().join(format!(
@@ -855,5 +874,177 @@ mod integrity_tests {
         object.insert(secret.to_string(), serde_json::Value::Null);
         let key = pack_with_branch(serde_json::Value::Object(object));
         assert!(leftover_secrets(&key).unwrap() > 0);
+    }
+
+    #[test]
+    fn rebuilt_timeline_orders_events_and_replaces_prior_output() {
+        let timestamp = parse_dt("2020-01-02T03:04:05Z").unwrap();
+        let mut pack = pack_with_branch(serde_json::Value::Null);
+        pack.messages = vec![PackMessage {
+            role: "assistant".into(),
+            content: "answer".into(),
+            images: None,
+            reasoning: None,
+            timestamp,
+            tokens_used: Some(2000),
+        }];
+        pack.tool_calls = vec![PackToolCall {
+            id: "tool".into(),
+            session_id: "s1".into(),
+            tool_name: "edit".into(),
+            args: "{}".into(),
+            result: "ok".into(),
+            success: true,
+            created_at: timestamp,
+        }];
+        pack.approvals = vec![PackApproval {
+            id: "approval".into(),
+            session_id: "s1".into(),
+            tool: "edit".into(),
+            args: "{}".into(),
+            risk: "low".into(),
+            reason: "review".into(),
+            decision: "approved".into(),
+            created_at: parse_dt("2019-01-01T00:00:00Z").unwrap(),
+            resolved_at: timestamp,
+        }];
+        pack.audit = vec![PackAudit {
+            id: 1,
+            session_id: Some("s1".into()),
+            timestamp,
+            action: "tool_execution".into(),
+            tool: "edit".into(),
+            args: "{}".into(),
+            approved: true,
+            risk_level: "low".into(),
+            reason: "approved".into(),
+        }];
+
+        pack.rebuild_timeline(Some((0.001, 0.003)));
+        assert_eq!(
+            pack.timeline
+                .iter()
+                .map(TimelineEvent::order_key)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+        assert!(matches!(
+            pack.timeline[0],
+            TimelineEvent::Message {
+                estimated_cost_usd: Some(cost),
+                ..
+            } if (cost - 0.004).abs() < 1e-12
+        ));
+
+        pack.rebuild_timeline(None);
+        assert_eq!(pack.timeline.len(), 4);
+        assert!(matches!(
+            pack.timeline[0],
+            TimelineEvent::Message {
+                estimated_cost_usd: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn legacy_schema_lists_sessions_without_token_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                started_at TEXT NOT NULL,
+                model TEXT NOT NULL
+            );
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO sessions VALUES
+                ('old', '2020-01-01T00:00:00Z', 'm1'),
+                ('new', '2021-01-01T00:00:00Z', 'm2');
+            INSERT INTO messages VALUES
+                ('m1', 'old', 'assistant', 'answer', '2020-01-01T00:00:01Z'),
+                ('m2', 'old', 'user', 'later question', '2020-01-01T00:00:03Z'),
+                ('m3', 'old', 'user', 'first question', '2020-01-01T00:00:02Z');",
+        )
+        .unwrap();
+
+        let items = list_sessions(&conn, &host(), 10).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "new");
+        assert_eq!(items[0].message_count, 0);
+        assert_eq!(items[0].title, None);
+        assert_eq!(items[1].id, "old");
+        assert_eq!(items[1].message_count, 3);
+        assert_eq!(items[1].title.as_deref(), Some("first question"));
+        assert_eq!(items[1].tokens_used, 0);
+        assert_eq!(items[1].estimated_cost_usd, None);
+        assert!(!items[1].cost_is_estimate);
+
+        let limited = list_sessions(&conn, &host(), 1).unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].id, "new");
+    }
+
+    #[test]
+    fn pack_files_rebuild_missing_data_and_preserve_explicit_values() {
+        let root = temp_dir();
+        let host = ModuleHost::new(PathBuf::new(), Default::default(), None)
+            .with_model_cost_rates(vec![("k3".into(), 0.001, 0.003)]);
+        let mut pack = pack_with_branch(serde_json::Value::Null);
+        pack.model = "k3".into();
+        pack.metadata.tokens_used = 2000;
+        pack.messages = vec![PackMessage {
+            role: "user".into(),
+            content: "question".into(),
+            images: None,
+            reasoning: None,
+            timestamp: parse_dt("2020-01-02T03:04:05Z").unwrap(),
+            tokens_used: Some(1000),
+        }];
+
+        let path = root.join("nested").join("pack.json");
+        write_pack(&path, &pack).unwrap();
+        let mut loaded = load_pack_file(&path, &host).unwrap();
+        assert_eq!(loaded.timeline.len(), 1);
+        assert!((loaded.metadata.estimated_cost_usd.unwrap() - 0.004).abs() < 1e-12);
+        assert!(loaded.metadata.cost_is_estimate);
+        assert!(matches!(
+            loaded.timeline[0],
+            TimelineEvent::Message {
+                estimated_cost_usd: Some(cost),
+                ..
+            } if (cost - 0.002).abs() < 1e-12
+        ));
+
+        loaded.metadata.estimated_cost_usd = Some(0.9);
+        loaded.metadata.cost_is_estimate = false;
+        loaded.timeline = vec![TimelineEvent::Audit {
+            timestamp: parse_dt("2020-01-02T03:04:06Z").unwrap(),
+            tool: "read".into(),
+            approved: true,
+            risk_level: "low".into(),
+            reason: "existing timeline".into(),
+        }];
+        let explicit_path = root.join("explicit.json");
+        write_pack(&explicit_path, &loaded).unwrap();
+        let explicit = load_pack_file(&explicit_path, &host).unwrap();
+        assert_eq!(explicit.metadata.estimated_cost_usd, Some(0.9));
+        assert!(!explicit.metadata.cost_is_estimate);
+        assert_eq!(explicit.timeline, loaded.timeline);
+
+        let malformed = root.join("malformed.json");
+        std::fs::write(&malformed, "{").unwrap();
+        assert!(
+            load_pack_file(&malformed, &host)
+                .unwrap_err()
+                .to_string()
+                .contains("failed to parse session export")
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
