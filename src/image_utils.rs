@@ -9,7 +9,12 @@ use std::path::Path;
 
 /// Detect MIME type from file extension.
 fn detect_mime_type(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()) {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
         Some("png") => "image/png",
         Some("jpg") | Some("jpeg") => "image/jpeg",
         Some("gif") => "image/gif",
@@ -63,6 +68,16 @@ pub fn encode_image_bytes_to_data_url(bytes: &[u8], mime_type: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_detect_mime_type_case_insensitive() {
+        assert_eq!(detect_mime_type(Path::new("test.JPG")), "image/jpeg");
+        assert_eq!(detect_mime_type(Path::new("test.Jpeg")), "image/jpeg");
+        assert_eq!(detect_mime_type(Path::new("test.GIF")), "image/gif");
+        assert_eq!(detect_mime_type(Path::new("test.WebP")), "image/webp");
+        assert_eq!(detect_mime_type(Path::new("test.BMP")), "image/bmp");
+        assert_eq!(detect_mime_type(Path::new("test.SVG")), "image/svg+xml");
+    }
 
     #[test]
     fn test_detect_mime_type() {
