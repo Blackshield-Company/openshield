@@ -193,7 +193,7 @@ fn changes(before: &Snapshot, after: &Snapshot) -> Vec<PathBuf> {
     changed
 }
 
-/// A short list of what changed.
+/// A short list of what changed, with forward slashes on every system.
 fn describe(changed: &[PathBuf], root: &Path) -> String {
     const SHOWN: usize = 5;
     let mut names: Vec<String> = changed
@@ -204,6 +204,7 @@ fn describe(changed: &[PathBuf], root: &Path) -> String {
                 .unwrap_or(path)
                 .display()
                 .to_string()
+                .replace(std::path::MAIN_SEPARATOR, "/")
         })
         .collect();
     if changed.len() > SHOWN {

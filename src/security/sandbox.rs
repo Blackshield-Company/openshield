@@ -805,6 +805,48 @@ mod tests {
     }
 
     #[test]
+    fn only_the_null_device_itself_is_let_through_in_strict() {
+        let mut sandbox = Sandbox::new(Some(process_dir())).unwrap();
+        sandbox.set_external_mode(ExternalMode::Deny);
+        for call in [
+            "echo x > /dev/null",
+            "echo x 2>/dev/null",
+            "cat /dev/null",
+            "cat < '/dev/null'",
+        ] {
+            assert_eq!(
+                sandbox.evaluate("terminal", call),
+                SandboxVerdict::Allow,
+                "{call}"
+            );
+        }
+        let refused = |tool: &str, call: &str| {
+            assert!(
+                matches!(sandbox.evaluate(tool, call), SandboxVerdict::Deny { .. }),
+                "{tool} {call}"
+            );
+        };
+        for call in [
+            "cat /dev/null/../x",
+            "echo x > /dev/null/../x",
+            "echo x > /dev/null/../../x",
+            "cat /dev/null/x",
+            "cat /dev/nullx",
+            "cat /dev/../x",
+            "cat /dev/null /opt/x",
+            "cd /dev/null && cat ../x",
+            "echo x > /opt/x",
+        ] {
+            refused("terminal", call);
+        }
+        // Native file tools have no null device there: it is a plain path.
+        if cfg!(windows) {
+            refused("fs", "write /dev/null x");
+            refused("terminal", "cat /dev/null/*");
+        }
+    }
+
+    #[test]
     fn test_deny_mode_message_says_where_to_write() {
         let tmp = std::env::temp_dir();
         let mut sandbox = Sandbox::new(Some(tmp.clone())).unwrap();

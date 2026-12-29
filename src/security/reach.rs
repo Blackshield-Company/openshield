@@ -709,7 +709,10 @@ impl Shell<'_> {
         for path in candidates(&word.text) {
             if word.glob && path.contains(['*', '?', '[']) {
                 self.wildcard(&path);
-            } else {
+            } else if path != "/dev/null" {
+                // The shell's null device, on Windows too, where joining it
+                // to a directory would make it a file on that drive. Only
+                // this exact spelling: the file tools have no such device.
                 self.touch(&path);
             }
         }
