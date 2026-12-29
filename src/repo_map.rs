@@ -325,16 +325,21 @@ pub fn build_repo_map(root: &str) -> Result<RepoMap> {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        fingerprint = fingerprint
-            .wrapping_mul(0x100_0000_01b3)
-            .wrapping_add(file_len ^ mtime_secs);
-        scanned += 1;
-
         let rel_path = path
             .strip_prefix(root)
             .unwrap_or(path)
             .to_string_lossy()
             .to_string();
+        for byte in rel_path.as_bytes() {
+            fingerprint = fingerprint
+                .wrapping_mul(0x100_0000_01b3)
+                .wrapping_add(u64::from(*byte));
+        }
+        fingerprint = fingerprint
+            .wrapping_mul(0x100_0000_01b3)
+            .wrapping_add(file_len ^ mtime_secs);
+        scanned += 1;
+
         let language = detect_language(path).to_string();
 
         // Only read file contents for languages we actually extract symbols
@@ -575,6 +580,24 @@ version = "0.1.0"
         assert_ne!(first, third, "modified tree must change fingerprint");
 
         cleanup(&dir);
+    }
+
+    #[test]
+    fn test_fingerprint_tracks_file_renames() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let old_path = project.join("old.rs");
+        fs::write(&old_path, "fn renamed() {}\n").unwrap();
+        let root = project.to_string_lossy().into_owned();
+        let first = build_repo_map(&root).unwrap();
+
+        fs::rename(&old_path, project.join("new.rs")).unwrap();
+        let second = build_repo_map(&root).unwrap();
+
+        assert_ne!(first.fingerprint, second.fingerprint);
+        assert!(second.files.iter().any(|file| file.path == "new.rs"));
+        assert!(!second.files.iter().any(|file| file.path == "old.rs"));
     }
 
     #[test]
