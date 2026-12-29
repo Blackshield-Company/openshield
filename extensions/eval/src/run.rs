@@ -922,25 +922,45 @@ mod tests {
         let repo = root.join("repo");
         init_repo(&repo);
         let base = rev(&repo);
-        std::fs::write(repo.join("line\nbreak.txt"), "newline-content\n").unwrap();
-        std::fs::write(repo.join(":(glob)ordinary.txt"), "literal-content\n").unwrap();
-        std::fs::write(repo.join("ordinary.txt"), "ordinary-content\n").unwrap();
+        #[cfg(unix)]
+        let cases = [
+            (":(glob)ordinary.txt", "literal-content"),
+            ("line\nbreak.txt", "newline-content"),
+            ("ordinary.txt", "ordinary-content"),
+        ];
+        #[cfg(windows)]
+        let cases = [
+            ("[glob]ordinary.txt", "literal-content"),
+            ("line break.txt", "space-content"),
+            ("ordinary.txt", "ordinary-content"),
+            ("unicodé.txt", "unicode-content"),
+        ];
+        for (path, contents) in cases {
+            std::fs::write(repo.join(path), format!("{contents}\n")).unwrap();
+        }
 
         let dest = root.join("agent.diff");
         let capture = capture_diff(&repo, &base, &dest).unwrap();
-        let expected = vec![
-            ":(glob)ordinary.txt".to_string(),
-            "line\nbreak.txt".to_string(),
-            "ordinary.txt".to_string(),
-        ];
+        let expected = cases
+            .iter()
+            .map(|(path, _)| path.to_string())
+            .collect::<Vec<_>>();
         assert_eq!(capture.files, expected);
         assert_eq!(capture.untracked, expected);
         let diff = std::fs::read_to_string(dest).unwrap();
-        assert!(diff.contains("+literal-content"));
-        assert!(diff.contains("+newline-content"));
-        assert!(diff.contains("+ordinary-content"));
-        assert_eq!((capture.added, capture.removed), (3, 0));
+        for (_, contents) in cases {
+            assert!(diff.contains(&format!("+{contents}")));
+        }
+        assert_eq!((capture.added, capture.removed), (cases.len() as u64, 0));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn git_path_parser_preserves_newlines() {
+        assert_eq!(
+            parse_git_paths(b"line\nbreak.txt\0").unwrap(),
+            vec!["line\nbreak.txt".to_string()]
+        );
     }
 
     #[test]
