@@ -97,14 +97,7 @@ impl MessageRouter {
             || content_lower.starts_with("remember when we ")
             || content_lower.starts_with("do you recall ");
 
-        let is_command_keyword = content_lower.starts_with("!model ")
-            || content_lower.starts_with("!tools")
-            || content_lower.starts_with("!status")
-            || content_lower.starts_with("!help")
-            || content_lower.starts_with("!new")
-            || content_lower.starts_with("!reset")
-            || content_lower.starts_with("!branch")
-            || content_lower.starts_with("!custom");
+        let is_command_keyword = is_keyword_command(&content_lower);
 
         // Handle command keywords directly
         if is_command_keyword {
@@ -1274,6 +1267,18 @@ Use `/help` for the full slash command list.
     }
 }
 
+fn is_keyword_command(content: &str) -> bool {
+    content.starts_with("!model ")
+        || content.starts_with("!tools")
+        || content.starts_with("!status")
+        || content.starts_with("!help")
+        || content.starts_with("!new")
+        || content.starts_with("!reset")
+        || content.starts_with("!multi")
+        || content.starts_with("!branch")
+        || content.starts_with("!custom")
+}
+
 /// Helper: extract a string option from slash command options.
 #[cfg(feature = "discord")]
 fn get_string_option<'a>(
@@ -1292,6 +1297,11 @@ fn get_string_option<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multi_model_keyword_is_routed_as_a_command() {
+        assert!(is_keyword_command("!multi on"));
+    }
 
     #[tokio::test]
     async fn keyword_commands_preserve_argument_case() {
