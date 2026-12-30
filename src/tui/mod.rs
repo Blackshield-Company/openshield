@@ -1792,12 +1792,31 @@ impl App {
         self.is_streaming || self.stream_rx.is_some()
     }
 
+    /// Put what there is of an answer that will not be finished into the feed,
+    /// where the user has already read it.
+    pub(crate) fn keep_partial_answer(&mut self) {
+        let text = std::mem::take(&mut self.streaming_content);
+        let text = components::chat::live_answer(&text);
+        // The stream's own note on how it ended is told by the error.
+        let text = match text.rsplit_once('\n').unwrap_or(("", &text)) {
+            (before, last)
+                if last.starts_with("[Stream interrupted:") || last.starts_with("[API error:") =>
+            {
+                before
+            }
+            _ => &text,
+        };
+        if !text.trim().is_empty() {
+            self.add_assistant_message(text.to_string(), None, None);
+        }
+    }
+
     /// End the running turn: a held call is refused, the command it runs is
     /// killed, and no further model request or tool call is made.
     fn stop_turn(&mut self) {
         self.is_streaming = false;
         self.stream_start_time = None;
-        self.streaming_content.clear();
+        self.keep_partial_answer();
         self.reasoning_content.clear();
         self.is_reasoning = false;
         self.approvals.clear();
@@ -2891,9 +2910,11 @@ async fn handle_input(app: &mut App, key: KeyEvent) -> Result<bool> {
         KeyCode::Esc => {
             if app.show_comparison {
                 app.show_comparison = false;
-            } else {
+            } else if app.approvals.current().is_none() {
                 return Ok(true);
             }
+            // A call that waits in a window too small to show it: Esc says no
+            // to a call elsewhere, so it must not quit here.
         }
         _ => {}
     }
@@ -5297,12 +5318,15 @@ async fn stream_model_response_task(
                 .run_until(async {
                     let forwarder = tokio::task::spawn_local(async move {
                         let mut final_content = String::new();
+                        // What the model said since its last tool call.
+                        let mut round = String::new();
                         let mut final_metrics: Option<crate::providers::StreamMetrics> = None;
                         while let Some(event) = h_rx.recv().await {
                             match event {
                                 crate::harness::HarnessEvent::Start => {}
                                 crate::harness::HarnessEvent::Chunk(c) => {
                                     final_content.push_str(&c);
+                                    round.push_str(&c);
                                     let _ = tx2.send(StreamEvent::Chunk(c));
                                 }
                                 crate::harness::HarnessEvent::ReasoningChunk(c) => {
@@ -5316,6 +5340,12 @@ async fn stream_model_response_task(
                                     success,
                                     ..
                                 } => {
+                                    // Text of a later round that ended in this
+                                    // call; the answer below replaces it too.
+                                    let said = std::mem::take(&mut round);
+                                    if !said.trim().is_empty() {
+                                        let _ = tx2.send(StreamEvent::InterimAssistant(said));
+                                    }
                                     let _ = tx2.send(StreamEvent::ToolResult {
                                         name,
                                         args,
@@ -5336,6 +5366,7 @@ async fn stream_model_response_task(
                                         let _ = tx2
                                             .send(StreamEvent::InterimAssistant(content.clone()));
                                     }
+                                    round.clear();
                                     final_content = content;
                                     final_metrics = Some(metrics);
                                 }
@@ -7148,6 +7179,26 @@ mod app_tests {
     }
 
     #[tokio::test]
+    async fn esc_does_not_quit_while_a_call_waits_unseen() {
+        let mut app = test_app();
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let (reply, _answer) = tokio::sync::oneshot::channel();
+        let request = crate::harness::ApprovalRequest {
+            tool_name: "terminal".to_string(),
+            args: "sudo true".to_string(),
+            risk: crate::security::RiskLevel::High,
+            reason: "risk".to_string(),
+        };
+        app.approvals.ask(approval::Question { request, reply });
+        assert!(app.approvals.draw(2, 1, Instant::now()).is_none());
+        assert!(!app.approvals.press(&esc, Instant::now()));
+        assert!(!handle_input(&mut app, esc).await.expect("esc"));
+        assert!(app.approvals.current().is_some());
+        app.approvals.clear();
+        assert!(handle_input(&mut app, esc).await.expect("esc"));
+    }
+
+    #[tokio::test]
     async fn commands_do_what_they_say() {
         let mut app = test_app();
         command(&mut app, "/effort low").await;
@@ -7229,6 +7280,117 @@ mod app_tests {
         for hidden in ["TOOL:", "hidden", "open"] {
             assert!(!all.contains(hidden), "{hidden}: {all}");
         }
+    }
+
+    #[test]
+    fn a_reply_that_breaks_off_keeps_the_part_that_was_shown() {
+        let mut app = test_app();
+        let chunk = |app: &mut App, text: &str| {
+            apply_stream_event(app, StreamEvent::Chunk(text.to_string()));
+        };
+        let error = |app: &mut App| {
+            apply_stream_event(app, StreamEvent::Error("cut off".to_string()));
+        };
+        apply_stream_event(&mut app, StreamEvent::Start);
+        chunk(&mut app, "Half an\nanswer");
+        chunk(&mut app, "\n[Stream interrupted: reset]");
+        error(&mut app);
+        let last_two = |app: &App| -> Vec<String> {
+            let from = app.messages.len() - 2;
+            app.messages[from..]
+                .iter()
+                .map(|m| m.content.clone())
+                .collect()
+        };
+        assert_eq!(last_two(&app), ["Half an\nanswer", "cut off"]);
+
+        apply_stream_event(&mut app, StreamEvent::Start);
+        chunk(&mut app, "Up to here");
+        app.stop_turn();
+        assert_eq!(last_two(&app), ["cut off", "Up to here"]);
+
+        // Neither the bare note nor a finished answer comes once more.
+        apply_stream_event(&mut app, StreamEvent::Start);
+        chunk(&mut app, "[API error: overloaded]");
+        error(&mut app);
+        assert_eq!(last_two(&app), ["Up to here", "cut off"]);
+        chunk(&mut app, "Whole");
+        apply_stream_event(
+            &mut app,
+            StreamEvent::ResponseComplete {
+                content: "Whole".to_string(),
+                metrics: metrics(),
+            },
+        );
+        app.stop_turn();
+        assert_eq!(last_two(&app), ["cut off", "Whole"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_the_model_says_between_tool_calls_stays_in_the_feed() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/v1", listener.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            let mut rounds = ["first look", "second look", "the end"].iter();
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                let mut seen = Vec::new();
+                let mut buffer = [0u8; 65536];
+                while let Ok(n) = stream.read(&mut buffer)
+                    && n > 0
+                {
+                    seen.extend_from_slice(&buffer[..n]);
+                }
+                if !seen.starts_with(b"POST") {
+                    continue;
+                }
+                let text = rounds.next().copied().unwrap_or("too many");
+                let mut delta = serde_json::json!({ "content": text });
+                if text.ends_with("look") {
+                    delta["tool_calls"] = serde_json::json!([{"index": 0, "id": text,
+                        "function": {"name": "fs", "arguments":
+                            "{\"operation\":\"list\",\"path\":\".\"}"}}]);
+                }
+                let event = serde_json::json!({"choices": [{"index": 0, "delta": delta}]});
+                let body = format!("data: {event}\n\ndata: [DONE]\n\n");
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let mut app = test_app();
+        app.evolution = None;
+        for provider in app.config.providers.values_mut() {
+            provider.base_url = url.clone();
+            provider.api_key = "k".to_string();
+            provider.env_file = None;
+        }
+        app.config.auto_route = false;
+        process_user_input(&mut app, "look twice".to_string())
+            .await
+            .expect("turn started");
+        let mut events = app.stream_rx.take().expect("events");
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_secs(30), events.recv()).await
+        {
+            let done = matches!(event, StreamEvent::Done);
+            apply_stream_event(&mut app, event);
+            if done {
+                break;
+            }
+        }
+        let said: Vec<&str> = app
+            .messages
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(said, ["first look", "second look", "the end"]);
     }
 
     #[test]

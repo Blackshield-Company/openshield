@@ -118,6 +118,7 @@ pub(crate) fn apply_stream_event(app: &mut App, event: StreamEvent) {
         }
         StreamEvent::ResponseComplete { content, metrics } => {
             app.is_streaming = false;
+            app.streaming_content.clear();
             app.stream_start_time = None;
             app.session_perf.record_response(&metrics);
             let _ = app.memory.save_performance_metric(
@@ -488,6 +489,7 @@ pub(crate) fn apply_stream_event(app: &mut App, event: StreamEvent) {
             app.is_reasoning = false;
             app.reasoning_content.clear();
             app.stream_start_time = None;
+            app.keep_partial_answer();
             app.add_system_message(msg);
         }
         StreamEvent::SystemMessage(msg) => {

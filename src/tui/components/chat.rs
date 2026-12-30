@@ -275,7 +275,7 @@ fn format_message(msg: &ChatMessage, width: usize, is_selected: bool) -> Vec<Str
 /// The answer so far without think blocks and `TOOL:` lines. Works on the
 /// whole text: a chunk alone does not show where a line or a block ends, and
 /// cleaning each one lost the spaces and line breaks between them.
-fn live_answer(text: &str) -> String {
+pub(crate) fn live_answer(text: &str) -> String {
     let mut shown = strip_think_tags(text);
     if let Some(open) = shown.find("<think>") {
         shown.truncate(open);
