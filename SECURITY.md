@@ -28,7 +28,8 @@ you prefer otherwise.
 OpenShield runs model-chosen tools (shell, filesystem, git) on your machine.
 Issues of particular interest:
 
-- bypasses of the tool approval gate, sudo/sensitive-path checks or the working-directory sandbox,
+- bypasses of the tool approval gate, sudo/sensitive-path checks or the working-directory sandbox
+  (`/sandbox`, off by default; it checks calls and is not operating-system isolation),
 - secrets or PII leaking into model requests, logs or the memory database,
 - prompt-injection paths that lead to unapproved tool execution,
 - integrity problems in `install.sh` or release artifacts.

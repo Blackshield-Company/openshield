@@ -1,7 +1,7 @@
 # OpenShield channels (Telegram and Discord)
 
 Channels let you talk to the harness from Telegram or Discord the same way
-Pocket talks to it: one session, the same approval gate, the same pairing
+Pocket does: one session, the same approval gate, the same pairing
 tokens. They run inside `openshield serve` (or the Termux `openshield serve`
 on 127.0.0.1:9310). The TUI does not start bots.
 
@@ -21,8 +21,8 @@ variables.
 
 1. In Telegram, talk to [@BotFather](https://t.me/BotFather) and send `/newbot`.
 2. Copy the bot token. It looks like `123456:ABC...`.
-3. Prefer a private bot. Disable group privacy if you later allow a group,
-   which the default `dm_only = true` setting does not.
+3. Prefer direct messages. To use the bot in a group, set `dm_only = false`,
+   list the group in `allowed_chats`, and disable group privacy for the bot.
 
 ### Discord
 
@@ -50,13 +50,14 @@ enabled = true
 bot_token = "${TELEGRAM_BOT_TOKEN}"
 # allowed_users = []    # empty = deny all except /pair
 dm_only = true
+# allowed_chats = []    # group chats, used when dm_only = false; empty = none
 
 [gateway.discord]
 enabled = true
 bot_token = "${DISCORD_BOT_TOKEN}"
 # application_id = "..."
 # guild_ids = []        # empty = register slash commands globally
-# allowed_channels = [] # empty = DMs and bot-created threads only
+# allowed_channels = [] # channels where /shield may open threads; empty = DMs only
 # allowed_users = []
 thread_per_session = true
 ```
@@ -68,8 +69,10 @@ export TELEGRAM_BOT_TOKEN=...
 export DISCORD_BOT_TOKEN=...
 ```
 
-`openshield serve` will refuse to start an adapter if the token is missing
-or still a `${ENV}` placeholder. An empty user allowlist is intentional:
+`openshield serve` skips an adapter, with a warning, if its token is missing or
+still a `${ENV}` placeholder. If the platform cannot be reached, the adapter is
+started again after 2 seconds, then at growing intervals of up to a minute. A
+refused token is not tried again: fix it and restart `serve`. An empty user allowlist is intentional:
 nobody can talk until they pair.
 
 ## 3. Pair an account
@@ -91,25 +94,33 @@ nobody can talk until they pair.
 The user id is appended to `~/.config/openshield/channels-allowlist.toml`
 (mode 0600). That file is separate from `config.toml` so a doctor config
 rewrite cannot wipe it. The `/pair` message is deleted when the platform
-allows it.
+allows it. A code works once. A code posted in a group is revoked.
+
+To remove an account, delete its id from `channels-allowlist.toml`; it loses
+access at once. Ids in `allowed_users` in `config.toml` are read when `serve`
+starts. With `persist_paired_users = false` a pairing lasts until `serve` ends.
 
 ## 4. Chat
 
 - Telegram DM: send a message, or `/shield hello`. `/new` starts a fresh
   session. `/status` and `/help` are also available.
 - Discord: `/shield [message]` in an allowed guild channel opens a thread
-  that is the session. DMs work the same as Telegram. Free-form chat in a
+  that is the session: a private one you are added to, or a public one if the
+  bot may not open private threads. DMs work the same as Telegram. Free-form chat in a
   parent channel is ignored.
-- Risky tools post an Approve / Deny / Always button. The 120s timeout
-  denies. Pocket, if connected, sees the same session and can also
+- Calls that need approval post an Approve / Deny / Always card. A call too
+  long for the card is sent in full ahead of it; one too long even for that is
+  refused. Always covers that tool in that session, but never sudo, sensitive
+  paths or destructive commands. The 120s timeout denies. Pocket, if connected, sees the same session and can also
   approve.
 - `/tool` (direct tool execution) is not offered on these surfaces.
 
 ## 5. systemd (desktop or VPS)
 
-A unit file lives at `packaging/systemd/openshield.service`. Install it,
-create an `openshield` user, put tokens in `/etc/openshield/env` (mode
-0600), then:
+A unit file lives at `packaging/systemd/openshield.service`. It runs
+`/usr/bin/openshield`; `install.sh` installs to `~/.local/bin`, so copy the
+binary or change `ExecStart`. Install the unit, create an `openshield` user with
+a home directory, put tokens in `/etc/openshield/env` (mode 0600), then:
 
 ```bash
 sudo systemctl enable --now openshield
@@ -132,7 +143,8 @@ Practical limits:
   on a desktop and on the phone against the same bot.
 - The first Android binary can be
   `--no-default-features --features web-api,telegram`. Add `discord` once
-  a rustls build is proven for `aarch64-linux-android`.
+  it is proven there. Both features use native TLS, so the build needs OpenSSL
+  for `aarch64-linux-android`.
 - Mint a pairing code with Pocket (it already calls `POST /api/v1/pair`
   on loopback) and paste `/pair <code>` into Telegram on the same phone.
 
@@ -146,4 +158,5 @@ Practical limits:
 - Outbound replies, tool results, and approval argument previews go
   through secret and PII redaction.
 - Group chats are off by default (`dm_only = true`). Discord talks in
-  DMs and in bot-created threads.
+  DMs and in the threads of `allowed_channels`.
+- Replies ping nobody, also when the text says `@everyone`.

@@ -1,5 +1,9 @@
 # OpenShield Master Roadmap — v1.3 to v2.0
 
+> Version numbers on this page are planning labels from June 2026, not releases.
+> The last release line before 2.0.0 was 1.2. See [CHANGELOG.md](../CHANGELOG.md)
+> for what was released.
+
 > **Goal:** Close every gap against Claude Code, Codex CLI, Cline, and Aider.
 > **Approach:** Tier-by-tier implementation. Each feature is isolated, testable, and committed independently.
 > **Tech Stack:** Rust 2024, ratatui, crossterm, tokio, serde, toml
@@ -118,7 +122,7 @@ if let Some(selection) = app.current_selection {
 ---
 
 ### 1.6 Git Worktree Isolation
-**Status:** ✅ Shipped in v1.6 (headless mode) | **Effort:** Medium | **Source:** Claude Code
+**Status:** Not shipped (`/headless` works in the current checkout) | **Effort:** Medium | **Source:** Claude Code
 
 Background `/headless` sessions use git worktrees so they don't stomp working tree.
 
@@ -557,7 +561,7 @@ Systematic eval against test suites (HumanEval, SWE-bench).
 - feat: Config JSON schema validation
 - feat: PostHog analytics (opt-in)
 
-## [2.0.0] — Tier 4 Complete
+## [Tier 4] — Complete
 - feat: VS Code extension
 - feat: OAuth login flow
 - feat: Native chat connectors
