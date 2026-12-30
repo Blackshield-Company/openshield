@@ -5993,6 +5993,7 @@ async fn handle_slash_result(
 
                     tokio::spawn(async move {
                         let config = crate::headless::HeadlessConfig {
+                            config_dir: None,
                             task: task.to_string(),
                             yolo: true,
                             autonomous: false,

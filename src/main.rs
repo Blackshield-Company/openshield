@@ -1394,6 +1394,7 @@ async fn main() -> anyhow::Result<()> {
                 cfg.default_model = m.clone();
             }
             let headless_config = crate::headless::HeadlessConfig {
+                config_dir: None,
                 task,
                 yolo,
                 autonomous,
@@ -1773,6 +1774,9 @@ async fn main() -> anyhow::Result<()> {
                 eprintln!("❌ API server error: {}", e);
                 std::process::exit(1);
             }
+            // Returning would drop the runtime, which waits for every chat
+            // turn still on its blocking thread (a silent model: minutes).
+            std::process::exit(0);
         }
         #[cfg(feature = "web-api")]
         Some(Commands::Demo { port, bind }) => {

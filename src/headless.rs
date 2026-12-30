@@ -129,6 +129,9 @@ impl TurnBudget {
 /// Headless execution configuration.
 #[derive(Debug, Clone)]
 pub struct HeadlessConfig {
+    /// Directory holding config.toml for embedded hosts; `None` is the
+    /// user's own config directory.
+    pub config_dir: Option<std::path::PathBuf>,
     pub task: String,
     pub yolo: bool,
     /// Full autonomy mode — bypasses all approvals, auto-commits, auto-tests.
@@ -143,9 +146,20 @@ pub struct HeadlessConfig {
     pub stream_retry_base_delay: Option<Duration>,
 }
 
+impl HeadlessConfig {
+    fn load_app_config(&self) -> crate::config::Config {
+        match &self.config_dir {
+            Some(dir) => crate::config::Config::load_from_dir(dir),
+            None => crate::config::Config::load_or_default(),
+        }
+        .unwrap_or_default()
+    }
+}
+
 impl Default for HeadlessConfig {
     fn default() -> Self {
         Self {
+            config_dir: None,
             task: String::new(),
             yolo: false,
             autonomous: false,
@@ -204,20 +218,35 @@ pub async fn run_headless_until(
     cancel: impl std::future::Future<Output = ()>,
 ) -> Result<String> {
     let process_owner = crate::process::new_owner();
-    let app_config = crate::config::Config::load_or_default().unwrap_or_default();
+    let app_config = config.load_app_config();
     let lease = crate::mcp::session::acquire(&app_config).await;
-    if let Some(dir) = crate::mcp::view::ConfigWatch::default_dir() {
+    // An embedded host watches its own directory (`AppState::start_background`).
+    if config.config_dir.is_none()
+        && let Some(dir) = crate::mcp::view::ConfigWatch::default_dir()
+    {
         crate::mcp::session::watch_config(dir);
     }
-    // First chance for the servers to come up: the tool list of a run is
-    // fixed when its first request is built.
-    crate::mcp::session::wait_until_settled(Duration::from_secs(10)).await;
     // The engine runs on a blocking thread, which dropping its future does
     // not stop. It watches this channel: a value, or the sender going away
     // (this future dropped), ends the run.
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(());
+    let run = async {
+        // First chance for the servers to come up: the tool list of a run is
+        // fixed when its first request is built.
+        crate::mcp::session::wait_until_settled(Duration::from_secs(10)).await;
+        run_headless_inner(
+            config,
+            provider,
+            model,
+            security,
+            event_tx,
+            process_owner,
+            stop_rx,
+        )
+        .await
+    };
     let result = tokio::select! {
-        result = run_headless_inner(config, provider, model, security, event_tx, process_owner, stop_rx) => result,
+        result = run => result,
         _ = cancel => Err(anyhow::anyhow!("Run cancelled")),
         signal = crate::mcp::session::termination_signal() => {
             crate::capabilities::web::close_browser_session();
@@ -255,7 +284,7 @@ async fn run_headless_inner(
     }
     let now = || chrono::Utc::now().to_rfc3339();
 
-    let app_config = crate::config::Config::load_or_default().unwrap_or_default();
+    let app_config = config.load_app_config();
     let model = config
         .model
         .clone()
@@ -283,7 +312,7 @@ async fn run_headless_inner(
             .context("failed to build local runtime for headless harness")?;
 
         let work = async {
-            let mut app_config = crate::config::Config::load_or_default().unwrap_or_default();
+            let mut app_config = config_blocking.load_app_config();
             if let Some(retries) = config_blocking.stream_stall_retries {
                 app_config.autonomy.headless_stream_stall_retries = retries;
             }

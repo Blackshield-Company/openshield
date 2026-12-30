@@ -247,11 +247,20 @@ impl ApprovalsState {
             }
         }));
 
+        // The turn may be dropped while it waits here (its token was revoked).
+        let mut abandoned = Abandoned {
+            state: self,
+            id: &id,
+            session: &session,
+            armed: true,
+        };
         let (decision, timed_out) = match tokio::time::timeout(self.timeout, rx).await {
             Ok(Ok(d)) => (d, false),
             // Timeout or resolver task died — deny (design doc §6).
             _ => (ApprovalDecision::Reject, true),
         };
+        abandoned.armed = false;
+        drop(abandoned);
 
         // Whatever the outcome, the request is no longer pending.
         self.pending
@@ -317,6 +326,33 @@ impl ApprovalsState {
             }
             None => false,
         }
+    }
+}
+
+/// Withdraws a request whose turn ended before anybody answered, so it is
+/// not listed for ever and nobody is told that a dead call was approved.
+struct Abandoned<'a> {
+    state: &'a ApprovalsState,
+    id: &'a str,
+    session: &'a str,
+    armed: bool,
+}
+
+impl Drop for Abandoned<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.state
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(self.id);
+        let _ = self.state.events.send(json!({
+            "type": "approval_res",
+            "session": self.session,
+            "data": { "id": self.id, "decision": ApprovalDecision::Reject.as_str() }
+        }));
     }
 }
 

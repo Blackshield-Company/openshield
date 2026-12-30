@@ -401,6 +401,9 @@ pub async fn start_swarm(
 /// button must survive double-taps).
 pub async fn stop_swarm(State(state): State<AppState>) -> impl IntoResponse {
     let enabled = state.config.swarm.enabled;
+    // A start that arrives while this stop is under way waits for it; it
+    // would see the old swarm still running and report success.
+    let _start_guard = START_LOCK.lock().await;
 
     let message = match state.swarm.engine().await {
         Some(engine) if engine.is_running().await => {

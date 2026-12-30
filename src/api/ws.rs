@@ -652,6 +652,7 @@ async fn handle_agent_ws(socket: WebSocket, state: AppState, auth: super::auth::
                 };
 
                 let headless_config = crate::headless::HeadlessConfig {
+                    config_dir: state.config_dir.clone(),
                     task: task.clone(),
                     yolo,
                     autonomous: false,
@@ -708,6 +709,10 @@ async fn handle_agent_ws(socket: WebSocket, state: AppState, auth: super::auth::
                         created_at: now.clone(),
                         updated_at: now,
                     });
+                    super::handlers::evict_finished_tasks(
+                        &mut tasks,
+                        super::MAX_TRACKED_AGENT_TASKS,
+                    );
                 }
 
                 // Spawn headless agent in background. A message on

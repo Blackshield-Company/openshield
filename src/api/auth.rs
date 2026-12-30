@@ -595,7 +595,25 @@ pub fn ensure_token_file(path: &str) -> anyhow::Result<String> {
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    crate::config::write_private(&path, format!("{token}\n"))?;
+    // Two processes may start for the first time together: the first file in
+    // place wins and both use what it says.
+    let fresh = path.with_extension(format!("new-{}", uuid::Uuid::new_v4().simple()));
+    crate::config::write_private(&fresh, format!("{token}\n"))?;
+    let placed = std::fs::hard_link(&fresh, &path);
+    let _ = std::fs::remove_file(&fresh);
+    match placed {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let theirs = std::fs::read_to_string(&path)?.trim().to_string();
+            if !theirs.is_empty() {
+                return Ok(theirs);
+            }
+            // An empty file was there before us: replace it.
+            crate::config::write_private(&path, format!("{token}\n"))?;
+        }
+        // No hard links on this file system (Android, some mounts).
+        Err(_) => crate::config::write_private(&path, format!("{token}\n"))?,
+    }
     tracing::info!("Generated desktop auth token at {}", path.display());
     Ok(token)
 }

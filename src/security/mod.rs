@@ -478,8 +478,7 @@ impl SecurityEngine {
         let harmless = tool_name == "clarify";
         // Reading and editing its own settings is ordinary work, so that
         // "connect this server" does not need a hand edit.
-        let own_settings = crate::paths::config_dir()
-            .is_some_and(|dir| is_settings_edit(tool_name, args, &dir.join("config.toml")));
+        let own_settings = touches_own_settings(tool_name, args);
 
         // L1: Sandbox / working directory restrictions (OpenCode-parity:
         // inside = allow, tmp = allow, outside = ask via the human gate,
@@ -899,6 +898,13 @@ fn collect_json_strings(value: &serde_json::Value, out: &mut Vec<String>) {
         serde_json::Value::Object(map) => map.values().for_each(|v| collect_json_strings(v, out)),
         _ => {}
     }
+}
+
+/// Whether this call reads or edits OpenShield's own config.toml, which
+/// [`SecurityEngine::check_tool_call`] lets through.
+pub(crate) fn touches_own_settings(tool_name: &str, args: &str) -> bool {
+    crate::paths::config_dir()
+        .is_some_and(|dir| is_settings_edit(tool_name, args, &dir.join("config.toml")))
 }
 
 /// True for a read or an exact-text replacement of `settings` and no other

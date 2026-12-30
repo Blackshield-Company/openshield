@@ -322,7 +322,21 @@ pub async fn list_tools() -> Json<serde_json::Value> {
 }
 
 /// POST /api/v1/tools/:name
-pub async fn execute_tool(Path(name): Path<String>, body: Json<ToolRequest>) -> impl IntoResponse {
+///
+/// The security engine lets a call read or edit OpenShield's own config.toml.
+/// Over HTTP that is a master-token matter, as on the settings routes: the
+/// file holds API keys, and an MCP server in it is a command `serve` starts.
+pub async fn execute_tool(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: Json<ToolRequest>,
+) -> impl IntoResponse {
+    if crate::security::touches_own_settings(&name, &body.args)
+        && let Err(denied) = super::auth::check_master(state.auth.as_ref(), &headers)
+    {
+        return master_denied_response(denied, StatusCode::FORBIDDEN);
+    }
     let security = match crate::security::SecurityConfig::load_effective()
         .and_then(crate::security::SecurityEngine::new)
     {
@@ -1051,6 +1065,7 @@ pub async fn start_agent_task(
         );
 
         let headless_config = crate::headless::HeadlessConfig {
+            config_dir: state_clone.config_dir.clone(),
             task: task_str,
             yolo,
             autonomous: false,
