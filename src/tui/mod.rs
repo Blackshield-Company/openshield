@@ -2017,24 +2017,22 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
                 Event::Key(key) => {
                     // Vim mode intercepts keys for the input area
                     if app.vim_mode
-                        && app.approvals.current().is_none()
+                        && app.mode == AppMode::Normal
                         && !app.command_palette.visible
                         && !app.bookmark_manager.visible
                     {
-                        let (should_quit, handled) = vim_input::handle_vim_key(
+                        let (handled, submit) = vim_input::handle_vim_key(
                             key,
                             &mut app.vim_state,
                             &mut app.input,
                             &mut app.cursor_position,
                         );
-                        if should_quit {
-                            break;
-                        }
-                        if handled {
-                            crate::tui::render::request_redraw();
+                        crate::tui::render::request_redraw();
+                        if handled && !submit {
                             continue;
                         }
-                        // If vim didn't handle it (e.g. Ctrl+C), fall through
+                        // Enter is handled below, and so is what vim
+                        // did not take (e.g. Ctrl+C).
                     }
                     if handle_input(app, key).await? {
                         break;
@@ -5993,6 +5991,7 @@ async fn handle_slash_result(
                 }
                 "vim_mode" => {
                     app.vim_mode = !app.vim_mode;
+                    app.vim_state = vim_input::VimState::new();
                     app.add_system_message(format!(
                         "⌨️ Vim mode: {}",
                         if app.vim_mode { "ON" } else { "OFF" }

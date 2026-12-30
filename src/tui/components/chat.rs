@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use crossterm::{
     cursor::MoveTo,
     queue,
-    style::{Print, ResetColor},
+    style::{Print, ResetColor, SetForegroundColor},
 };
 
 use crate::tui::code_display::render_content_lines;
@@ -430,6 +430,23 @@ pub fn draw_input_bar(
         )
     };
     queue!(out, MoveTo(x, y), Print(&sep_full), ResetColor)?;
+
+    if app.vim_mode {
+        let mode = match app.vim_state.mode {
+            crate::tui::vim_input::VimMode::Command => {
+                format!(" :{} ", printable(&app.vim_state.command_buffer))
+            }
+            _ => format!(" {} ", app.vim_state.mode_indicator()),
+        };
+        let mode: String = mode.chars().take(width as usize).collect();
+        queue!(
+            out,
+            MoveTo(x, y),
+            SetForegroundColor(app.vim_state.mode_color()),
+            Print(mode),
+            ResetColor
+        )?;
+    }
 
     // Input prompt line(s)
     let prompt_fg = if current_theme().is_neon() {
