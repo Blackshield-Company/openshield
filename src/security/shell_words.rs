@@ -61,7 +61,8 @@ pub(super) fn tokenize(script: &str, vars: &Vars) -> Result<Vec<Token>, String> 
 }
 
 struct Heredoc {
-    delimiter: String,
+    /// `None` when the shell would read it another way than this reader.
+    delimiter: Option<String>,
     quoted: bool,
     strip_tabs: bool,
 }
@@ -138,7 +139,9 @@ impl<'a> Reader<'a> {
         let Some(mut word) = self.word.take() else {
             return;
         };
-        word.raw = self.chars[self.word_start..self.at].iter().collect();
+        // The shell joins the lines first: `i\⏎f` is the keyword `if`.
+        let raw: String = self.chars[self.word_start..self.at].iter().collect();
+        word.raw = raw.replace("\\\n", "");
         if let Some(at) = brace {
             let rest = &word.text[at..];
             if rest.contains('}') && (rest.contains(',') || rest.contains("..")) {
@@ -161,8 +164,12 @@ impl<'a> Reader<'a> {
             Some(Operand::File) => self.tokens.push(Token::Redirect(word)),
             Some(Operand::Text) => self.keep_commands(word),
             Some(Operand::Heredoc { strip_tabs }) => {
+                // `<<$X` and `<<~` end at a line that says just that.
+                let literal = word.unclear.is_none()
+                    && !word.raw.contains(['$', '`'])
+                    && !word.raw.starts_with('~');
                 self.heredocs.push(Heredoc {
-                    delimiter: word.text.clone(),
+                    delimiter: literal.then(|| word.text.clone()),
                     quoted: word.raw.contains(['\'', '"', '\\']),
                     strip_tabs,
                 });
@@ -208,9 +215,13 @@ impl<'a> Reader<'a> {
                     self.op("\n")?;
                     self.read_heredocs()?;
                 }
-                c if c.is_ascii_whitespace() => {
+                ' ' | '\t' => {
                     self.end_word();
                     self.skip(1);
+                }
+                // Part of a word to the shell, so it can hide a `#`.
+                c if c.is_ascii_control() => {
+                    return Err("a control character outside quotes".to_string());
                 }
                 '#' if self.word.is_none() => {
                     while self.peek(0).is_some_and(|c| c != '\n') {
@@ -399,6 +410,10 @@ impl<'a> Reader<'a> {
                 if name.contains(['$', '`', '\'', '"', '\\', '@', '<', '>']) {
                     return Err(format!("${{{name}}}"));
                 }
+                // `${ cmd; }` and `${|cmd;}` run a command in newer shells.
+                if name.starts_with(|c: char| c.is_whitespace() || "|(".contains(c)) {
+                    return Err(format!("${{{name}}}"));
+                }
                 self.skip(len + 3);
                 self.variable(&name, format!("${{{name}}}"), in_quotes);
             }
@@ -476,7 +491,11 @@ impl<'a> Reader<'a> {
         let end = self.closing_paren(self.at)?;
         let inner: String = self.chars[self.at..end].iter().collect();
         // Its patterns end in `)` too, so the end is a guess.
-        if inner.split_whitespace().any(|word| word == "case") {
+        if inner
+            .replace("\\\n", "")
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| word == "case")
+        {
             return Err("a case inside $(…)".to_string());
         }
         self.at = end + 1;
@@ -586,7 +605,12 @@ impl<'a> Reader<'a> {
 
     fn read_heredocs(&mut self) -> Result<(), String> {
         for doc in std::mem::take(&mut self.heredocs) {
+            let delimiter = doc
+                .delimiter
+                .ok_or("a here-document whose end it cannot tell")?;
             let mut body = String::new();
+            // Without quotes the shell joins `text\⏎END`, which then ends nothing.
+            let mut joined = String::new();
             loop {
                 if self.at >= self.chars.len() {
                     return Err("a here-document without its end".to_string());
@@ -601,7 +625,22 @@ impl<'a> Reader<'a> {
                 } else {
                     &line
                 };
-                if line == doc.delimiter {
+                let continued =
+                    !doc.quoted && line.chars().rev().take_while(|c| *c == '\\').count() % 2 == 1;
+                if continued || !joined.is_empty() {
+                    joined.push_str(
+                        line.strip_suffix('\\')
+                            .filter(|_| continued)
+                            .unwrap_or(line),
+                    );
+                    if line == delimiter || (!continued && joined == delimiter) {
+                        return Err("a here-document whose end it cannot tell".to_string());
+                    }
+                    if !continued {
+                        joined.clear();
+                    }
+                }
+                if line == delimiter {
                     break;
                 }
                 body.push_str(line);
