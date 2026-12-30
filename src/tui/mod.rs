@@ -534,7 +534,10 @@ impl App {
 
         let (rules, rules_error) = match rules {
             Ok(rules) => (rules, None),
-            Err(e) => (ask_for_everything(), Some(e)),
+            Err(e) => (
+                crate::security::SecurityConfig::ask_for_everything(),
+                Some(e),
+            ),
         };
         let security_engine = crate::security::SecurityEngine::new(rules)?;
 
@@ -1854,22 +1857,6 @@ impl App {
         });
         self.stream_task = Some(handle);
     }
-}
-
-/// The rules when security.toml cannot be read: ask before every call. The
-/// defaults would allow what the user's own file may refuse.
-fn ask_for_everything() -> crate::security::SecurityConfig {
-    use crate::security::{PermissionLevel, RiskLevel, SecurityConfig};
-    let mut rules = SecurityConfig {
-        auto_approve_risk_level: RiskLevel::None,
-        ..SecurityConfig::default()
-    };
-    for tool in crate::tools::get_tools() {
-        let name = tool.name().to_string();
-        rules.tool_permissions.insert(name, PermissionLevel::Ask);
-    }
-    rules.choose_sandbox("ask");
-    rules
 }
 
 pub async fn run(config: Config) -> Result<()> {

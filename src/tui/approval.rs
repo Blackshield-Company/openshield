@@ -17,7 +17,6 @@ use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 use super::stream::StreamEvent;
 use crate::harness::{ApprovalGate, ApprovalRequest};
-use crate::security::RiskLevel;
 
 /// How long typing must have paused, and the box been on screen, before a
 /// key can be an answer.
@@ -100,10 +99,7 @@ pub(crate) fn make_gate(tx: UnboundedSender<StreamEvent>) -> ApprovalGate {
 /// one held for sudo or a sensitive path: those are asked about each time,
 /// even in yolo mode.
 fn may_be_always(request: &ApprovalRequest) -> bool {
-    let reason = request.reason.to_lowercase();
-    request.risk < RiskLevel::Critical
-        && !reason.contains("sudo")
-        && !reason.contains("sensitive path")
+    request.risk.allows_always()
 }
 
 impl Approvals {
@@ -497,6 +493,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::security::RiskLevel;
 
     fn question(tool: &str, risk: RiskLevel) -> (Question, oneshot::Receiver<bool>) {
         let (reply, answer) = oneshot::channel();

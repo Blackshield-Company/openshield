@@ -111,7 +111,6 @@ impl RiskLevel {
     /// Whether a front end may offer "always" for a held call of this risk,
     /// and whether an earlier "always" covers it. Critical calls, which
     /// includes sudo and sensitive paths, are asked about every time.
-    #[cfg_attr(not(feature = "web-api"), allow(dead_code))]
     pub fn allows_always(&self) -> bool {
         *self < RiskLevel::Critical
     }
