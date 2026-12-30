@@ -479,13 +479,15 @@ pub async fn serve(state: AppState, addr: &str) -> anyhow::Result<()> {
         result = axum::serve(listener, app) => result,
         signal = crate::mcp::session::termination_signal() => {
             tracing::info!("signal {signal}: shutting down");
-            crate::capabilities::web::close_browser_session();
-            crate::process::kill_all();
             Ok(())
         }
     };
     watcher.abort();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), state.mcp.release()).await;
+    // MCP servers get a moment to end by themselves. One that is busy with a
+    // call does not, and is killed with the other child processes.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), state.mcp.release()).await;
+    crate::capabilities::web::close_browser_session();
+    crate::process::kill_all();
     result?;
     Ok(())
 }

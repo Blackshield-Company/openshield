@@ -44,6 +44,7 @@ pub mod security;
 pub mod self_correction;
 pub mod self_improve;
 pub mod session;
+pub mod shutdown;
 pub mod skills;
 pub mod slash_commands;
 pub mod swarm;

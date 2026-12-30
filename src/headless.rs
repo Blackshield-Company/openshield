@@ -248,14 +248,25 @@ pub async fn run_headless_until(
     let result = tokio::select! {
         result = run => result,
         _ = cancel => Err(anyhow::anyhow!("Run cancelled")),
-        signal = crate::mcp::session::termination_signal() => {
+        _ = crate::shutdown::requested() => {
+            Err(anyhow::anyhow!("Run stopped: OpenShield is shutting down"))
+        }
+        signal = crate::mcp::session::termination_signal(),
+            if !crate::shutdown::signals_handled() =>
+        {
+            let _ = stop_tx.send(());
             crate::capabilities::web::close_browser_session();
             crate::process::kill_all();
             let _ = tokio::time::timeout(Duration::from_secs(5), lease.release()).await;
+            crate::process::kill_all();
             std::process::exit(128 + signal);
         }
     };
-    drop(stop_tx);
+    let _ = stop_tx.send(());
+    crate::process::kill_owner(process_owner);
+    // Once the engine is gone nothing starts a command any more. One that it
+    // started while the others were being killed is caught by the second kill.
+    let _ = tokio::time::timeout(Duration::from_secs(3), stop_tx.closed()).await;
     crate::capabilities::web::close_browser_session();
     crate::process::kill_owner(process_owner);
     let _ = tokio::time::timeout(Duration::from_secs(5), lease.release()).await;
@@ -306,6 +317,7 @@ async fn run_headless_inner(
     let model_for_blocking = model.clone();
 
     let handle = tokio::task::spawn_blocking(move || -> Result<EngineOutcome> {
+        let _work = crate::shutdown::Work::start();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -483,6 +495,10 @@ async fn run_headless_inner(
                     if r.had_tool_calls || !turn_content.trim().is_empty() {
                         Ok(r)
                     } else {
+                        // Take the question and the empty answer out again:
+                        // some providers refuse a history with an empty message.
+                        let history = &mut engine.state_mut().messages;
+                        history.truncate(history.len().saturating_sub(2));
                         Err(anyhow::anyhow!("the model returned an empty response"))
                     }
                 });
@@ -596,7 +612,8 @@ async fn run_headless_inner(
                 result = work => result,
             }
         });
-        rt.shutdown_background();
+        // Leaves a stuck tool behind, but not one that is about to finish.
+        rt.shutdown_timeout(Duration::from_secs(1));
         result
     });
 

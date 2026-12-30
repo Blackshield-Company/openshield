@@ -49,6 +49,8 @@ mod security;
 mod self_correction;
 mod self_improve;
 mod session;
+#[cfg_attr(not(feature = "web-api"), allow(dead_code))]
+mod shutdown;
 mod skills;
 mod slash_commands;
 mod swarm;
@@ -1765,17 +1767,19 @@ async fn main() -> anyhow::Result<()> {
                 started: std::time::Instant::now(),
                 mcp: crate::mcp::session::shared(),
             };
+            crate::shutdown::handle_signals();
             let channels = crate::gateway::supervisor::spawn(state.clone());
             let serve_result = crate::api::serve(state, &bind_addr).await;
             if let Some(tx) = channels {
                 let _ = tx.send(true);
             }
+            crate::shutdown::finish().await;
             if let Err(e) = serve_result {
                 eprintln!("❌ API server error: {}", e);
                 std::process::exit(1);
             }
-            // Returning would drop the runtime, which waits for every chat
-            // turn still on its blocking thread (a silent model: minutes).
+            // Returning would drop the runtime, which waits for every
+            // blocking thread, however long its tool or request takes.
             std::process::exit(0);
         }
         #[cfg(feature = "web-api")]
