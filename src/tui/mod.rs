@@ -40,15 +40,15 @@ mod syntax_highlight;
 mod thinking;
 mod tool_parsing;
 
-pub(crate) use chat::{detect_high_confidence_suggestion, handle_user_tool_invocation};
+pub(crate) use chat::handle_user_tool_invocation;
 pub(crate) use render::draw_ui;
 pub(crate) use stream::{
     AgentStreamState, SecondaryResponse, StreamEvent, ToolResultEntry, apply_stream_event,
 };
 pub(crate) use thinking::emergency_truncate_messages;
 pub(crate) use tool_parsing::{
-    InlineToolRender, build_inline_tool_render, extract_args_from_json, generate_edit_diff,
-    is_edit_tool, parse_embedded_tools, strip_think_tags, strip_tool_lines,
+    InlineToolRender, build_inline_tool_render, extract_args_from_json, is_edit_tool,
+    parse_embedded_tools, strip_think_tags, strip_tool_lines,
 };
 
 #[allow(dead_code)]
@@ -115,7 +115,7 @@ pub(crate) struct App {
     ctrl_c_count: u8,
     /// Last Ctrl+C timestamp for debounce.
     last_ctrl_c: Option<Instant>,
-    /// Current mode: normal, agent, or tool_approval.
+    /// Current mode: splash, normal, agent, copy select or freeze.
     mode: AppMode,
     /// Session ID.
     session_id: String,
@@ -129,8 +129,6 @@ pub(crate) struct App {
     is_streaming: bool,
     /// Partial content during streaming.
     streaming_content: String,
-    /// Tool suggestion pending approval.
-    pending_suggestion: Option<ToolSuggestion>,
     /// Tool calls the harness holds until the user answers.
     approvals: approval::Approvals,
     /// Batch of tool suggestions for multi-file edit approval.
@@ -189,8 +187,6 @@ pub(crate) struct App {
     mcp_config_watch: Option<crate::mcp::view::ConfigWatch>,
     /// Last time the MCP pool was polled for the feed.
     mcp_last_poll: Instant,
-    /// Timestamp when tool approval popup was shown (for auto-close timeout).
-    tool_approval_shown_at: Option<Instant>,
     /// Evolution engine for self-adaptive behavior.
     evolution: Option<crate::evolution::EvolutionEngine>,
     /// Sidebar tab: 0=Tools, 1=Skills.
@@ -250,10 +246,6 @@ pub(crate) struct App {
     history_draft: Option<String>,
     /// File path for persisting input history.
     history_file: std::path::PathBuf,
-    /// Diff preview content for inline diff before applying edits.
-    pending_diff: Option<String>,
-    /// Scroll position for diff preview.
-    diff_scroll: usize,
     /// File tree entries for the Files sidebar tab.
     file_tree: Vec<String>,
     /// Selected file index in the file tree.
@@ -303,8 +295,6 @@ enum AppMode {
     Splash,
     Normal,
     Agent,
-    ToolApproval,
-    DiffPreview,
     CopySelect, // Select a message to copy to clipboard
     Freeze,     // Pause rendering so terminal native selection works
 }
@@ -555,7 +545,6 @@ impl App {
             model_config,
             is_streaming: false,
             streaming_content: String::new(),
-            pending_suggestion: None,
             approvals: approval::Approvals::default(),
             pending_batch: None,
             batch_selected: 0,
@@ -591,7 +580,6 @@ impl App {
             mcp_splash_notes: std::collections::VecDeque::new(),
             mcp_config_watch: None,
             mcp_last_poll: Instant::now(),
-            tool_approval_shown_at: None,
             evolution: crate::evolution::EvolutionEngine::new(&config).ok(),
             sidebar_tab: 0,
             sidebar_scroll: 0,
@@ -674,8 +662,6 @@ impl App {
             history_index: None,
             history_draft: None,
             history_file,
-            pending_diff: None,
-            diff_scroll: 0,
             file_tree: Vec::new(),
             file_tree_selected: 0,
             command_palette: command_palette::CommandPalette::new(),
@@ -1965,8 +1951,6 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
                     if !app.command_palette.visible
                         && !app.bookmark_manager.visible
                         && app.approvals.current().is_none()
-                        && app.mode != AppMode::ToolApproval
-                        && app.mode != AppMode::DiffPreview
                     {
                         let text = text.replace("\r\n", "\n").replace('\r', "\n");
                         let at = app.input.floor_char_boundary(app.cursor_position);
@@ -1982,8 +1966,6 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
                         && app.approvals.current().is_none()
                         && !app.command_palette.visible
                         && !app.bookmark_manager.visible
-                        && app.mode != AppMode::ToolApproval
-                        && app.mode != AppMode::DiffPreview
                     {
                         let (should_quit, handled) = vim_input::handle_vim_key(
                             key,
@@ -2257,35 +2239,6 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
                 }
             }
         }
-        if app.mode == AppMode::ToolApproval
-            && app.config.autonomy.approval_timeout_secs > 0
-            && let Some(shown_at) = app.tool_approval_shown_at
-            && shown_at.elapsed() >= Duration::from_secs(app.config.autonomy.approval_timeout_secs)
-        {
-            if app.config.autonomy.enabled {
-                // Fully autonomous: approval prompts approve themselves.
-                approve_pending_tool(app, "auto-approved (autonomy)");
-            } else {
-                let tool_name = app
-                    .pending_suggestion
-                    .as_ref()
-                    .map(|s| s.tool_name.clone())
-                    .unwrap_or_default();
-                app.pending_suggestion = None;
-                app.mode = AppMode::Normal;
-                app.tool_approval_shown_at = None;
-                app.add_system_message(format!(
-                    "⏭ Tool approval timed out after {}s{}.",
-                    app.config.autonomy.approval_timeout_secs,
-                    if tool_name.is_empty() {
-                        "".to_string()
-                    } else {
-                        format!(" for {}", tool_name)
-                    }
-                ));
-            }
-        }
-
         if app.should_exit {
             break;
         }
@@ -2294,56 +2247,13 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
     Ok(())
 }
 
-/// Approve the pending tool suggestion and spawn its execution task.
-/// Shared by the manual 'y' keypress and the autonomy auto-approve path.
-/// `label` is the verb shown in the confirmation message ("Approved" or
-/// "auto-approved (autonomy)").
-fn approve_pending_tool(app: &mut App, label: &str) {
-    if let Some(suggestion) = app.pending_suggestion.take() {
-        app.mode = AppMode::Normal;
-        app.tool_approval_shown_at = None;
-        app.add_system_message(format!(
-            "✅ {}: {} {}",
-            label, suggestion.tool_name, suggestion.args
-        ));
-
-        // Spawn background task so follow-up responses are processed
-        // through the same event pipeline (handles chained tool calls)
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        app.stream_rx = Some(rx);
-
-        let provider = app.provider.clone();
-        let model = app.model.clone();
-        let model_messages = (*app.model_messages).clone();
-        let security_engine = app.security_engine.clone();
-        let stall_timeout = app.config.autonomy.stream_stall_timeout_secs;
-
-        let handle = tokio::spawn(async move {
-            let _ = execute_approved_tool_task(
-                tx,
-                provider,
-                model,
-                model_messages,
-                security_engine,
-                suggestion,
-                stall_timeout,
-            )
-            .await;
-        });
-        app.stream_task = Some(handle);
-    } else {
-        app.mode = AppMode::Normal;
-        app.tool_approval_shown_at = None;
-    }
-}
-
 impl App {
     /// Mascot animation state for the current agent activity.
     pub(crate) fn sprite_state(&self) -> crate::tui::sprites::SpriteState {
         crate::tui::sprites::agent_sprite_state(
             self.is_streaming,
             !self.streaming_content.is_empty(),
-            matches!(self.mode, AppMode::ToolApproval | AppMode::Agent),
+            self.approvals.current().is_some() || self.mode == AppMode::Agent,
         )
     }
 }
@@ -2486,87 +2396,6 @@ async fn handle_input(app: &mut App, key: KeyEvent) -> Result<bool> {
                 return Ok(false);
             }
         }
-    }
-
-    // ToolApproval mode: handle y/n immediately, no other input accepted
-    if app.mode == AppMode::ToolApproval {
-        match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                approve_pending_tool(app, "Approved");
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                let tool_name = app
-                    .pending_suggestion
-                    .as_ref()
-                    .map(|s| s.tool_name.clone())
-                    .unwrap_or_default();
-                app.pending_suggestion = None;
-                app.mode = AppMode::Normal;
-                app.add_system_message(format!(
-                    "⏭ Skipped tool suggestion{}.",
-                    if tool_name.is_empty() {
-                        "".to_string()
-                    } else {
-                        format!(" for {}", tool_name)
-                    }
-                ));
-            }
-            _ => {
-                // Ignore all other keys in approval mode
-                app.add_system_message("Press 'y' to approve or 'n' to skip.".to_string());
-            }
-        }
-        crate::tui::render::request_redraw();
-        return Ok(false);
-    }
-
-    // DiffPreview mode: show diff, handle y/n/scroll
-    if app.mode == AppMode::DiffPreview {
-        match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                // Approve the edit — switch to ToolApproval to execute
-                app.mode = AppMode::ToolApproval;
-                app.pending_diff = None;
-                app.diff_scroll = 0;
-                app.add_system_message(
-                    "Diff approved. Press 'y' again to execute or 'n' to cancel.".to_string(),
-                );
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                let tool_name = app
-                    .pending_suggestion
-                    .as_ref()
-                    .map(|s| s.tool_name.clone())
-                    .unwrap_or_default();
-                app.pending_suggestion = None;
-                app.pending_diff = None;
-                app.diff_scroll = 0;
-                app.mode = AppMode::Normal;
-                app.add_system_message(format!(
-                    "⏭ Skipped edit suggestion{}.",
-                    if tool_name.is_empty() {
-                        "".to_string()
-                    } else {
-                        format!(" for {}", tool_name)
-                    }
-                ));
-            }
-            KeyCode::Up => {
-                app.diff_scroll = app.diff_scroll.saturating_sub(1);
-            }
-            KeyCode::Down => {
-                app.diff_scroll += 1;
-            }
-            KeyCode::PageUp => {
-                app.diff_scroll = app.diff_scroll.saturating_sub(5);
-            }
-            KeyCode::PageDown => {
-                app.diff_scroll += 5;
-            }
-            _ => {}
-        }
-        crate::tui::render::request_redraw();
-        return Ok(false);
     }
 
     // CopySelect mode: navigate messages and copy to clipboard
@@ -6639,234 +6468,6 @@ async fn execute_tool_suggestion(app: &mut App, suggestion: &ToolSuggestion) -> 
     Ok(())
 }
 
-/// Background task: execute an approved tool suggestion and stream events back.
-/// This mirrors stream_model_response_task so follow-ups with tool suggestions
-/// are handled through the same pipeline (enabling chained tool calls).
-async fn execute_approved_tool_task(
-    tx: tokio::sync::mpsc::UnboundedSender<StreamEvent>,
-    provider: Provider,
-    model: String,
-    model_messages: Vec<Message>,
-    security_engine: crate::security::SecurityEngine,
-    suggestion: ToolSuggestion,
-    stall_timeout_secs: u64,
-) -> Result<()> {
-    let _ = tx.send(StreamEvent::Start);
-    let executor = AsyncToolExecutor::new();
-    match executor
-        .execute_with_timeout_simple(suggestion.tool_name.clone(), suggestion.args.clone(), 30000)
-        .await
-    {
-        Ok(result) => {
-            let sanitized = security_engine.sanitize_output(&suggestion.tool_name, &result);
-            let _ = tx.send(StreamEvent::ToolResult {
-                name: suggestion.tool_name.clone(),
-                args: suggestion.args.clone(),
-                result: sanitized.clone(),
-                success: true,
-            });
-
-            // Follow-up request with tool result
-            // CRITICAL FIX: Keep the assistant's response in context so the model knows
-            // it already made the plan. Don't remove it — the model needs to see its own
-            // tool calls + the results to synthesize properly. Removing it causes the model
-            // to regenerate the same plan from scratch.
-            let mut follow_messages = model_messages.clone();
-            // Add the assistant message that initiated the tool call
-            follow_messages.push(Message {
-                role: "assistant".to_string(),
-                content: format!("TOOL:{} {}", suggestion.tool_name, suggestion.args),
-                images: None,
-                tool_call_id: None,
-                tool_calls: None,
-                reasoning_content: None,
-            });
-            // Add the tool result as a user message
-            follow_messages.push(Message {
-                role: "user".to_string(),
-                content: format!("Tool result: {}", sanitized),
-                images: None,
-                tool_call_id: None,
-                tool_calls: None,
-                reasoning_content: None,
-            });
-
-            // Autonomous loop for approved tool follow-up
-            let mut turn = 0;
-            const MAX_TURNS: usize = 20;
-
-            while turn < MAX_TURNS {
-                turn += 1;
-
-                follow_messages.push(Message {
-                    role: "user".to_string(),
-                                                    content: "Tool results are above. Analyze the results and determine the SINGLE NEXT tool needed to make progress. You MUST output a TOOL: line. Do NOT summarize. Do NOT explain. Do NOT ask questions. Just execute the next tool. If the task is TRULY complete (verified by tool results), say TASK_COMPLETE.".to_string(),
-                    images: None,
-                    tool_call_id: None,
-                    tool_calls: None,
-                    reasoning_content: None,
-                });
-
-                let mut follow_up = ChatRequest::new(model.clone(), follow_messages.clone(), true);
-                follow_up.max_tokens = Some(512);
-                // Truncate to prevent RAM explosion before follow-up
-                if follow_messages.len() > 20 {
-                    let system_msg = follow_messages.first().cloned();
-                    let tail = follow_messages
-                        .iter()
-                        .rev()
-                        .take(10)
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    follow_messages.clear();
-                    if let Some(sys) = system_msg {
-                        follow_messages.push(sys);
-                    }
-                    for msg in tail.into_iter().rev() {
-                        follow_messages.push(msg);
-                    }
-                    follow_messages.push(Message {
-                        role: "system".to_string(),
-                        content: "[Context truncated due to length. Only recent messages shown.]"
-                            .to_string(),
-                        images: None,
-                        tool_call_id: None,
-                        tool_calls: None,
-                        reasoning_content: None,
-                    });
-                }
-                follow_up.max_tokens = Some(512);
-
-                // Idle timeout on the follow-up request — 0 = wait forever
-                let follow_response = if stall_timeout_secs == 0 {
-                    Ok(provider.chat_stream(follow_up).await)
-                } else {
-                    tokio::time::timeout(
-                        Duration::from_secs(stall_timeout_secs),
-                        provider.chat_stream(follow_up),
-                    )
-                    .await
-                };
-                match follow_response {
-                    Ok(Ok((chunks, metrics))) => {
-                        let follow_content: String = chunks.join("");
-
-                        if follow_content.contains("TASK_COMPLETE") {
-                            let _ = tx.send(StreamEvent::ResponseComplete {
-                                content: follow_content.clone(),
-                                metrics,
-                            });
-                            break;
-                        }
-
-                        let new_tools = parse_embedded_tools(&follow_content);
-                        if new_tools.is_empty() {
-                            let _ = tx.send(StreamEvent::ResponseComplete {
-                                content: follow_content.clone(),
-                                metrics,
-                            });
-                            break;
-                        }
-
-                        let _ = tx.send(StreamEvent::ResponseComplete {
-                            content: follow_content.clone(),
-                            metrics,
-                        });
-
-                        follow_messages.push(Message {
-                            role: "assistant".to_string(),
-                            content: follow_content.clone(),
-                            images: None,
-                            tool_call_id: None,
-                            tool_calls: None,
-                            reasoning_content: None,
-                        });
-
-                        for (tool_name, args) in &new_tools {
-                            follow_messages.push(Message {
-                                role: "assistant".to_string(),
-                                content: format!("TOOL:{} {}", tool_name, args),
-                                images: None,
-                                tool_call_id: None,
-                                tool_calls: None,
-                                reasoning_content: None,
-                            });
-
-                            match executor
-                                .execute_with_timeout_simple(tool_name.clone(), args.clone(), 30000)
-                                .await
-                            {
-                                Ok(result) => {
-                                    let sanitized =
-                                        security_engine.sanitize_output(tool_name, &result);
-                                    let _ = tx.send(StreamEvent::ToolResult {
-                                        name: tool_name.clone(),
-                                        args: args.clone(),
-                                        result: sanitized.clone(),
-                                        success: true,
-                                    });
-                                    follow_messages.push(Message {
-                                        role: "user".to_string(),
-                                        content: format!("Tool result: {}", sanitized),
-                                        images: None,
-                                        tool_call_id: None,
-                                        tool_calls: None,
-                                        reasoning_content: None,
-                                    });
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(StreamEvent::ToolResult {
-                                        name: tool_name.clone(),
-                                        args: args.clone(),
-                                        result: e.to_string(),
-                                        success: false,
-                                    });
-                                    follow_messages.push(Message {
-                                        role: "user".to_string(),
-                                        content: format!("Tool error: {}", e),
-                                        images: None,
-                                        tool_call_id: None,
-                                        tool_calls: None,
-                                        reasoning_content: None,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        let _ = tx.send(StreamEvent::Error(format!("Follow-up failed: {}", e)));
-                        break;
-                    }
-                    Err(_) => {
-                        let _ = tx.send(StreamEvent::Error(format!(
-                            "Follow-up stalled — no response for {}s",
-                            stall_timeout_secs
-                        )));
-                        break;
-                    }
-                }
-            }
-
-            if turn >= MAX_TURNS {
-                let _ = tx.send(StreamEvent::Error(
-                    "Max tool execution turns reached. Task may be incomplete.".to_string(),
-                ));
-            }
-        }
-        Err(e) => {
-            let _ = tx.send(StreamEvent::ToolResult {
-                name: suggestion.tool_name,
-                args: suggestion.args,
-                result: e.to_string(),
-                success: false,
-            });
-        }
-    }
-
-    let _ = tx.send(StreamEvent::Done);
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // UI Drawing
 // ---------------------------------------------------------------------------
@@ -7177,5 +6778,57 @@ mod splash_input_tests {
             KeyCode::Esc,
             KeyModifiers::NONE
         )));
+    }
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+
+    /// An app on its own database. Unit tests have a home of their own, see
+    /// `paths::configured_dir`.
+    pub(crate) fn test_app() -> App {
+        let dir = crate::paths::data_dir().expect("test home");
+        std::fs::create_dir_all(&dir).expect("test home");
+        let mut config = Config {
+            memory_db_path: dir.join(format!("{}.db", Uuid::new_v4())),
+            code_index_enabled: false,
+            ..Config::default()
+        };
+        config.sprite = "none".to_string();
+        let mut app = App::new(config).expect("app");
+        app.mode = AppMode::Normal;
+        app
+    }
+
+    fn metrics() -> StreamMetrics {
+        StreamMetrics {
+            first_token_latency_ms: 1,
+            total_latency_ms: 1,
+            tokens_generated: 1,
+            cached: false,
+        }
+    }
+
+    #[test]
+    fn a_tool_named_in_the_answer_text_is_never_run() {
+        let mut app = test_app();
+        app.security_engine.config.tool_permissions.clear();
+        app.security_engine.config.auto_approve_risk_level = crate::security::RiskLevel::None;
+        for text in [
+            "```tool:terminal\ntouch marker > x\n```",
+            "Let me terminal curl example.com",
+            "TOOL:terminal touch marker > x",
+        ] {
+            apply_stream_event(
+                &mut app,
+                StreamEvent::ResponseComplete {
+                    content: text.to_string(),
+                    metrics: metrics(),
+                },
+            );
+            assert!(app.stream_task.is_none() && app.stream_rx.is_none());
+            assert_eq!(app.mode, AppMode::Normal, "{text}");
+        }
     }
 }

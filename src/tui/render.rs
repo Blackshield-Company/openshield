@@ -97,14 +97,6 @@ pub fn draw_ui(app: &mut App) -> io::Result<()> {
     chat::draw_input_bar(&mut out, app, input_area)?;
 
     // ── Draw popups/overlays on top ────────────────────────────────────────
-    if app.mode == AppMode::ToolApproval {
-        draw_tool_approval_popup(&mut out, app, term_width, term_height)?;
-    }
-
-    if app.mode == AppMode::DiffPreview {
-        draw_diff_preview_popup(&mut out, app, term_width, term_height)?;
-    }
-
     if app.show_comparison {
         draw_comparison_overlay(&mut out, app, term_width, term_height)?;
     }
@@ -337,52 +329,6 @@ fn draw_approval_box(
         )?;
     }
     queue!(out, ResetColor)
-}
-
-fn draw_tool_approval_popup(
-    out: &mut impl Write,
-    _app: &App,
-    term_width: u16,
-    term_height: u16,
-) -> io::Result<()> {
-    let popup_width = 60u16.min(term_width.saturating_sub(4));
-    let popup_height = 20u16.min(term_height.saturating_sub(4));
-    let popup_x = term_width.saturating_sub(popup_width) / 2;
-    let popup_y = term_height.saturating_sub(popup_height) / 2;
-
-    draw_popup_frame(
-        out,
-        popup_x,
-        popup_y,
-        popup_width,
-        popup_height,
-        " Tool Approval ",
-        current_theme().border_focused,
-    )?;
-    Ok(())
-}
-
-fn draw_diff_preview_popup(
-    out: &mut impl Write,
-    _app: &App,
-    term_width: u16,
-    term_height: u16,
-) -> io::Result<()> {
-    let popup_width = 80u16.min(term_width.saturating_sub(4));
-    let popup_height = 30u16.min(term_height.saturating_sub(4));
-    let popup_x = term_width.saturating_sub(popup_width) / 2;
-    let popup_y = term_height.saturating_sub(popup_height) / 2;
-
-    draw_popup_frame(
-        out,
-        popup_x,
-        popup_y,
-        popup_width,
-        popup_height,
-        " Diff Preview ",
-        current_theme().border_focused,
-    )?;
-    Ok(())
 }
 
 fn draw_comparison_overlay(

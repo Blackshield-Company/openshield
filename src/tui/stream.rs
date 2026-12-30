@@ -3,11 +3,10 @@ use std::time::Instant;
 
 use crate::memory::ToolCall;
 use crate::providers::{Message, StreamMetrics};
-use crate::tools::ToolSuggestion;
 use chrono::Utc;
 use uuid::Uuid;
 
-use super::{App, AppMode, build_inline_tool_render};
+use super::{App, build_inline_tool_render};
 
 /// Events sent from the background streaming task to the main TUI loop.
 #[derive(Debug)]
@@ -42,9 +41,6 @@ pub(crate) enum StreamEvent {
         content: String,
         metrics: StreamMetrics,
     },
-    /// Switch to tool-approval mode.
-    #[allow(dead_code)]
-    SetPendingSuggestion(ToolSuggestion),
     /// Multi-file edit batch pending approval.
     #[allow(dead_code)]
     SetPendingBatch(crate::tools::ToolBatch),
@@ -102,8 +98,7 @@ pub(crate) struct AgentStreamState {
 
 pub(crate) fn apply_stream_event(app: &mut App, event: StreamEvent) {
     use super::{
-        detect_high_confidence_suggestion, generate_edit_diff, parse_embedded_tools,
-        stream_model_response_task, strip_think_tags, strip_tool_lines,
+        parse_embedded_tools, stream_model_response_task, strip_think_tags, strip_tool_lines,
     };
     match event {
         StreamEvent::Start => {
@@ -247,32 +242,6 @@ pub(crate) fn apply_stream_event(app: &mut App, event: StreamEvent) {
                 }
                 if app.should_auto_continue(&clean_content) {
                     app.auto_continue();
-                } else if let Some(suggestion) = detect_high_confidence_suggestion(&content) {
-                    match app
-                        .security_engine
-                        .check_tool_call(&suggestion.tool_name, &suggestion.args)
-                    {
-                        crate::security::SecurityDecision::RequireApproval {
-                            reason: _,
-                            risk_level,
-                        } => {
-                            let tool_name = suggestion.tool_name.clone();
-                            app.pending_suggestion = Some(suggestion);
-                            app.mode = AppMode::ToolApproval;
-                            app.tool_approval_shown_at = Some(Instant::now());
-                            app.add_system_message(format!(
-                                "🔒 Tool '{}' requires approval (risk: {:?}) — press y/n",
-                                tool_name, risk_level
-                            ));
-                        }
-                        crate::security::SecurityDecision::Deny { reason } => {
-                            app.add_system_message(format!(
-                                "🚫 Tool '{}' blocked: {}",
-                                suggestion.tool_name, reason
-                            ));
-                        }
-                        crate::security::SecurityDecision::Allow => {}
-                    }
                 }
             }
         }
@@ -512,20 +481,6 @@ pub(crate) fn apply_stream_event(app: &mut App, event: StreamEvent) {
             app.add_system_message(
                 "🔧 Multi-file edit batch received. Use /approve or /reject to handle.".to_string(),
             );
-        }
-        StreamEvent::SetPendingSuggestion(suggestion) => {
-            if suggestion.tool_name == "edit"
-                && let Some(diff) = generate_edit_diff(&suggestion.args)
-            {
-                app.pending_diff = Some(diff);
-                app.pending_suggestion = Some(suggestion);
-                app.mode = AppMode::DiffPreview;
-                app.diff_scroll = 0;
-                return;
-            }
-            app.pending_suggestion = Some(suggestion);
-            app.mode = AppMode::ToolApproval;
-            app.tool_approval_shown_at = Some(Instant::now());
         }
         StreamEvent::Error(msg) => {
             app.is_streaming = false;

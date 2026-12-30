@@ -1,3 +1,6 @@
+// The library offers these to embedders; the program itself does not use them.
+#![allow(dead_code)]
+
 /// Simple inline diff generator for file edits.
 /// Produces a unified-diff-style output without external dependencies.
 ///

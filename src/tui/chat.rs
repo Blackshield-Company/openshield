@@ -1,6 +1,6 @@
 use crate::memory::ToolCall;
 use crate::providers::Message;
-use crate::tools::{ToolSuggestion, detect_tool_suggestions, find_tool};
+use crate::tools::find_tool;
 use crate::tui::App;
 use anyhow::Result;
 use chrono::Utc;
@@ -122,8 +122,4 @@ pub(crate) fn handle_user_tool_invocation(app: &mut App, input: &str) -> Result<
     }
 
     Ok(())
-}
-pub(crate) fn detect_high_confidence_suggestion(content: &str) -> Option<ToolSuggestion> {
-    let suggestions = detect_tool_suggestions(content);
-    suggestions.into_iter().find(|s| s.confidence >= 0.6)
 }
