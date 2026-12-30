@@ -88,7 +88,8 @@ fn configured_dir(base: Base) -> Option<PathBuf> {
 
 /// Resolve a user-supplied path. On Unix the portable default
 /// `~/.config/openshield/...` is resolved against [`config_dir`] so
-/// `XDG_CONFIG_HOME` is honored; anything else is tilde-expanded.
+/// `XDG_CONFIG_HOME` is honored; anything else is tilde-expanded. Versions up
+/// to 1.2.2 always took it literally, so a file that only exists there is used.
 pub fn resolve_user_path(path: &str) -> PathBuf {
     #[cfg(all(unix, not(target_os = "android")))]
     {
@@ -98,7 +99,15 @@ pub fn resolve_user_path(path: &str) -> PathBuf {
             && let Some(dir) = config_dir()
         {
             let rest = rest.trim_start_matches(['/', '\\']);
-            return if rest.is_empty() { dir } else { dir.join(rest) };
+            let configured = if rest.is_empty() { dir } else { dir.join(rest) };
+            // Unit tests must not find the files of whoever runs them.
+            if !cfg!(test) && !configured.exists() {
+                let literal = PathBuf::from(shellexpand::tilde(path).as_ref());
+                if literal.exists() {
+                    return literal;
+                }
+            }
+            return configured;
         }
     }
     PathBuf::from(shellexpand::tilde(path).as_ref())
@@ -690,64 +699,58 @@ mod tests {
         assert_eq!(config_dir_from(no_env, None), None);
     }
 
+    /// Files that are already in XDG directories are where they belong, also
+    /// when XDG_*_HOME now names others (a demo, a test, a snap's terminal).
     #[test]
-    fn migration_moves_file_and_dir() {
+    fn migration_leaves_xdg_directories_alone() {
         let home = tempfile::tempdir().unwrap();
-        let config = home.path().join(".config/openshield");
-        std::fs::create_dir_all(config.join("sessions")).unwrap();
-        std::fs::write(config.join("memory.db"), b"mem").unwrap();
-        std::fs::write(config.join("sessions/s.json"), b"{}").unwrap();
-        std::fs::write(config.join("config.toml"), b"keep").unwrap();
-
-        let xdg_cache = tempfile::tempdir().unwrap();
-        let old_cache = home.path().join(".cache/openshield");
-        std::fs::create_dir_all(&old_cache).unwrap();
-        std::fs::write(old_cache.join("response_cache.json"), b"c").unwrap();
-
+        let elsewhere = tempfile::tempdir().unwrap();
+        let files = [
+            ".config/openshield/config.toml",
+            ".config/openshield/memory.db",
+            ".local/share/openshield/memory.db",
+            ".cache/openshield/response_cache.json",
+        ];
+        for file in files {
+            let path = home.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, file).unwrap();
+        }
         let env = |key: &str| {
-            if key == "XDG_CACHE_HOME" {
-                Some(xdg_cache.path().to_string_lossy().into_owned())
-            } else {
-                None
-            }
+            key.starts_with("XDG_")
+                .then(|| elsewhere.path().join(key).to_string_lossy().into_owned())
         };
         migrate_legacy_in(env, Some(home.path())).unwrap();
-
-        let data = home.path().join(".local/share/openshield");
-        assert_eq!(std::fs::read(data.join("memory.db")).unwrap(), b"mem");
-        assert_eq!(std::fs::read(data.join("sessions/s.json")).unwrap(), b"{}");
-        assert_eq!(std::fs::read(config.join("config.toml")).unwrap(), b"keep");
-        assert_eq!(
-            std::fs::read(xdg_cache.path().join("openshield/response_cache.json")).unwrap(),
-            b"c"
-        );
-        #[cfg(unix)]
-        {
-            assert!(
-                config
-                    .join("memory.db")
-                    .symlink_metadata()
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
-            );
-            assert!(
-                config
-                    .join("sessions")
-                    .symlink_metadata()
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
-            );
-            assert!(
-                old_cache
-                    .symlink_metadata()
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
-            );
+        for file in files {
+            let path = home.path().join(file);
+            assert!(real_metadata(path.parent().unwrap()).is_some(), "{file}");
+            assert_eq!(std::fs::read_to_string(path).unwrap(), file);
         }
-        assert!(data.join(".xdg-migrated").is_file());
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    }
+
+    /// 1.2.2 made ~/.config/openshield on macOS for desktop.token alone; the
+    /// settings beside it must still arrive there.
+    #[test]
+    fn migration_merges_into_an_existing_config_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let old = home.path().join("Library/Application Support/openshield");
+        let new = home.path().join(".config/openshield");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(old.join("config.toml"), b"settings").unwrap();
+        std::fs::write(old.join("security.toml"), b"policy").unwrap();
+        std::fs::write(new.join("desktop.token"), b"token").unwrap();
+
+        migrate_legacy_in(no_env, Some(home.path())).unwrap();
+
+        for (file, text) in [
+            ("config.toml", b"settings".as_slice()),
+            ("security.toml", b"policy"),
+            ("desktop.token", b"token"),
+        ] {
+            assert_eq!(std::fs::read(new.join(file)).unwrap(), text, "{file}");
+        }
     }
 
     #[test]
@@ -822,24 +825,28 @@ mod tests {
     #[test]
     fn migration_is_idempotent_via_marker() {
         let home = tempfile::tempdir().unwrap();
+        let old = home.path().join("Library/Application Support/openshield");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("memory.db"), b"one").unwrap();
+        let data = home.path().join(".local/share/openshield");
+        // With a file on the other side the old directory stays one.
         let config = home.path().join(".config/openshield");
         std::fs::create_dir_all(&config).unwrap();
-        std::fs::write(config.join("memory.db"), b"one").unwrap();
-        let data = home.path().join(".local/share/openshield");
-        let marker = data.join(MIGRATED_MARKER);
+        std::fs::write(config.join("desktop.token"), b"token").unwrap();
+        let marker = old.join(MIGRATED_MARKER);
         let marker_staging = staging_path(&marker).unwrap();
-        std::fs::create_dir_all(&data).unwrap();
         std::fs::write(&marker_staging, b"interrupted").unwrap();
 
         migrate_legacy_in(no_env, Some(home.path())).unwrap();
 
+        assert_eq!(std::fs::read(data.join("memory.db")).unwrap(), b"one");
         assert_eq!(std::fs::read(&marker).unwrap(), b"xdg\n");
         assert!(!path_exists(&marker_staging));
-        std::fs::create_dir_all(config.join("sessions")).unwrap();
-        std::fs::write(config.join("sessions/late.json"), b"late").unwrap();
+        std::fs::create_dir_all(old.join("sessions")).unwrap();
+        std::fs::write(old.join("sessions/late.json"), b"late").unwrap();
         migrate_legacy_in(no_env, Some(home.path())).unwrap();
 
-        assert!(config.join("sessions/late.json").is_file());
+        assert!(old.join("sessions/late.json").is_file());
         assert!(!data.join("sessions").exists());
     }
 
