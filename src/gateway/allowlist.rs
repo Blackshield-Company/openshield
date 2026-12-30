@@ -4,6 +4,9 @@
 //! mode 0600) so a doctor config rewrite cannot wipe it. Config-seeded IDs in
 //! `[gateway.<platform>] allowed_users` are also honoured, but never written
 //! back to `config.toml` by this module.
+//!
+//! The file is read again for every check, so an id removed by hand loses
+//! access at once. The IDs from `config.toml` are read when `serve` starts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -72,7 +75,9 @@ pub struct Allowlist {
     persist: bool,
     /// IDs seeded from config.toml (not written to the allowlist file).
     seeded: BTreeMap<Platform, BTreeSet<String>>,
-    file: Mutex<AllowlistFile>,
+    /// IDs paired while `persist` is off; gone when the process ends. The
+    /// lock also keeps two pairings from overwriting each other's file.
+    unsaved: Mutex<BTreeSet<(Platform, String)>>,
 }
 
 /// Build an allowlist from config: path, persist flag, and seeded IDs.
@@ -110,18 +115,32 @@ impl Allowlist {
         persist: bool,
         seeded: BTreeMap<Platform, BTreeSet<String>>,
     ) -> Result<Self> {
-        let file = if path.exists() {
-            let raw = std::fs::read_to_string(&path)
-                .with_context(|| format!("reading {}", path.display()))?;
-            toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?
-        } else {
-            AllowlistFile::default()
-        };
-        Ok(Self {
+        let list = Self {
             path,
             persist,
             seeded,
-            file: Mutex::new(file),
+            unsaved: Mutex::new(BTreeSet::new()),
+        };
+        list.read_file()?;
+        Ok(list)
+    }
+
+    fn read_file(&self) -> Result<AllowlistFile> {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        let raw = match std::fs::read_to_string(&self.path) {
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => {
+                return Ok(AllowlistFile::default());
+            }
+            raw => raw.with_context(|| format!("reading {}", self.path.display()))?,
+        };
+        toml::from_str(&raw).with_context(|| format!("parsing {}", self.path.display()))
+    }
+
+    /// The file's entries; none while it cannot be read.
+    fn file_or_nobody(&self) -> AllowlistFile {
+        self.read_file().unwrap_or_else(|e| {
+            tracing::warn!("channel allowlist ignored: {e:#}");
+            AllowlistFile::default()
         })
     }
 
@@ -141,21 +160,30 @@ impl Allowlist {
         {
             return true;
         }
-        let file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        let unsaved = self.unsaved.lock().unwrap_or_else(|e| e.into_inner());
+        if unsaved.contains(&(platform, user_id.to_string())) {
+            return true;
+        }
+        let file = self.file_or_nobody();
         file.bucket(platform).iter().any(|id| id == user_id)
     }
 
     /// Number of distinct allowlisted users for a platform (seeded + file).
     pub fn user_count(&self, platform: Platform) -> usize {
         let mut set: BTreeSet<String> = self.seeded.get(&platform).cloned().unwrap_or_default();
-        let file = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        for id in file.bucket(platform) {
-            set.insert(id.clone());
-        }
+        set.extend(self.file_or_nobody().bucket(platform).iter().cloned());
+        let unsaved = self.unsaved.lock().unwrap_or_else(|e| e.into_inner());
+        set.extend(
+            unsaved
+                .iter()
+                .filter(|(p, _)| *p == platform)
+                .map(|(_, id)| id.clone()),
+        );
         set.len()
     }
 
-    /// Persist `user_id` on the allowlist. No-op if already present.
+    /// Allow `user_id`: in the file, or until the process ends when pairings
+    /// are not persisted. False if it was allowed already.
     pub fn add(&self, platform: Platform, user_id: &str) -> Result<bool> {
         if user_id.is_empty() {
             anyhow::bail!("empty user id");
@@ -163,21 +191,18 @@ impl Allowlist {
         if self.is_allowed(platform, user_id) {
             return Ok(false);
         }
+        let mut unsaved = self.unsaved.lock().unwrap_or_else(|e| e.into_inner());
         if !self.persist {
+            return Ok(unsaved.insert((platform, user_id.to_string())));
+        }
+        // An unreadable file is an error here: writing would lose its entries.
+        let mut file = self.read_file()?;
+        let bucket = file.bucket_mut(platform);
+        if bucket.iter().any(|id| id == user_id) {
             return Ok(false);
         }
-        {
-            let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
-            let bucket = file.bucket_mut(platform);
-            if bucket.iter().any(|id| id == user_id) {
-                return Ok(false);
-            }
-            bucket.push(user_id.to_string());
-            if let Err(err) = self.write_locked(&file) {
-                file.bucket_mut(platform).pop();
-                return Err(err);
-            }
-        }
+        bucket.push(user_id.to_string());
+        self.write_locked(&file)?;
         Ok(true)
     }
 
@@ -289,12 +314,42 @@ mod tests {
     }
 
     #[test]
-    fn persist_false_does_not_write() {
+    fn persist_false_allows_until_the_process_ends() {
         let path = temp_path();
         cleanup(&path);
         let list = Allowlist::load(path.clone(), false, BTreeMap::new()).unwrap();
-        assert!(!list.add(Platform::Discord, "7").unwrap());
+        assert!(list.add(Platform::Discord, "7").unwrap());
+        assert!(list.is_allowed(Platform::Discord, "7"));
+        assert!(!list.is_allowed(Platform::Telegram, "7"));
+        assert_eq!(list.user_count(Platform::Discord), 1);
         assert!(!path.exists());
+        let restarted = Allowlist::load(path.clone(), false, BTreeMap::new()).unwrap();
+        assert!(!restarted.is_allowed(Platform::Discord, "7"));
+        cleanup(&path);
+    }
+
+    #[test]
+    fn an_id_removed_by_hand_loses_access_and_stays_removed() {
+        let path = temp_path();
+        cleanup(&path);
+        let list = Allowlist::load(path.clone(), true, BTreeMap::new()).unwrap();
+        list.add(Platform::Telegram, "100").unwrap();
+        list.add(Platform::Telegram, "200").unwrap();
+        std::fs::write(&path, "telegram = [\"200\"]\n").unwrap();
+        assert!(!list.is_allowed(Platform::Telegram, "100"));
+        assert!(list.is_allowed(Platform::Telegram, "200"));
+        // The next pairing does not bring it back.
+        list.add(Platform::Telegram, "300").unwrap();
+        assert!(!list.is_allowed(Platform::Telegram, "100"));
+
+        // Half-edited: nobody gets in, and a pairing does not overwrite it.
+        std::fs::write(&path, "telegram = [\"200\"").unwrap();
+        assert!(!list.is_allowed(Platform::Telegram, "200"));
+        assert!(list.add(Platform::Telegram, "400").is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "telegram = [\"200\""
+        );
         cleanup(&path);
     }
 }
