@@ -189,6 +189,12 @@ impl CdpSession {
 
 fn get_cdp_session() -> Result<std::sync::MutexGuard<'static, Option<CdpSession>>> {
     let mut guard = CDP_SESSION.lock().expect("CDP session mutex poisoned");
+    // A browser that crashed or was closed is started again.
+    if let Some(session) = guard.as_mut()
+        && session.send_cmd("Browser.getVersion", json!({})).is_err()
+    {
+        *guard = None;
+    }
     if guard.is_none() {
         let port = 9222u16 + (std::process::id() % 100) as u16;
         let mut command = std::process::Command::new(chromium_path());
@@ -274,6 +280,28 @@ impl Tool for BrowserTool {
     }
 }
 
+/// Refuse what was just read when the browser is on a page it must not open.
+/// Chromium follows redirects, links and scripts by itself, so the address
+/// that was asked for says little about the one it ended on. To be called
+/// after the read: a page that is fine now may have been left meanwhile, but
+/// the metadata service does not send the browser anywhere else.
+fn refuse_forbidden_page(session: &mut CdpSession) -> Result<()> {
+    let result = session.send_cmd(
+        "Runtime.evaluate",
+        json!({ "expression": "location.href", "returnByValue": true }),
+    )?;
+    let url = result["result"]["result"]["value"].as_str().unwrap_or("");
+    // Chromium's own page for a site it could not load.
+    if url.starts_with("chrome-error://") {
+        return Ok(());
+    }
+    let Err(reason) = check_navigate_url(url) else {
+        return Ok(());
+    };
+    let _ = session.send_cmd("Page.navigate", json!({ "url": "about:blank" }));
+    Err(reason.context("the page led to an address the browser may not open"))
+}
+
 fn browser_navigate(url: &str) -> Result<String> {
     if url.is_empty() {
         return Err(anyhow::anyhow!("Usage: browser --navigate <url>"));
@@ -292,6 +320,7 @@ fn browser_navigate(url: &str) -> Result<String> {
         "expression": "document.body ? document.body.innerText : document.documentElement.innerText",
         "returnByValue": true
     }))?;
+    refuse_forbidden_page(s)?;
 
     let text = result["result"]["result"]["value"]
         .as_str()
@@ -330,6 +359,7 @@ fn browser_snapshot(url_or_empty: &str) -> Result<String> {
             "clip": {"x": 0, "y": 0, "width": 1280, "height": 900, "scale": 1}
         }),
     )?;
+    refuse_forbidden_page(s)?;
 
     let b64 = result["result"]["data"]
         .as_str()
@@ -371,6 +401,7 @@ fn browser_click(selector: &str) -> Result<String> {
         .unwrap_or("unknown");
 
     std::thread::sleep(std::time::Duration::from_millis(500));
+    refuse_forbidden_page(s)?;
     Ok(format!(
         "Clicked '{}': {}. Use --snapshot to see the result.",
         selector, status
@@ -611,6 +642,62 @@ mod url_guard_tests {
             "view-source:http://x.test",
         ] {
             assert!(check_navigate_url(url).is_err(), "{url} must be refused");
+        }
+    }
+
+    /// A browser that says it is on `at`, and the methods it was sent.
+    fn browser_on(at: &'static str) -> (CdpSession, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let mut methods = Vec::new();
+            while let Ok(WsMsg::Text(text)) = ws.read() {
+                let call: serde_json::Value = serde_json::from_str(&text).unwrap();
+                methods.push(call["method"].as_str().unwrap().to_string());
+                let reply = json!({"id": call["id"], "result": {"result": {"value": at}}});
+                ws.send(WsMsg::Text(reply.to_string().into())).unwrap();
+            }
+            methods
+        });
+        let (ws, _) = connect(format!("ws://{address}")).unwrap();
+        let mut stand_in = std::process::Command::new("git");
+        stand_in
+            .arg("--version")
+            .stdout(std::process::Stdio::null());
+        let session = CdpSession {
+            ws,
+            cmd_id: 0,
+            _child: crate::process::spawn(&mut stand_in).unwrap(),
+        };
+        (session, server)
+    }
+
+    #[test]
+    fn a_page_reached_by_redirect_is_checked_too() {
+        let (mut session, server) = browser_on("http://169.254.169.254/latest/meta-data/");
+        let error = refuse_forbidden_page(&mut session).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("169.254.169.254"),
+            "{error:#}"
+        );
+        drop(session);
+        // And it is left, so that a later screenshot does not show it.
+        assert_eq!(
+            server.join().unwrap(),
+            ["Runtime.evaluate", "Page.navigate"]
+        );
+
+        for fine in [
+            "http://127.0.0.1:3000/",
+            "about:blank",
+            "chrome-error://chromewebdata/",
+        ] {
+            let (mut session, server) = browser_on(fine);
+            assert!(refuse_forbidden_page(&mut session).is_ok(), "{fine}");
+            drop(session);
+            assert_eq!(server.join().unwrap(), ["Runtime.evaluate"]);
         }
     }
 
