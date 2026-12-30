@@ -1770,8 +1770,8 @@ async fn main() -> anyhow::Result<()> {
             crate::shutdown::handle_signals();
             let channels = crate::gateway::supervisor::spawn(state.clone());
             let serve_result = crate::api::serve(state, &bind_addr).await;
-            if let Some(tx) = channels {
-                let _ = tx.send(true);
+            if let Some(channels) = channels {
+                channels.stop().await;
             }
             crate::shutdown::finish().await;
             if let Err(e) = serve_result {

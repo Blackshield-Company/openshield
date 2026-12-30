@@ -196,8 +196,8 @@ pub async fn serve_in_process_with_token(
     let state = in_process_state(config_dir, addr, token)?;
     let channels = gateway::supervisor::spawn(state.clone());
     let result = api::serve(state, addr).await;
-    if let Some(tx) = channels {
-        let _ = tx.send(true);
+    if let Some(channels) = channels {
+        channels.stop().await;
     }
     result
 }

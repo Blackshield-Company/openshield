@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
 use tokio::sync::{mpsc, watch};
@@ -15,7 +16,7 @@ use crate::api::AppState;
 use crate::api::approvals::ApprovalDecision;
 use crate::gateway::adapter::{
     ApprovalHandle, ApprovalView, ChannelAdapter, Destination, Inbound, InboundKind, Outbound,
-    RateLimiter,
+    PermanentFailure, RateLimiter,
 };
 use crate::gateway::allowlist::Allowlist;
 #[cfg(any(feature = "discord", feature = "telegram"))]
@@ -44,6 +45,8 @@ pub struct ChannelSupervisor {
     /// and destination.
     dest_by_session: Mutex<HashMap<String, (Platform, Destination)>>,
     approval_handles: Mutex<HashMap<String, (Platform, ApprovalHandle)>>,
+    /// True once `serve` is ending: running turns stop.
+    stopping: watch::Sender<bool>,
 }
 
 impl ChannelSupervisor {
@@ -63,7 +66,19 @@ impl ChannelSupervisor {
             in_flight: Mutex::new(HashSet::new()),
             dest_by_session: Mutex::new(HashMap::new()),
             approval_handles: Mutex::new(HashMap::new()),
+            stopping: watch::channel(false).0,
         }
+    }
+
+    /// Handle one inbound event once there is room for it. An approval click
+    /// must not queue behind the very turns that wait for one.
+    async fn handle_queued(&self, inbound: Inbound, permits: &tokio::sync::Semaphore) {
+        let click = matches!(inbound.kind, InboundKind::ApprovalClick { .. });
+        let _permit = match click {
+            true => None,
+            false => permits.acquire().await.ok(),
+        };
+        self.handle_inbound(inbound).await;
     }
 
     /// Handle one inbound event. Public for tests (mock adapters).
@@ -91,25 +106,23 @@ impl ChannelSupervisor {
     async fn handle_pair(&self, inbound: &Inbound, code: &str) -> Result<()> {
         if !inbound.is_dm {
             // The code is now visible to the whole channel: revoke it and
-            // try to delete the message.
+            // try to delete the message. Anything else said in a group is
+            // left alone: `/pair` may be meant for another bot there.
             let revoked = self
                 .state
                 .auth
                 .as_ref()
                 .is_some_and(|auth| auth.consume_pair_token(code.trim()));
-            if let Some(mid) = &inbound.raw_message_id
-                && let Some(adapter) = self.adapters.get(&inbound.platform)
-            {
-                let _ = adapter.delete_message(&inbound.dest, mid).await;
+            if !revoked {
+                return Ok(());
             }
-            let msg = if revoked {
-                "Pairing is only allowed in a direct message. That code was posted in a shared \
-                 channel and has been revoked; create a new one."
-            } else {
-                "Pairing is only allowed in a direct message."
-            };
-            self.reply(inbound, msg).await?;
-            return Ok(());
+            return self
+                .delete_and_send(
+                    inbound,
+                    "Pairing is only allowed in a direct message. That code was posted in a \
+                     shared channel and has been revoked; create a new one.",
+                )
+                .await;
         }
         if !self.rate.allow(inbound.platform, inbound.user_id.as_str()) {
             self.reply(inbound, "Rate limit exceeded. Try again in a minute.")
@@ -124,13 +137,9 @@ impl ChannelSupervisor {
             .await?;
             return Ok(());
         };
-        // Reuse the HTTP /pair rate limiter so chat and REST share the 5/60s cap.
-        if !auth.allow_pair() {
-            self.reply(inbound, "Rate limit exceeded. Try again in a minute.")
-                .await?;
-            return Ok(());
-        }
         // A pairing code works once, and the master token is never a code.
+        // Guesses count against this user only: the budget of the API's own
+        // `/pair` is not for strangers to use up.
         let ok = !code.trim().is_empty() && auth.consume_pair_token(code.trim());
         if !ok {
             self.reply(inbound, "Invalid or expired pairing code.")
@@ -138,23 +147,29 @@ impl ChannelSupervisor {
             return Ok(());
         }
         self.allowlist.add(inbound.platform, &inbound.user_id)?;
-        if let Some(mid) = &inbound.raw_message_id
-            && let Some(adapter) = self.adapters.get(&inbound.platform)
-        {
-            let _ = adapter.delete_message(&inbound.dest, mid).await;
-        }
         let who = if inbound.username.trim().is_empty() {
             inbound.user_id.as_str()
         } else {
             inbound.username.as_str()
         };
-        self.reply(
+        self.delete_and_send(
             inbound,
             &format!(
                 "Paired {who}. This account can now talk to OpenShield in this chat. Use /new for a fresh session, /help for commands."
             ),
         )
         .await
+    }
+
+    /// Delete the message that holds a pairing code, then answer. Not as a
+    /// reply: there is nothing left to reply to.
+    async fn delete_and_send(&self, inbound: &Inbound, text: &str) -> Result<()> {
+        if let Some(mid) = &inbound.raw_message_id
+            && let Some(adapter) = self.adapters.get(&inbound.platform)
+        {
+            let _ = adapter.delete_message(&inbound.dest, mid).await;
+        }
+        self.send(inbound.platform, &inbound.dest, text, None).await
     }
 
     async fn handle_approval_click(
@@ -196,6 +211,9 @@ impl ChannelSupervisor {
         match cmd {
             BuiltinCommand::Pair { code } => self.handle_pair(inbound, &code).await,
             BuiltinCommand::Help => {
+                if !self.require_allowed(inbound).await? {
+                    return Ok(());
+                }
                 self.reply(
                     inbound,
                     "OpenShield commands:\n\
@@ -385,64 +403,71 @@ impl ChannelSupervisor {
             .unwrap_or_else(|_| self.state.config.as_ref().clone());
         let model = config.default_model.clone();
         let (h_tx, mut h_rx) = mpsc::unbounded_channel();
-        let approvals = self.state.approvals.clone();
-        let session_id = session.to_string();
-        let message = message.to_string();
-        // HarnessEngine + rusqlite MemoryStore are !Send; same pattern as api::ws.
-        let join = tokio::task::spawn_blocking(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
-                    let _ = h_tx.send(crate::harness::HarnessEvent::Error(format!(
-                        "failed to start harness runtime: {e}"
-                    )));
-                    return;
+        // The turn runs on a blocking thread, which dropping this future does
+        // not stop: it ends when `_running` is dropped, or when serve ends.
+        let (_running, dropped) = tokio::sync::oneshot::channel::<()>();
+        let mut stopping = self.stopping.subscribe();
+        crate::api::ws::spawn_harness_turn(
+            config,
+            model,
+            session.to_string(),
+            message.to_string(),
+            h_tx,
+            self.state.approvals.clone(),
+            async move {
+                tokio::select! {
+                    _ = dropped => {}
+                    _ = stopping.wait_for(|stop| *stop) => {}
                 }
-            };
-            rt.block_on(crate::api::ws::run_harness_turn(
-                config,
-                model,
-                session_id,
-                message,
-                h_tx,
-                approvals,
-                std::future::pending(),
-            ));
-        });
+            },
+        );
         let mut body = String::new();
+        let mut done = false;
         while let Some(ev) = h_rx.recv().await {
             use crate::harness::HarnessEvent as HE;
             match ev {
-                HE::Chunk(t) | HE::FollowUp(t) => body.push_str(&t),
+                HE::Chunk(t) => body.push_str(&t),
+                // The whole final text again, as a rule already streamed in
+                // chunks (see `api::ws::TurnMapper`).
+                HE::FollowUp(t) if !body.contains(t.trim()) => body.push_str(&t),
+                // What the model says after a tool is a paragraph of its own.
+                HE::ToolResult { .. } if !body.is_empty() && !body.ends_with('\n') => {
+                    body.push_str("\n\n");
+                }
                 HE::Error(e) => {
                     if !body.is_empty() {
                         body.push('\n');
                     }
                     body.push_str(&format!("Error: {e}"));
                 }
+                HE::Done => done = true,
                 _ => {}
             }
         }
-        let _ = join.await;
-        Ok(body)
+        if !done && *self.stopping.borrow() {
+            body.push_str("\n\nStopped before it was finished: OpenShield is shutting down.");
+        }
+        Ok(body.trim().to_string())
     }
 
     async fn reply(&self, inbound: &Inbound, text: &str) -> Result<()> {
-        let Some(adapter) = self.adapters.get(&inbound.platform) else {
+        let reply_to = inbound.raw_message_id.clone();
+        self.send(inbound.platform, &inbound.dest, text, reply_to)
+            .await
+    }
+
+    async fn send(
+        &self,
+        platform: Platform,
+        dest: &Destination,
+        text: &str,
+        reply_to: Option<String>,
+    ) -> Result<()> {
+        let Some(adapter) = self.adapters.get(&platform) else {
             return Ok(());
         };
-        adapter
-            .send(
-                &inbound.dest,
-                Outbound {
-                    text: redact_outbound(text),
-                    reply_to: inbound.raw_message_id.clone(),
-                },
-            )
-            .await
+        let text = redact_outbound(text);
+        adapter.send(dest, Outbound { text, reply_to }).await
     }
 
     async fn on_approval_event(&self, ev: serde_json::Value) {
@@ -508,7 +533,20 @@ impl ChannelSupervisor {
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(id.clone(), (platform, handle));
                 }
-                Err(e) => warn!("failed to send approval card on {platform}: {e:#}"),
+                Err(e) => {
+                    warn!("failed to send approval card on {platform}: {e:#}");
+                    // Nobody in this chat can answer what they were not
+                    // shown, so do not leave the turn waiting for it.
+                    self.state.approvals.resolve(&id, ApprovalDecision::Reject);
+                    let text = format!(
+                        "Refused a `{}` call: it needs approval and could not be shown here in \
+                         full. Ask for it in smaller steps, or run it from another client.",
+                        view.tool
+                    );
+                    if let Err(e) = self.send(platform, &dest, &text, None).await {
+                        warn!("failed to report the refused call on {platform}: {e:#}");
+                    }
+                }
             }
         } else if typ == "approval_res" {
             let id = data
@@ -545,19 +583,48 @@ impl ChannelSupervisor {
     }
 }
 
+/// The running supervisor.
+pub struct Channels {
+    shutdown: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Channels {
+    /// Stop the running turns and wait briefly until the last replies are out.
+    pub async fn stop(self) {
+        let _ = self.shutdown.send(true);
+        let _ = tokio::time::timeout(REPLY_GRACE, self.task).await;
+    }
+}
+
+/// How long replies may take to go out once serve is ending.
+const REPLY_GRACE: Duration = Duration::from_secs(3);
+
 /// Spawn the supervisor if any channel is enabled and has a resolved token.
-/// Returns a shutdown sender the caller should fire when serve exits.
-pub fn spawn(state: AppState) -> Option<watch::Sender<bool>> {
+/// The caller should [`Channels::stop`] it when serve exits.
+pub fn spawn(state: AppState) -> Option<Channels> {
     if !channels_configured(&state.config) {
         return None;
     }
-    let (tx, rx) = watch::channel(false);
-    tokio::spawn(async move {
-        if let Err(e) = run(state, rx).await {
-            error!("channel supervisor exited: {e:#}");
+    let (shutdown, rx) = watch::channel(false);
+    let on_signal = shutdown.clone();
+    let task = tokio::spawn(async move {
+        // Stop the turns at the signal, not only once the API has closed.
+        let signal = async {
+            crate::shutdown::requested().await;
+            let _ = on_signal.send(true);
+            std::future::pending::<()>().await
+        };
+        tokio::select! {
+            result = run(state, rx) => {
+                if let Err(e) = result {
+                    error!("channel supervisor exited: {e:#}");
+                }
+            }
+            _ = signal => {}
         }
     });
-    Some(tx)
+    Some(Channels { shutdown, task })
 }
 
 /// True when the config asks for a channel, even if the feature is off.
@@ -675,17 +742,16 @@ async fn run(state: AppState, mut shutdown: watch::Receiver<bool>) -> Result<()>
 
     let (in_tx, mut in_rx) = mpsc::channel::<Inbound>(64);
     for adapter in adapters.values() {
-        let tx = in_tx.clone();
-        let shutdown = shutdown.clone();
-        let adapter = adapter.clone();
-        tokio::spawn(async move {
-            if let Err(e) = adapter.start(tx, shutdown).await {
-                error!("{} adapter stopped: {e:#}", adapter.platform());
-            }
-        });
+        tokio::spawn(keep_running(
+            adapter.clone(),
+            in_tx.clone(),
+            shutdown.clone(),
+            FIRST_RETRY,
+        ));
     }
     drop(in_tx);
 
+    let mut turns = tokio::task::JoinSet::new();
     let turn_permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_INBOUND));
     let mut events = state.approvals.subscribe();
     loop {
@@ -702,13 +768,9 @@ async fn run(state: AppState, mut shutdown: watch::Receiver<bool>) -> Result<()>
                 // approval card and the click that resolves it.
                 let supervisor = supervisor.clone();
                 let permits = turn_permits.clone();
-                tokio::spawn(async move {
-                    let Ok(_permit) = permits.acquire_owned().await else {
-                        return;
-                    };
-                    supervisor.handle_inbound(inbound).await;
-                });
+                turns.spawn(async move { supervisor.handle_queued(inbound, &permits).await });
             }
+            Some(_) = turns.join_next() => {}
             ev = events.recv() => {
                 match ev {
                     Ok(ev) => supervisor.on_approval_event(ev).await,
@@ -719,7 +781,68 @@ async fn run(state: AppState, mut shutdown: watch::Receiver<bool>) -> Result<()>
         }
     }
     info!("channel supervisor shutting down");
+    // The turns stop and answer with what they have. Approval cards still
+    // open are marked as over. Dropping `turns` ends whatever is left.
+    let _ = supervisor.stopping.send_replace(true);
+    let _ = tokio::time::timeout(REPLY_GRACE, async {
+        loop {
+            tokio::select! {
+                biased;
+                Ok(ev) = events.recv() => supervisor.on_approval_event(ev).await,
+                ended = turns.join_next() => {
+                    if ended.is_none() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await;
     Ok(())
+}
+
+const FIRST_RETRY: Duration = Duration::from_secs(2);
+const LONGEST_RETRY: Duration = Duration::from_secs(60);
+
+/// Run an adapter until shutdown, starting it again when it fails: on a phone
+/// or right after boot there is often no network yet.
+async fn keep_running(
+    adapter: Arc<dyn ChannelAdapter>,
+    tx: mpsc::Sender<Inbound>,
+    mut shutdown: watch::Receiver<bool>,
+    first_retry: Duration,
+) {
+    let platform = adapter.platform();
+    let mut delay = first_retry;
+    loop {
+        let began = tokio::time::Instant::now();
+        // On a task of its own, so that a panic in a platform library counts
+        // as a failure too.
+        let (this, tx, stop) = (adapter.clone(), tx.clone(), shutdown.clone());
+        let ended = tokio::spawn(async move { this.start(tx, stop).await }).await;
+        if *shutdown.borrow() {
+            return;
+        }
+        let why = match ended {
+            Ok(Ok(())) => "it ended".to_string(),
+            Ok(Err(e)) if e.is::<PermanentFailure>() => {
+                error!("{platform} adapter stopped: {e:#}. Fix this and restart openshield serve");
+                return;
+            }
+            Ok(Err(e)) => format!("{e:#}"),
+            Err(e) => e.to_string(),
+        };
+        // It worked for a while: this is a new problem.
+        if began.elapsed() > LONGEST_RETRY {
+            delay = first_retry;
+        }
+        error!("{platform} adapter stopped: {why}. Trying again in {delay:?}");
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = shutdown.changed() => return,
+        }
+        delay = (delay * 2).min(LONGEST_RETRY);
+    }
 }
 
 /// Inbound messages handled at once across all channels.
@@ -739,11 +862,34 @@ mod tests {
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+    type Start = fn() -> Result<()>;
+
     struct MockAdapter {
         platform: Platform,
         sent: Arc<StdMutex<Vec<String>>>,
         deleted: Arc<StdMutex<Vec<String>>>,
         approvals: Arc<StdMutex<Vec<String>>>,
+        /// Whether each sent message was a reply.
+        replies: StdMutex<Vec<bool>>,
+        cards_fail: bool,
+        /// What `start` does, one entry a call; then it runs until shutdown.
+        starts: StdMutex<Vec<Start>>,
+        started: AtomicU64,
+    }
+
+    impl MockAdapter {
+        fn new(platform: Platform) -> Self {
+            Self {
+                platform,
+                sent: Default::default(),
+                deleted: Default::default(),
+                approvals: Default::default(),
+                replies: Default::default(),
+                cards_fail: false,
+                starts: Default::default(),
+                started: AtomicU64::new(0),
+            }
+        }
     }
 
     #[async_trait::async_trait]
@@ -754,12 +900,19 @@ mod tests {
         async fn start(
             &self,
             _tx: mpsc::Sender<Inbound>,
-            _shutdown: watch::Receiver<bool>,
+            mut shutdown: watch::Receiver<bool>,
         ) -> Result<()> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            let next = self.starts.lock().unwrap().pop();
+            if let Some(outcome) = next {
+                return outcome();
+            }
+            let _ = shutdown.wait_for(|stop| *stop).await;
             Ok(())
         }
         async fn send(&self, _dest: &Destination, msg: Outbound) -> Result<()> {
             self.sent.lock().unwrap().push(msg.text);
+            self.replies.lock().unwrap().push(msg.reply_to.is_some());
             Ok(())
         }
         async fn send_approval(
@@ -767,6 +920,7 @@ mod tests {
             dest: &Destination,
             req: &ApprovalView,
         ) -> Result<ApprovalHandle> {
+            anyhow::ensure!(!self.cards_fail, "too long");
             self.approvals.lock().unwrap().push(req.id.clone());
             Ok(ApprovalHandle {
                 dest: dest.clone(),
@@ -843,10 +997,8 @@ mod tests {
         let (state, _) = test_state(&memory);
         let sent = Arc::new(StdMutex::new(Vec::new()));
         let adapter = Arc::new(MockAdapter {
-            platform: Platform::Telegram,
             sent: sent.clone(),
-            deleted: Arc::new(StdMutex::new(Vec::new())),
-            approvals: Arc::new(StdMutex::new(Vec::new())),
+            ..MockAdapter::new(Platform::Telegram)
         });
         let sup = make_supervisor(state, allow, adapter);
         sup.handle_inbound(inbound(
@@ -869,10 +1021,9 @@ mod tests {
         let sent = Arc::new(StdMutex::new(Vec::new()));
         let deleted = Arc::new(StdMutex::new(Vec::new()));
         let adapter = Arc::new(MockAdapter {
-            platform: Platform::Telegram,
             sent: sent.clone(),
             deleted: deleted.clone(),
-            approvals: Arc::new(StdMutex::new(Vec::new())),
+            ..MockAdapter::new(Platform::Telegram)
         });
         let sup = make_supervisor(state, allow, adapter);
 
@@ -918,10 +1069,8 @@ mod tests {
         auth.store_pair_token("code".into(), expires);
         let sent = Arc::new(StdMutex::new(Vec::new()));
         let adapter = Arc::new(MockAdapter {
-            platform: Platform::Telegram,
             sent: sent.clone(),
-            deleted: Arc::new(StdMutex::new(Vec::new())),
-            approvals: Arc::new(StdMutex::new(Vec::new())),
+            ..MockAdapter::new(Platform::Telegram)
         });
         let sup = make_supervisor(state, allow, adapter);
         sup.handle_inbound(inbound(
@@ -943,10 +1092,8 @@ mod tests {
         let (state, _) = test_state(&memory);
         let sent = Arc::new(StdMutex::new(Vec::new()));
         let adapter = Arc::new(MockAdapter {
-            platform: Platform::Telegram,
             sent: sent.clone(),
-            deleted: Arc::new(StdMutex::new(Vec::new())),
-            approvals: Arc::new(StdMutex::new(Vec::new())),
+            ..MockAdapter::new(Platform::Telegram)
         });
         let sup = make_supervisor(state, allow, adapter);
         sup.allowlist.add(Platform::Telegram, "100").unwrap();
@@ -973,10 +1120,8 @@ mod tests {
         let approvals = Arc::new(StdMutex::new(Vec::new()));
         (
             Arc::new(MockAdapter {
-                platform,
-                sent: Arc::new(StdMutex::new(Vec::new())),
-                deleted: Arc::new(StdMutex::new(Vec::new())),
                 approvals: approvals.clone(),
+                ..MockAdapter::new(platform)
             }),
             approvals,
         )
@@ -1091,5 +1236,287 @@ mod tests {
             dc_cards.lock().unwrap().is_empty(),
             "Discord must not get a Telegram card"
         );
+    }
+
+    fn pair(user: &str, code: &str, is_dm: bool) -> Inbound {
+        inbound(InboundKind::Pair { code: code.into() }, user, is_dm)
+    }
+
+    #[tokio::test]
+    async fn strangers_cannot_use_up_pairing_for_the_others() {
+        let (memory, allow) = temp_paths();
+        let (state, auth) = test_state(&memory);
+        auth.store_pair_token(
+            "good".into(),
+            chrono::Utc::now() + chrono::Duration::seconds(120),
+        );
+        let (adapter, _) = mock(Platform::Telegram);
+        let sup = make_supervisor(state, allow, adapter);
+        for _ in 0..6 {
+            sup.handle_inbound(pair("stranger", "guess", true)).await;
+        }
+        sup.handle_inbound(pair("100", "good", true)).await;
+        assert!(sup.allowlist.is_allowed(Platform::Telegram, "100"));
+        assert!(auth.allow_pair(), "the API's budget is untouched");
+    }
+
+    #[tokio::test]
+    async fn the_answer_to_a_deleted_pairing_code_is_not_a_reply() {
+        let (memory, allow) = temp_paths();
+        let (state, auth) = test_state(&memory);
+        auth.store_pair_token(
+            "good".into(),
+            chrono::Utc::now() + chrono::Duration::seconds(120),
+        );
+        let (adapter, _) = mock(Platform::Telegram);
+        let sup = make_supervisor(state, allow, adapter.clone());
+        sup.handle_inbound(pair("100", "good", true)).await;
+        assert!(adapter.sent.lock().unwrap()[0].starts_with("Paired"));
+        assert_eq!(*adapter.replies.lock().unwrap(), [false]);
+        // A code that is not ours, in a group: none of our business.
+        sup.handle_inbound(pair("100", "for another bot", false))
+            .await;
+        assert_eq!(adapter.sent.lock().unwrap().len(), 1);
+        assert_eq!(adapter.deleted.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn help_is_for_paired_users() {
+        let (memory, allow) = temp_paths();
+        let (state, _) = test_state(&memory);
+        let (adapter, _) = mock(Platform::Telegram);
+        let sup = make_supervisor(state, allow, adapter.clone());
+        let help = InboundKind::Command(BuiltinCommand::Help);
+        sup.handle_inbound(inbound(help.clone(), "100", false))
+            .await;
+        assert!(adapter.sent.lock().unwrap().is_empty());
+        sup.allowlist.add(Platform::Telegram, "100").unwrap();
+        sup.handle_inbound(inbound(help, "100", false)).await;
+        assert!(adapter.sent.lock().unwrap()[0].contains("/new"));
+    }
+
+    /// An approval of session "s" that waits for an answer, and its id.
+    async fn pending_approval(state: &AppState) -> (tokio::task::JoinHandle<bool>, String) {
+        let approvals = state.approvals.clone();
+        let waiting = tokio::spawn(async move {
+            let request = crate::harness::ApprovalRequest {
+                tool_name: "terminal".into(),
+                args: "{}".into(),
+                risk: crate::security::RiskLevel::High,
+                reason: "test".into(),
+            };
+            approvals.request("s".into(), request).await
+        });
+        loop {
+            if let Some(view) = state.approvals.pending_list().first() {
+                return (waiting, view.id.clone());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_that_cannot_be_shown_is_refused_at_once() {
+        let (memory, allow) = temp_paths();
+        let (state, _) = test_state(&memory);
+        let adapter = Arc::new(MockAdapter {
+            cards_fail: true,
+            ..MockAdapter::new(Platform::Telegram)
+        });
+        let sup = make_supervisor(state.clone(), allow, adapter.clone());
+        sup.dest_by_session
+            .lock()
+            .unwrap()
+            .insert("s".into(), (Platform::Telegram, Destination::chat("99")));
+        let mut events = state.approvals.subscribe();
+        let (waiting, _) = pending_approval(&state).await;
+        sup.on_approval_event(events.recv().await.unwrap()).await;
+        let approved = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("no wait for an answer that cannot come")
+            .unwrap();
+        assert!(!approved);
+        assert!(adapter.sent.lock().unwrap()[0].contains("Refused"));
+    }
+
+    #[tokio::test]
+    async fn an_approval_click_does_not_wait_for_a_free_turn() {
+        let (memory, allow) = temp_paths();
+        let (state, _) = test_state(&memory);
+        let (adapter, _) = mock(Platform::Telegram);
+        let sup = make_supervisor(state.clone(), allow, adapter);
+        sup.allowlist.add(Platform::Telegram, "100").unwrap();
+        let (waiting, approval_id) = pending_approval(&state).await;
+        let click = InboundKind::ApprovalClick {
+            approval_id,
+            decision: ButtonDecision::Approve,
+        };
+        let no_room = tokio::sync::Semaphore::new(0);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            sup.handle_queued(inbound(click, "100", true), &no_room),
+        )
+        .await
+        .expect("handled without a permit");
+        assert!(waiting.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_adapter_is_started_again_until_it_works() {
+        let mut mock = MockAdapter::new(Platform::Telegram);
+        mock.starts = StdMutex::new(vec![|| panic!("in a library"), || {
+            anyhow::bail!("no network")
+        }]);
+        let adapter = Arc::new(mock);
+        let (tx, _rx) = mpsc::channel(1);
+        let (stop, shutdown) = watch::channel(false);
+        let running = tokio::spawn(keep_running(
+            adapter.clone(),
+            tx,
+            shutdown,
+            Duration::from_millis(1),
+        ));
+        while adapter.started.load(Ordering::SeqCst) < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(!running.is_finished());
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), running)
+            .await
+            .expect("ends at shutdown")
+            .unwrap();
+        assert_eq!(adapter.started.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_refused_token_is_not_tried_again() {
+        let mut mock = MockAdapter::new(Platform::Discord);
+        mock.starts = StdMutex::new(vec![|| Err(PermanentFailure("refused").into())]);
+        let adapter = Arc::new(mock);
+        let (tx, _rx) = mpsc::channel(1);
+        let (_stop, shutdown) = watch::channel(false);
+        let wait = Duration::from_millis(1);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            keep_running(adapter.clone(), tx, shutdown, wait),
+        )
+        .await
+        .expect("gives up");
+        assert_eq!(adapter.started.load(Ordering::SeqCst), 1);
+    }
+
+    /// A model on loopback that gives `answers` in order and then never
+    /// answers again. The receiver gets `true` for each request and `false`
+    /// when a request that is left waiting is given up.
+    async fn model(answers: Vec<serde_json::Value>) -> (String, mpsc::UnboundedReceiver<bool>) {
+        struct GivenUp(mpsc::UnboundedSender<bool>);
+        impl Drop for GivenUp {
+            fn drop(&mut self) {
+                let _ = self.0.send(false);
+            }
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let answers = Arc::new(StdMutex::new(std::collections::VecDeque::from(answers)));
+        let app = axum::Router::new().fallback(move || {
+            let (tx, answers) = (tx.clone(), answers.clone());
+            async move {
+                let _ = tx.send(true);
+                let next = answers.lock().unwrap().pop_front();
+                let Some(message) = next else {
+                    let _given_up = GivenUp(tx);
+                    return std::future::pending().await;
+                };
+                axum::Json(serde_json::json!({
+                    "id": "m", "object": "chat.completion", "created": 0, "model": "m",
+                    "choices": [{ "index": 0, "message": message }],
+                }))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, rx)
+    }
+
+    /// A supervisor with user "100" paired, whose turns go to `base_url`.
+    fn supervisor_with_model(base_url: String) -> (Arc<ChannelSupervisor>, Arc<MockAdapter>) {
+        let (memory, allow) = temp_paths();
+        let (mut state, _) = test_state(&memory);
+        let dir = memory.parent().unwrap().join("config");
+        let mut config = (*state.config).clone();
+        config.default_model = "m".into();
+        config.providers = [(
+            "local".to_string(),
+            crate::config::ProviderConfig {
+                base_url,
+                api_key: "test-key".into(),
+                models: vec![],
+                kind: crate::config::ProviderKind::OpenAiCompatible,
+                headers: HashMap::new(),
+                env_file: None,
+            },
+        )]
+        .into();
+        config.save_to_dir(&dir).unwrap();
+        state.config = Arc::new(config);
+        state.config_dir = Some(dir);
+        let (adapter, _) = mock(Platform::Telegram);
+        let sup = make_supervisor(state, allow, adapter.clone());
+        sup.allowlist.add(Platform::Telegram, "100").unwrap();
+        (Arc::new(sup), adapter)
+    }
+
+    fn message(text: &str) -> Inbound {
+        inbound(InboundKind::Message { text: text.into() }, "100", true)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_is_sent_once_with_its_rounds_apart() {
+        let (url, _requests) = model(vec![
+            serde_json::json!({
+                "role": "assistant",
+                "content": "Let me look.",
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": { "name": "no_such_tool", "arguments": "{}" }
+                }]
+            }),
+            serde_json::json!({ "role": "assistant", "content": "The answer is 42." }),
+        ])
+        .await;
+        let (sup, adapter) = supervisor_with_model(url);
+        sup.handle_inbound(message("what is it")).await;
+        assert_eq!(
+            *adapter.sent.lock().unwrap(),
+            ["Let me look.\n\nThe answer is 42."]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_ends_when_serve_stops_or_its_task_is_dropped() {
+        let (url, mut requests) = model(vec![]).await;
+        let (sup, adapter) = supervisor_with_model(url);
+        let limit = Duration::from_secs(20);
+        let mut next = async || tokio::time::timeout(limit, requests.recv()).await.unwrap();
+
+        let turn = tokio::spawn({
+            let sup = sup.clone();
+            async move { sup.run_turn("dropped", "hello").await }
+        });
+        assert_eq!(next().await, Some(true));
+        turn.abort();
+        assert_eq!(next().await, Some(false), "the model request was given up");
+
+        let turn = tokio::spawn({
+            let sup = sup.clone();
+            async move { sup.handle_inbound(message("hello")).await }
+        });
+        assert_eq!(next().await, Some(true));
+        sup.stopping.send_replace(true);
+        assert_eq!(next().await, Some(false));
+        tokio::time::timeout(limit, turn).await.unwrap().unwrap();
+        let sent = adapter.sent.lock().unwrap();
+        assert!(sent[0].contains("shutting down"), "{sent:?}");
     }
 }
