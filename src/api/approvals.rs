@@ -71,6 +71,7 @@ struct PendingApproval {
     id: String,
     session: String,
     risk: String,
+    allow_always: bool,
     tool: String,
     args: serde_json::Value,
     reason: String,
@@ -85,6 +86,8 @@ pub struct PendingApprovalView {
     pub id: String,
     pub session: String,
     pub risk: String,
+    /// Whether `approve_always` is more than a plain yes for this call.
+    pub allow_always: bool,
     pub tool: String,
     pub args: serde_json::Value,
     pub reason: String,
@@ -188,6 +191,7 @@ impl ApprovalsState {
                 id: p.id.clone(),
                 session: p.session.clone(),
                 risk: p.risk.clone(),
+                allow_always: p.allow_always,
                 tool: p.tool.clone(),
                 args: p.args.clone(),
                 reason: p.reason.clone(),
@@ -204,6 +208,7 @@ impl ApprovalsState {
     pub async fn request(&self, session: String, req: ApprovalRequest) -> bool {
         let id = uuid::Uuid::new_v4().to_string();
         let risk = format!("{:?}", req.risk).to_lowercase();
+        let allow_always = req.risk.allows_always();
         let args = serde_json::from_str(&req.args)
             .unwrap_or_else(|_| serde_json::Value::String(req.args.clone()));
         let (tx, rx) = oneshot::channel();
@@ -218,6 +223,7 @@ impl ApprovalsState {
                     id: id.clone(),
                     session: session.clone(),
                     risk: risk.clone(),
+                    allow_always,
                     tool: req.tool_name.clone(),
                     args: args.clone(),
                     reason: req.reason.clone(),
@@ -240,6 +246,7 @@ impl ApprovalsState {
             "data": {
                 "id": id,
                 "risk": risk,
+                "allow_always": allow_always,
                 "tool": req.tool_name,
                 "args": args,
                 "reason": req.reason,
@@ -254,13 +261,17 @@ impl ApprovalsState {
             session: &session,
             armed: true,
         };
-        let (decision, timed_out) = match tokio::time::timeout(self.timeout, rx).await {
+        let (mut decision, timed_out) = match tokio::time::timeout(self.timeout, rx).await {
             Ok(Ok(d)) => (d, false),
             // Timeout or resolver task died — deny (design doc §6).
             _ => (ApprovalDecision::Reject, true),
         };
         abandoned.armed = false;
         drop(abandoned);
+        // An "always" about a critical call is a yes to that call alone.
+        if decision == ApprovalDecision::ApproveAlways && !allow_always {
+            decision = ApprovalDecision::Approve;
+        }
 
         // Whatever the outcome, the request is no longer pending.
         self.pending
@@ -376,7 +387,8 @@ impl Default for ApprovalsState {
 ///   a High/Critical call arrives — the user closed the app mid-turn — the
 ///   call is denied: nobody is there to approve it.
 /// - `approve_always` decisions short-circuit per (session, tool), except
-///   for Critical-risk calls, which are always shown.
+///   for Critical-risk calls (sudo and sensitive paths among them), which are
+///   always shown (`allow_always` is false in their request).
 pub fn make_gate(approvals: Arc<ApprovalsState>, session: String) -> ApprovalGate {
     Arc::new(move |req| {
         let approvals = approvals.clone();
@@ -391,11 +403,9 @@ pub fn make_gate(approvals: Arc<ApprovalsState>, session: String) -> ApprovalGat
                 return false;
             }
             // "Always" was said about an ordinary call to this tool. It does
-            // not carry over to a critical one (`rm -rf`, a pipe to a
-            // shell): those are shown every time.
-            if req.risk < crate::security::RiskLevel::Critical
-                && approvals.is_approved_always(&session, &req.tool_name)
-            {
+            // not carry over to a critical one (`rm -rf`, sudo, a sensitive
+            // path): those are shown every time.
+            if req.risk.allows_always() && approvals.is_approved_always(&session, &req.tool_name) {
                 return true;
             }
             approvals.request(session, req).await
@@ -641,6 +651,60 @@ mod tests {
         assert_eq!(pending[0].session, "sess-5");
         assert!(state.resolve(&pending[0].id, ApprovalDecision::Reject));
         assert!(!other_call.await.unwrap());
+    }
+
+    /// Answer the one pending request once it shows up.
+    async fn answer(state: &ApprovalsState, decision: ApprovalDecision) -> PendingApprovalView {
+        for _ in 0..500 {
+            if let Some(view) = state.pending_list().pop() {
+                assert!(state.resolve(&view.id, decision));
+                return view;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("nothing was asked");
+    }
+
+    #[tokio::test]
+    async fn always_does_not_cover_sudo_or_sensitive_paths() {
+        use crate::security::{SecurityConfig, SecurityDecision, SecurityEngine};
+        let mut config = SecurityConfig::default();
+        config
+            .tool_permissions
+            .insert("terminal".into(), crate::security::PermissionLevel::Ask);
+        let engine = SecurityEngine::new(config).unwrap();
+        let request = |args: &str| match engine.check_tool_call("terminal", args) {
+            SecurityDecision::RequireApproval { reason, risk_level } => ApprovalRequest {
+                tool_name: "terminal".to_string(),
+                args: args.to_string(),
+                risk: risk_level,
+                reason,
+            },
+            other => panic!("{args}: {other:?}"),
+        };
+        let state = Arc::new(ApprovalsState::with_timeout(Duration::from_secs(10)));
+        state.client_connected();
+        let gate = make_gate(state.clone(), "sess".to_string());
+
+        // "Always" on a sudo call allows that call and nothing after it.
+        let (allowed, view) = tokio::join!(
+            gate(request("sudo id")),
+            answer(&state, ApprovalDecision::ApproveAlways)
+        );
+        assert!(allowed && !view.allow_always);
+        let (allowed, view) = tokio::join!(
+            gate(request("ls")),
+            answer(&state, ApprovalDecision::ApproveAlways)
+        );
+        assert!(allowed && view.allow_always);
+        assert!(gate(request("ls -a")).await, "covered by the always");
+        for args in ["sudo id", "cat ~/.ssh/id_rsa"] {
+            let (allowed, _) = tokio::join!(
+                gate(request(args)),
+                answer(&state, ApprovalDecision::Reject)
+            );
+            assert!(!allowed, "{args}");
+        }
     }
 
     #[test]
