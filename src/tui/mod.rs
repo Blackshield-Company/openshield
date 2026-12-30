@@ -1813,13 +1813,15 @@ pub async fn run(config: Config) -> Result<()> {
     }
     let mut last_tick = Instant::now();
 
-    // A closed window or a kill must not leave a command running behind it.
+    // A closed window or a kill quits like the user does, so that no command
+    // is left running behind it.
     tokio::spawn(async {
         let signal = crate::mcp::session::termination_signal().await;
+        SIGNAL.store(signal, std::sync::atomic::Ordering::SeqCst);
+        // The event loop does not look while a command of its own blocks it.
+        tokio::time::sleep(Duration::from_secs(10)).await;
         crate::process::kill_all();
         restore_terminal();
-        let stop_mcp = crate::mcp::session::shared();
-        let _ = tokio::time::timeout(Duration::from_secs(5), stop_mcp.shutdown()).await;
         std::process::exit(128 + signal);
     });
 
@@ -1830,6 +1832,13 @@ pub async fn run(config: Config) -> Result<()> {
 
     // Cleanup MCP connections
     app.shutdown_mcp().await;
+
+    let signal = SIGNAL.load(std::sync::atomic::Ordering::SeqCst);
+    if signal != 0 {
+        crate::process::kill_all();
+        restore_terminal();
+        std::process::exit(128 + signal);
+    }
 
     // Disable mouse capture before restoring terminal
     if app.mouse_enabled {
@@ -1844,6 +1853,9 @@ pub async fn run(config: Config) -> Result<()> {
     execute!(out, Show, LeaveAlternateScreen)?;
     result
 }
+
+/// The signal that asked the TUI to quit, 0 for none.
+static SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// True while the TUI owns the terminal.
 static TUI_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2281,7 +2293,7 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
                 }
             }
         }
-        if app.should_exit {
+        if app.should_exit || SIGNAL.load(std::sync::atomic::Ordering::SeqCst) != 0 {
             break;
         }
     }
