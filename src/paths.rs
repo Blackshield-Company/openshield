@@ -92,25 +92,28 @@ fn configured_dir(base: Base) -> Option<PathBuf> {
 /// to 1.2.2 always took it literally, so a file that only exists there is used.
 pub fn resolve_user_path(path: &str) -> PathBuf {
     #[cfg(all(unix, not(target_os = "android")))]
-    {
-        const PREFIX: &str = "~/.config/openshield";
-        if let Some(rest) = path.strip_prefix(PREFIX)
-            && (rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\'))
-            && let Some(dir) = config_dir()
-        {
-            let rest = rest.trim_start_matches(['/', '\\']);
-            let configured = if rest.is_empty() { dir } else { dir.join(rest) };
-            // Unit tests must not find the files of whoever runs them.
-            if !cfg!(test) && !configured.exists() {
-                let literal = PathBuf::from(shellexpand::tilde(path).as_ref());
-                if literal.exists() {
-                    return literal;
-                }
+    if let Some(configured) = in_config_dir(path) {
+        // Unit tests must not find the files of whoever runs them.
+        if !cfg!(test) && !configured.exists() {
+            let literal = PathBuf::from(shellexpand::tilde(path).as_ref());
+            if literal.exists() {
+                return literal;
             }
-            return configured;
         }
+        return configured;
     }
     PathBuf::from(shellexpand::tilde(path).as_ref())
+}
+
+/// Where `~/.config/openshield/...` is under [`config_dir`], on every system.
+/// None for any other path.
+pub(crate) fn in_config_dir(path: &str) -> Option<PathBuf> {
+    let rest = path.strip_prefix("~/.config/openshield")?;
+    if !rest.is_empty() && !rest.starts_with(['/', '\\']) {
+        return None;
+    }
+    let rest = rest.trim_start_matches(['/', '\\']);
+    config_dir().map(|dir| if rest.is_empty() { dir } else { dir.join(rest) })
 }
 
 /// Move the files older versions kept under `~/Library` on macOS into the

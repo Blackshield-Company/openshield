@@ -1323,13 +1323,35 @@ fn may_start_elsewhere(tool_name: &str, view: &str) -> bool {
 
 /// True when any view names `path` or something under it.
 fn names_path(tool_name: &str, views: &[String], path: &str) -> bool {
-    let expanded = shellexpand::tilde(path).to_string();
+    let views: Vec<String> = views.iter().map(|view| comparable(view)).collect();
+    // On Windows `~/.config/openshield` and the folder that holds
+    // config.toml are two places.
     let resolved = crate::paths::resolve_user_path(path);
-    let resolved_text = resolved.to_string_lossy();
-    let needles = [path, expanded.as_str(), &resolved_text];
+    let configured = crate::paths::in_config_dir(path).filter(|dir| *dir != resolved);
+    names_path_at(tool_name, &views, path, &resolved)
+        || configured.is_some_and(|dir| names_path_at(tool_name, &views, path, &dir))
+}
+
+/// `text` in the form paths are compared in: Windows takes `\` for `/` and
+/// ignores case.
+fn comparable(text: &str) -> String {
+    if cfg!(windows) {
+        text.replace('\\', "/").to_lowercase()
+    } else {
+        text.to_string()
+    }
+}
+
+fn names_path_at(tool_name: &str, views: &[String], path: &str, resolved: &Path) -> bool {
+    let needles = [
+        comparable(path),
+        comparable(&shellexpand::tilde(path)),
+        comparable(&resolved.to_string_lossy()),
+    ];
     // Started inside the folder, a bare file name is enough.
-    let inside = std::env::current_dir().is_ok_and(|here| {
-        std::fs::canonicalize(&resolved)
+    let here = std::env::current_dir().and_then(std::fs::canonicalize);
+    let inside = here.is_ok_and(|here| {
+        std::fs::canonicalize(resolved)
             .is_ok_and(|real| here.starts_with(&real) || real.parent() == Some(&here))
     });
     // Started in the home folder, or above it, a relative path leads there.
@@ -1349,7 +1371,7 @@ fn names_path(tool_name: &str, views: &[String], path: &str) -> bool {
                 .iter()
                 // In a program that is a regex, not a list of hidden files.
                 .filter(|token| tool_name != "code_execution" || **token != ".*")
-                .any(|token| token_reaches(token, &resolved, elsewhere))
+                .any(|token| token_reaches(token, resolved, elsewhere))
     })
 }
 
@@ -1394,7 +1416,7 @@ fn normalize_components(path: &Path) -> Vec<String> {
                 out.pop();
             }
             std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
-            std::path::Component::Normal(name) => out.push(name.to_string_lossy().into_owned()),
+            std::path::Component::Normal(name) => out.push(comparable(&name.to_string_lossy())),
         }
     }
     out
@@ -1464,18 +1486,30 @@ fn token_reaches(token: &str, sensitive: &Path, elsewhere: bool) -> bool {
     if parts.len() >= 3 && parts[0] == "proc" && parts[2] == "root" {
         parts.drain(..3);
     }
-    if expanded.is_absolute() {
+    // `/c/x`, `/cygdrive/c/x` and `/mnt/c/x` are `C:\x` in a shell there.
+    if cfg!(windows) && token.starts_with('/') {
+        let mount = matches!(parts.first().map(String::as_str), Some("cygdrive" | "mnt")) as usize;
+        if parts.get(mount).is_some_and(|drive| drive.len() == 1) {
+            parts.drain(..=mount);
+        }
+    }
+    // On Windows `/x` has a root and no drive, so it is not "absolute".
+    let leads_there = |real: &Path| {
+        real.starts_with(sensitive)
+            || std::fs::canonicalize(sensitive).is_ok_and(|target| real.starts_with(target))
+    };
+    if expanded.has_root() {
         if covers(&parts, &target) {
             return true;
         }
         // A symlink that points at the sensitive location.
         if let Ok(real) = std::fs::canonicalize(&expanded) {
-            return real.starts_with(sensitive);
+            return leads_there(&real);
         }
         return false;
     }
     if let Ok(real) = std::fs::canonicalize(&expanded)
-        && real.starts_with(sensitive)
+        && leads_there(&real)
     {
         return true;
     }
@@ -2079,6 +2113,50 @@ mod tests {
                 matches!(decision(&engine, "terminal", args), SecurityDecision::Allow),
                 "{args} must stay allowed"
             );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_spellings_reach_the_same_files() {
+        let engine = SecurityEngine::new(SecurityConfig::default()).expect("engine");
+        let home = dirs::home_dir().unwrap().display().to_string();
+        let (drive, below) = home.split_once(':').unwrap();
+        let shell_home = format!("/{}{}", drive.to_lowercase(), below.replace('\\', "/"));
+        let settings = own_settings_file().unwrap().display().to_string();
+        let read = |path: String| serde_json::json!({"operation": "cat", "path": path}).to_string();
+        for (tool, args) in [
+            ("fs", format!(r"read {home}\.ssh\id_rsa")),
+            ("fs", read(format!(r"{home}\.ssh\id_rsa"))),
+            ("fs", read(format!(r"{home}\x\..\.ssh\id_rsa"))),
+            ("fs", read(format!(r"{home}\.SSH\id_rsa").to_uppercase())),
+            ("fs", read(r"~\.ssh\id_rsa".to_string())),
+            (
+                "fs",
+                read(format!("{}/.ssh/id_rsa", home.replace('\\', "/"))),
+            ),
+            ("terminal", format!("cat {shell_home}/.ssh/id_rsa")),
+            ("terminal", format!("cat /mnt{shell_home}/.ssh/id_rsa")),
+            ("terminal", format!("cat {shell_home}/.ss?/id_rsa")),
+            ("fs", format!("write {settings} x")),
+            ("fs", format!("write {} x", settings.to_uppercase())),
+            ("fs", format!("write {} x", settings.replace('\\', "/"))),
+        ] {
+            assert_eq!(
+                held(&engine, tool, &args),
+                Some(RiskLevel::Critical),
+                "{tool} {args}"
+            );
+        }
+        for (tool, args) in [
+            ("fs", format!(r"read {home}\work\src\main.rs")),
+            ("fs", read(format!(r"{home}\work\.npmrc"))),
+            (
+                "grep",
+                serde_json::json!({"pattern": r"\.ssh\b", "path": r"C:\work"}).to_string(),
+            ),
+        ] {
+            assert_eq!(held(&engine, tool, &args), None, "{tool} {args}");
         }
     }
 

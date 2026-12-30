@@ -56,6 +56,7 @@ What to change, for each group, and how to go back: [docs/MIGRATION.md](https://
 - **Sensitive paths apply to every tool** and include cloud, container, GitHub, npm and PyPI credentials. An untouched list from 1.2.2 is updated; a list you edited is not.
 - **sudo, sensitive paths and destructive commands are asked about every time.** "Always" does not cover them, and otherwise holds for one tool in one session. Destructive now includes `git reset --hard`, forced pushes and cleans, writes to disks, and downloads piped into a shell. Yolo mode still runs destructive commands, but not sudo or sensitive paths.
 - **OpenShield asks before it changes its own `config.toml`.** Reading it does not ask.
+- **Sensitive paths hold on Windows** with backslashes, in any letter case and as `/c/...`, and cover the folder Windows keeps `config.toml` in.
 - **An unreadable `security.toml` no longer means the defaults.** The TUI says so and asks before every call; headless runs, the API and the MCP server refuse.
 - **The `safe`, `review` and `readonly` profiles cover every tool,** also custom, plugin and MCP tools.
 - **API sockets follow their token.** When a pairing token expires or is revoked, its open sockets close and the turns and runs on them stop.
@@ -138,6 +139,7 @@ Files and tools
 - **Language servers** cannot hang OpenShield, are restarted after a crash and stop with it.
 - **`openshield watch`** runs on every change, in the watched folder, with quotes and `&&`, and knows npm, Go and Python projects.
 - **`/index`, memory search, the repo map and lint results** handle `%` and `_`, Rust constants, Go functions, renamed files and Windows drive letters.
+- **`fs glob`** takes Windows paths.
 - **Skill triggers** match whole words.
 
 TUI

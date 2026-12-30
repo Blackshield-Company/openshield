@@ -341,6 +341,8 @@ fn cmd_stat(path_str: &str) -> Result<String> {
 /// The directory part of a pattern before the first wildcard, where the walk
 /// starts, and the rest, which is matched against each path below it.
 pub(crate) fn split_glob(expanded: &str) -> (String, String) {
+    #[cfg(windows)]
+    let expanded = &expanded.replace('\\', "/");
     let parts: Vec<&str> = expanded.split('/').collect();
     let first_wild = parts
         .iter()
