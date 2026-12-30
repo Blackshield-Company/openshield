@@ -1,6 +1,6 @@
 # OpenShield packaging drafts
 
-Drafts only. Nothing in this directory has been published.
+Drafts only. Nothing in this directory has been published. The systemd unit in `systemd/` is described in [docs/channels.md](../docs/channels.md).
 
 - Version: 1.2.2
 - License: Apache-2.0
@@ -19,16 +19,11 @@ Drafts only. Nothing in this directory has been published.
 
 The tag archive unpacks to `openshield-1.2.2` (GitHub strips a leading `v`). The source `PKGBUILD` `cd`s there. The release tarball is different: it unpacks to `openshield-<target>/`.
 
-## crates.io exclude
+## crates.io
 
-`Cargo.toml` `exclude` drops `*.whl`, `docs/`, `packaging/`, and `.github/` from the published crate. Kept: `src/`, `build.rs`, `Cargo.toml`, `Cargo.lock`, `README.md`, `LICENSE`, `CHANGELOG.md`.
+`cargo publish` does not work at the moment. The `openshield` crate depends on three crates of this workspace (`crates/openshield-sdk`, `extensions/replay`, `extensions/eval`) by path only, and those are marked `publish = false`. `cargo package` stops with "dependency `openshield-eval` does not specify a version". To publish, the three crates have to be published first and named with a version in the root `Cargo.toml`.
 
-Checked against the build:
-
-- `build.rs` only calls `git` and stamps `OS_GIT_HASH` / `OS_BUILD_DATE`. It does not read `docs/`, `packaging/`, `.github/`, wheels, or pngs. Outside a git checkout it falls back to `unknown`.
-- `README.md` references root `openshield.png` (the only root png). That file is not excluded.
-- `assets/sprites/` is **not** excluded. `blackshield-mercenary.ans` is 7.7K, not large, and `src/tui/sprites.rs` embeds it with `include_str!`. Excluding it would break the build.
-- `assets/openshield_shield.png` (225K) is unused by the build and README. Left in; drop it later if the crate should be smaller.
+`Cargo.toml` `exclude` drops `*.whl`, `docs/`, `packaging/`, and `.github/`. `assets/sprites/` must stay in: `src/tui/sprites.rs` embeds `blackshield-mercenary.ans` with `include_str!`. `build.rs` only calls `git`; outside a git checkout it falls back to `unknown`.
 
 ## Validate
 
@@ -54,26 +49,41 @@ brew audit --new --formula packaging/homebrew/openshield.rb
 
 `brew style` may also want the frozen-string comment (already present). A custom tap may still warn that the formula ships a prebuilt binary; that is intentional and is not a homebrew-core submission.
 
-crates.io:
-
-```bash
-cargo publish --dry-run
-```
-
-Confirm the dry-run file list includes `assets/sprites/blackshield-mercenary.ans`, `openshield.png`, `README.md`, `LICENSE`, `CHANGELOG.md`, `build.rs`, and `src/`, and does not include `*.whl`, `docs/`, `packaging/`, or `.github/`.
-
 `namcap` on a built package may report extra shared libraries. Update `depends=` from that output; do not guess.
 
-## Bump
+## After a release
 
-1. Set `pkgver` in both `PKGBUILD`s, `version` in `openshield.rb`, and the expanded versions in both `.SRCINFO` files.
-2. Replace every release-tarball sha256 and the tag-archive sha256. Homebrew URLs are pinned to `v1.2.2`; update those too (the `PKGBUILD` release URLs follow `pkgver`).
-3. In each AUR directory, run `updpkgsums` to refresh sums. Then `makepkg --printsrcinfo > .SRCINFO`.
-4. Re-run the validate commands above.
+These files follow the last release, not `Cargo.toml`: they hold checksums of published files, so they can only be changed once the release is public. Do it as part of each release. For 2.0.0, once `https://github.com/Blackshield-Company/openshield/releases/tag/v2.0.0` is published:
 
-These files follow the last release, not `Cargo.toml`: the checksums are of published files, so they can only be brought to a version once its release exists. They were at 1.1.1 through three later releases; check them as part of each release.
+1. Fetch the checksums. `SHA256SUMS` covers the release tarballs; the tag archive has to be hashed:
 
-After 1.2.2 the gateways (Discord, Telegram) are no longer in the default features, and the release workflow builds with `--features gateways`. From the next version on, the source `PKGBUILD` needs `cargo build --frozen --release --features gateways` to build what the release tarballs contain.
+   ```bash
+   V=2.0.0
+   R=https://github.com/Blackshield-Company/openshield
+   curl -fsSL "$R/releases/download/v$V/SHA256SUMS"
+   curl -fsSL "$R/archive/refs/tags/v$V.tar.gz" | sha256sum
+   ```
+
+2. `aur/openshield-bin/PKGBUILD`: set `pkgver=2.0.0` and `pkgrel=1`, and both `sha256sums_*` (the two `unknown-linux-gnu` tarballs). Set `depends=(gcc-libs glibc openssl)`: the binary links `libssl.so.3`.
+3. `aur/openshield/PKGBUILD`: set `pkgver=2.0.0` and `pkgrel=1`, and `sha256sums` (the tag archive). The gateways are no longer default features, so also set:
+
+   ```bash
+   depends=(gcc-libs glibc openssl)
+   makedepends=(cargo pkgconf)
+   # build()
+   cargo build --frozen --release --features gateways
+   # check()
+   cargo test --frozen --features gateways
+   ```
+
+4. In each AUR directory, run `makepkg --printsrcinfo > .SRCINFO`. (`updpkgsums` can fill in the sums instead of steps 1 to 3; compare them with `SHA256SUMS`.)
+5. `homebrew/openshield.rb`: set `version "2.0.0"`, `v2.0.0` in the four URLs, and the four `sha256` lines (two `apple-darwin`, two `unknown-linux-gnu` tarballs). The Linux builds need OpenSSL 3: add `depends_on "openssl@3"` inside `on_linux`.
+6. This file: the version and the tag archive in the list at the top, `v1.2.2` and `openshield-1.2.2` below it, and the notes on features and `depends` in the table.
+7. Run the validate commands above, then check that no old version is left:
+
+   ```bash
+   grep -rn '1\.2\.2' packaging/
+   ```
 
 ## Publishing requires synth's approval: AUR account push, tap repo creation, crates.io publish
 
