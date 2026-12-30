@@ -452,22 +452,24 @@ fn line_ending(text: &str) -> &'static str {
 /// a CRLF ending, so text copied from one never matched more than one line of
 /// such a file, and new text got LF endings in the middle of it.
 pub(crate) fn with_line_endings_of(content: &str, old: &str, new: &str) -> (String, String) {
-    let as_given = line_ending(content) == "\n"
-        || old.contains('\r')
-        || new.contains('\r')
-        || (old.contains('\n') && content.contains(old));
-    if as_given {
-        return (old.to_string(), new.to_string());
+    let as_given = (old.to_string(), new.to_string());
+    if line_ending(content) == "\n" || old.contains('\r') || new.contains('\r') {
+        return as_given;
     }
-    (old.replace('\n', "\r\n"), new.replace('\n', "\r\n"))
+    // Looked for in this form first: text that starts with a line break is
+    // also found as given, but behind the CR, which would then stay alone.
+    let crlf = |text: &str| text.replace('\n', "\r\n");
+    if old.contains('\n') && !content.contains(&crlf(old)) && content.contains(old) {
+        return as_given;
+    }
+    (crlf(old), crlf(new))
 }
 
-/// Put an edited file back together. Lines taken from `original` still have
-/// their ending; new ones get the ending the rest of the file has, and the
-/// last one keeps or loses its newline as `final_newline` says.
-fn join_lines_like(original: &str, lines: &[&str], final_newline: bool) -> String {
-    let eol = line_ending(original);
-    let mut out = String::with_capacity(original.len());
+/// Put an edited file back together. Lines taken from the file still have
+/// their ending; new ones get `eol`, and the last one keeps or loses its
+/// newline as `final_newline` says.
+fn join_lines(eol: &str, lines: &[&str], final_newline: bool) -> String {
+    let mut out = String::with_capacity(lines.iter().map(|line| line.len() + 2).sum());
     for line in lines {
         out.push_str(line);
         if !line.ends_with('\n') {
@@ -499,10 +501,27 @@ fn expand_user_path(path: &str) -> String {
 /// hunk made against an older copy would otherwise delete whatever now sits
 /// at those line numbers. The line counts in the headers are not relied on,
 /// because models often get them wrong.
+///
+/// A diff that has CR at the end of some body lines, but not of its headers,
+/// shows the endings of the file: its new lines are then taken as they are.
+/// In any other diff they get the ending most lines of the file have.
 fn apply_hunks(content: &str, diff: &str) -> std::result::Result<(String, usize), String> {
     let hunk_re = Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@").unwrap();
     let diff_lines: Vec<&str> = diff.lines().collect();
-    let mut hunks: Vec<(usize, Vec<&str>)> = Vec::new();
+    let raw_lines: Vec<&str> = diff
+        .split_inclusive('\n')
+        .map(|line| line.strip_suffix('\n').unwrap_or(line))
+        .collect();
+    let shows_endings = raw_lines.iter().any(|line| line.ends_with('\r'))
+        && !raw_lines
+            .iter()
+            .any(|line| line.starts_with("@@") && line.ends_with('\r'));
+    let eol = if shows_endings {
+        "\n"
+    } else {
+        line_ending(content)
+    };
+    let mut hunks: Vec<(usize, Vec<(&str, &str)>)> = Vec::new();
     let mut i = 0;
     while i < diff_lines.len() {
         let Some(header) = hunk_re.captures(diff_lines[i]) else {
@@ -541,7 +560,7 @@ fn apply_hunks(content: &str, diff: &str) -> std::result::Result<(String, usize)
                     i + 1
                 ));
             }
-            body.push(line);
+            body.push((line, raw_lines[i]));
             i += 1;
         }
         hunks.push((start, body));
@@ -575,10 +594,12 @@ fn apply_hunks(content: &str, diff: &str) -> std::result::Result<(String, usize)
         at = *start;
         let mut newline_after = None;
         let mut previous = ' ';
-        for line in body {
+        for (line, raw) in body {
             let mark = line.chars().next().unwrap_or(' ');
-            let text = line.get(1..).unwrap_or("");
+            // `lines` leaves the CR of a last line that has no newline.
+            let text = line.get(1..).unwrap_or("").trim_end_matches('\r');
             match mark {
+                '+' if shows_endings => result.push(&raw[1..]),
                 '+' => result.push(text),
                 '\\' => newline_after = Some(previous == '-'),
                 _ => {
@@ -606,10 +627,7 @@ fn apply_hunks(content: &str, diff: &str) -> std::result::Result<(String, usize)
         }
     }
     result.extend(&file_lines[at..]);
-    Ok((
-        join_lines_like(content, &result, final_newline),
-        hunks.len(),
-    ))
+    Ok((join_lines(eol, &result, final_newline), hunks.len()))
 }
 
 pub struct EditTool;
@@ -820,13 +838,12 @@ impl EditTool {
     /// The diff must be a unified diff with @@ -start,count +start,count @@ headers.
     fn apply_unified_diff(&self, args: &str) -> Result<String> {
         // First line is path, rest is the diff content
-        let mut lines = args.lines();
-        let path = &expand_user_path(lines.next().unwrap_or("").trim());
+        let (path, diff_content) = args.split_once('\n').unwrap_or((args, ""));
+        let path = &expand_user_path(path.trim());
         if path.is_empty() {
             return Ok("Usage: edit diff <path>\n<unified diff content>".to_string());
         }
 
-        let diff_content: String = lines.collect::<Vec<_>>().join("\n");
         if diff_content.trim().is_empty() {
             return Ok("No diff content provided.".to_string());
         }
@@ -834,7 +851,7 @@ impl EditTool {
         let file_content =
             fs::read_to_string(path).with_context(|| format!("Failed to read {}", path))?;
 
-        let (new_content, hunk_count) = match apply_hunks(&file_content, &diff_content) {
+        let (new_content, hunk_count) = match apply_hunks(&file_content, diff_content) {
             Ok(applied) => applied,
             Err(problem) => {
                 return Ok(format!("{problem} No edit was made to {path}."));
@@ -955,7 +972,11 @@ impl EditTool {
         let new_lines_vec: Vec<&str> = new_lines.lines().collect();
         file_lines.splice(start_idx..=end_idx.min(file_lines.len() - 1), new_lines_vec);
 
-        let new_content = join_lines_like(&content, &file_lines, has_final_newline(&content));
+        let new_content = join_lines(
+            line_ending(&content),
+            &file_lines,
+            has_final_newline(&content),
+        );
         crate::utils::write_atomic(Path::new(path), new_content)
             .with_context(|| format!("Failed to write {}", path))?;
 
@@ -1175,6 +1196,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_diff_that_shows_line_endings_sets_them() {
+        let applied = |file: &str, diff: &str| apply_hunks(file, diff).unwrap().0;
+        assert_eq!(applied("a\nb\n", "@@ -1 +1 @@\n-a\n+a\r\n"), "a\r\nb\n");
+        assert_eq!(applied("a\r\nb\r\n", "@@ -1 +1 @@\n-a\r\n+a\n"), "a\nb\r\n");
+        // One that came through something that made all its lines CRLF.
+        assert_eq!(applied("a\nb\n", "@@ -1 +1 @@\r\n-a\r\n+c\r\n"), "c\nb\n");
+        // And one that shows none.
+        assert_eq!(applied("a\r\nb\r\n", "@@ -1 +1 @@\n-a\n+c\n"), "c\r\nb\r\n");
+    }
+
     /// What git writes for a change must give exactly that change.
     #[test]
     fn diffs_made_by_git_apply_exactly() {
@@ -1186,10 +1218,15 @@ mod tests {
             (seed >> 16) % below
         };
         for round in 0..45 {
-            let eol = if round % 5 == 0 { "\r\n" } else { "\n" };
             let mut old = String::new();
             let mut new = String::new();
             for _ in 0..1 + random(12) {
+                // Some files with CRLF, some with both.
+                let eol = match round % 5 {
+                    0 => "\r\n",
+                    1 if random(2) == 0 => "\r\n",
+                    _ => "\n",
+                };
                 let line = format!("line {}{eol}", random(4));
                 match random(5) {
                     0 => old.push_str(&line),
@@ -1231,7 +1268,12 @@ mod tests {
                 let diff = String::from_utf8(output.stdout).unwrap();
                 let (applied, _) = apply_hunks(&old, &diff)
                     .unwrap_or_else(|error| panic!("{error}\n{old:?}\n{diff}"));
-                assert_eq!(applied, new, "{context}\n{old:?}\n{diff}");
+                if diff.contains('\r') || !old.contains('\r') || round % 5 == 0 {
+                    assert_eq!(applied, new, "{context}\n{old:?}\n{diff}");
+                } else {
+                    // Only new LF lines, in a file with both endings.
+                    assert_eq!(applied.replace('\r', ""), new.replace('\r', ""));
+                }
             }
         }
     }
@@ -1248,6 +1290,14 @@ mod tests {
         let out = EditTool.execute(&args).unwrap();
         assert!(out.starts_with("Replaced in"), "{out}");
         assert_eq!(fs::read_to_string(&file).unwrap(), "x\r\ny\r\nz\r\nc\r\n");
+
+        // Text that starts with a line break takes the whole of it.
+        fs::write(&file, "a\r\nb\r\nc\r\n").unwrap();
+        let call = serde_json::json!({
+            "operation": "replace", "file": file, "old_string": "\nb", "new_string": ""
+        });
+        EditTool.execute(&call.to_string()).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a\r\nc\r\n");
 
         // One stray CRLF does not turn the rest of the file into CRLF.
         fs::write(&file, "a\r\nb\nc\nd\n").unwrap();
