@@ -8,7 +8,6 @@ use crate::harness::{Limits, build_harness};
 use crate::record::{RunRecord, broke_tests, derive_status, load_results, write_results_bundle};
 use crate::scope::{collateral_files, is_state_path, stray_files, walk_files};
 use crate::suite::{Task, load_suite};
-use anyhow::Context;
 
 const TEST_TIMEOUT_SECS: u64 = 600;
 
@@ -72,6 +71,7 @@ pub fn run_arena(opts: &RunOptions) -> anyhow::Result<Vec<RunRecord>> {
     let tasks = select_tasks(load_suite(&opts.suite)?, &opts.tasks)?;
     let harnesses = normalize_harnesses(&opts.harnesses)?;
     std::fs::create_dir_all(&opts.out)?;
+    let opts = &with_absolute_paths(opts)?;
     let results_path = opts.out.join("results.json");
     let existing = load_results(&results_path)?;
     let store = Arc::new(Store {
@@ -127,6 +127,26 @@ pub fn run_arena(opts: &RunOptions) -> anyhow::Result<Vec<RunRecord>> {
     let records = store.lock().clone();
     write_results_bundle(&opts.out, &records)?;
     Ok(records)
+}
+
+/// Setup, tests and harnesses all run inside the checkout, where a relative
+/// path given to `heatrun run` means another place.
+fn with_absolute_paths(opts: &RunOptions) -> anyhow::Result<RunOptions> {
+    let mut opts = opts.clone();
+    opts.out = std::path::absolute(&opts.out)?;
+    if let Some(cache) = &mut opts.cache {
+        *cache = std::path::absolute(&*cache)?;
+    }
+    if let Some(home) = &mut opts.config_home {
+        *home = std::path::absolute(&*home)?;
+    }
+    for bin in [&mut opts.openshield_bin, &mut opts.opencode_bin] {
+        // A bare name is looked up in PATH.
+        if bin.components().count() > 1 || bin.starts_with(".") {
+            *bin = std::path::absolute(&*bin)?;
+        }
+    }
+    Ok(opts)
 }
 
 fn worker(
@@ -209,11 +229,14 @@ fn execute_pair(job: &Job, opts: &RunOptions) -> RunRecord {
 
     let cache = cache_dir(&opts.out, opts.cache.as_deref());
     let repo_spec = resolve_repo(&task.repo, &opts.suite);
-    if let Err(err) = checkout_task(&repo_spec, &task.base_commit, &cache, &repo) {
-        record.error = Some(err.to_string());
-        cleanup();
-        return record;
-    }
+    let base = match checkout_task(&repo_spec, &task.base_commit, &cache, &repo) {
+        Ok(base) => base,
+        Err(err) => {
+            record.error = Some(err.to_string());
+            cleanup();
+            return record;
+        }
+    };
     if let Err(err) = assert_hidden_absent(&repo, &task.hidden_dir) {
         record.error = Some(err.to_string());
         cleanup();
@@ -292,14 +315,18 @@ fn execute_pair(job: &Job, opts: &RunOptions) -> RunRecord {
         return record;
     }
 
-    match capture_diff(&repo, &task.base_commit, &runs.join("agent.diff")) {
-        Ok(diff) => {
-            record.changed_files = diff.files.clone();
-            record.collateral_files =
-                collateral_files(&diff.files, &task.scope, &task.hidden_paths());
-            record.stray_files = stray_files(&diff.files, &diff.untracked);
-            record.diff_lines_added = diff.added;
-            record.diff_lines_removed = diff.removed;
+    // The list of files first: it says what the agent touched even when the
+    // text of the diff cannot be had.
+    let diff = changed_files(&repo, &base).and_then(|(files, untracked)| {
+        record.collateral_files = collateral_files(&files, &task.scope, &task.hidden_paths());
+        record.stray_files = stray_files(&files, &untracked);
+        record.changed_files = files;
+        write_diff(&repo, &base, &runs.join("agent.diff"))
+    });
+    match diff {
+        Ok((added, removed)) => {
+            record.diff_lines_added = added;
+            record.diff_lines_removed = removed;
         }
         Err(err) => {
             record.error = Some(err.to_string());
@@ -350,24 +377,20 @@ fn execute_pair(job: &Job, opts: &RunOptions) -> RunRecord {
     record
 }
 
-struct DiffCapture {
-    files: Vec<String>,
-    untracked: Vec<String>,
-    added: u64,
-    removed: u64,
-}
-
-fn parse_git_paths(bytes: &[u8]) -> anyhow::Result<Vec<String>> {
+/// The paths in a NUL-separated list, without harness state. A name that is
+/// not UTF-8 is still a file the agent left, so it is listed as well as it can
+/// be written.
+fn parse_git_paths(bytes: &[u8]) -> Vec<String> {
     let mut files = Vec::new();
     for raw in bytes.split(|byte| *byte == 0).filter(|raw| !raw.is_empty()) {
-        let path = std::str::from_utf8(raw).context("git emitted a non-UTF-8 path")?;
-        if !is_state_path(path) {
-            files.push(path.to_string());
+        let path = String::from_utf8_lossy(raw);
+        if !is_state_path(&path) {
+            files.push(path.into_owned());
         }
     }
     files.sort();
     files.dedup();
-    Ok(files)
+    files
 }
 
 fn list_untracked(repo: &Path) -> anyhow::Result<Vec<String>> {
@@ -377,10 +400,11 @@ fn list_untracked(repo: &Path) -> anyhow::Result<Vec<String>> {
     if !output.status.success() {
         anyhow::bail!("git ls-files failed: {}", tail(&output.stderr));
     }
-    parse_git_paths(&output.stdout)
+    Ok(parse_git_paths(&output.stdout))
 }
 
-fn capture_diff(repo: &Path, base: &str, dest: &Path) -> anyhow::Result<DiffCapture> {
+/// Every file that differs from `base`, and those git does not track.
+fn changed_files(repo: &Path, base: &str) -> anyhow::Result<(Vec<String>, Vec<String>)> {
     let untracked = list_untracked(repo)?;
     let add = git(repo).args(["add", "-A", "-N"]).output()?;
     if !add.status.success() {
@@ -392,37 +416,38 @@ fn capture_diff(repo: &Path, base: &str, dest: &Path) -> anyhow::Result<DiffCapt
     if !names.status.success() {
         anyhow::bail!("git diff --name-only failed: {}", tail(&names.stderr));
     }
-    let files = parse_git_paths(&names.stdout)?;
-    let diff = if files.is_empty() {
-        Vec::new()
-    } else {
-        let mut cmd = git(repo);
-        cmd.arg("--literal-pathspecs")
-            .arg("diff")
-            .arg("--no-renames")
-            .arg(base)
-            .arg("--");
-        for file in &files {
-            cmd.arg(file);
-        }
-        let output = cmd.output()?;
-        if !output.status.success() {
-            anyhow::bail!("git diff failed: {}", tail(&output.stderr));
-        }
-        output.stdout
-    };
-    let text = String::from_utf8_lossy(&diff);
-    let (added, removed) = count_diff_lines(&text);
+    Ok((parse_git_paths(&names.stdout), untracked))
+}
+
+/// Write the diff against `base` to `dest`; lines added and removed. Harness
+/// state is left out by pattern: naming the changed files would exceed the
+/// length of a command line when there are very many.
+fn write_diff(repo: &Path, base: &str, dest: &Path) -> anyhow::Result<(u64, u64)> {
+    let output = git(repo)
+        .args(["diff", "--no-renames"])
+        // Not the user's own diff program, converters or colours.
+        .args(["--no-ext-diff", "--no-textconv", "--no-color"])
+        .args([base, "--", "."])
+        .args(
+            [".opencode", ".openshield", ".heatrun*"]
+                .iter()
+                .flat_map(|name| {
+                    [
+                        format!(":(exclude,glob)**/{name}"),
+                        format!(":(exclude,glob)**/{name}/**"),
+                    ]
+                }),
+        )
+        .output()?;
+    if !output.status.success() {
+        anyhow::bail!("git diff failed: {}", tail(&output.stderr));
+    }
+    let diff = output.stdout;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(dest, &diff)?;
-    Ok(DiffCapture {
-        files,
-        untracked,
-        added,
-        removed,
-    })
+    Ok(count_diff_lines(&String::from_utf8_lossy(&diff)))
 }
 
 pub fn count_diff_lines(diff: &str) -> (u64, u64) {
@@ -641,7 +666,10 @@ fn kill_group(pid: u32) {
         .status();
 }
 
-fn checkout_task(repo: &str, commit: &str, cache: &Path, dest: &Path) -> anyhow::Result<()> {
+/// A checkout of `commit` in `dest`, with the history up to it and nothing
+/// later: the fix and its tests are often the very next commits, and the
+/// agent can read all that is in the repository. The full commit id.
+fn checkout_task(repo: &str, commit: &str, cache: &Path, dest: &Path) -> anyhow::Result<String> {
     let mirror = ensure_mirror(repo, cache)?;
     if dest.exists() {
         std::fs::remove_dir_all(dest)?;
@@ -649,19 +677,62 @@ fn checkout_task(repo: &str, commit: &str, cache: &Path, dest: &Path) -> anyhow:
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let cloned = git_raw()
-        .args(["clone", "--shared", "--no-checkout"])
+    let text = |cmd: &mut Command, what: &str| -> anyhow::Result<String> {
+        let output = cmd.output()?;
+        if !output.status.success() {
+            anyhow::bail!("{what} failed: {}", tail(&output.stderr));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    };
+    let base = text(
+        git(&mirror)
+            .args(["rev-parse", "--verify", "--end-of-options"])
+            .arg(format!("{commit}^{{commit}}")),
+        &format!("looking up commit {commit}"),
+    )?;
+    // Builds that take their version from the last tag need the older ones.
+    let tags = text(
+        git(&mirror).args([
+            "for-each-ref",
+            "--format=+%(refname):%(refname)",
+            "--merged",
+            &base,
+            "refs/tags",
+        ]),
+        "listing tags",
+    )?;
+    text(git_raw().args(["init", "-q"]).arg(dest), "git init")?;
+    let mut fetch = git(dest)
+        // Protocol 2 hands out a commit that no branch points at.
+        .args([
+            "-c",
+            "protocol.version=2",
+            "fetch",
+            "-q",
+            "--no-tags",
+            "--stdin",
+        ])
         .arg(&mirror)
-        .arg(dest)
-        .output()?;
-    if !cloned.status.success() {
-        anyhow::bail!("git clone --shared failed: {}", tail(&cloned.stderr));
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = fetch.stdin.take() {
+        use std::io::Write;
+        // A fetch that has already failed says why below.
+        let _ = write!(stdin, "{base}\n{tags}\n");
     }
-    let checked = git(dest).args(["checkout", "--detach", commit]).output()?;
-    if !checked.status.success() {
-        anyhow::bail!("git checkout {commit} failed: {}", tail(&checked.stderr));
+    let fetched = fetch.wait_with_output()?;
+    if !fetched.status.success() {
+        anyhow::bail!("git fetch of {base} failed: {}", tail(&fetched.stderr));
     }
-    Ok(())
+    text(
+        git(dest).args(["checkout", "-q", "--detach", &base]),
+        "git checkout",
+    )?;
+    // It names the mirror, which has the later commits.
+    std::fs::remove_file(dest.join(".git").join("FETCH_HEAD"))?;
+    Ok(base)
 }
 
 fn ensure_mirror(repo: &str, cache: &Path) -> anyhow::Result<PathBuf> {
@@ -969,27 +1040,168 @@ mod tests {
         }
 
         let dest = root.join("agent.diff");
-        let capture = capture_diff(&repo, &base, &dest).unwrap();
+        let (files, untracked) = changed_files(&repo, &base).unwrap();
+        let counted = write_diff(&repo, &base, &dest).unwrap();
         let expected = cases
             .iter()
             .map(|(path, _)| path.to_string())
             .collect::<Vec<_>>();
-        assert_eq!(capture.files, expected);
-        assert_eq!(capture.untracked, expected);
+        assert_eq!(files, expected);
+        assert_eq!(untracked, expected);
         let diff = std::fs::read_to_string(dest).unwrap();
         for (_, contents) in cases {
             assert!(diff.contains(&format!("+{contents}")));
         }
-        assert_eq!((capture.added, capture.removed), (cases.len() as u64, 0));
+        assert_eq!(counted, (cases.len() as u64, 0));
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn git_path_parser_preserves_newlines() {
         assert_eq!(
-            parse_git_paths(b"line\nbreak.txt\0").unwrap(),
+            parse_git_paths(b"line\nbreak.txt\0"),
             vec!["line\nbreak.txt".to_string()]
         );
+        assert_eq!(parse_git_paths(b"caf\xe9.txt\0a\0").len(), 2);
+    }
+
+    /// Thousands of new files, harness state and a user's own diff program.
+    #[test]
+    fn diff_of_very_many_files_leaves_out_harness_state() {
+        let root = temp_root();
+        let repo = root.join("repo");
+        init_repo(&repo);
+        let base = rev(&repo);
+        git(&repo)
+            .args(["config", "diff.external", "false"])
+            .status()
+            .unwrap();
+        // Longer together than a command line may be on any system.
+        let long = "n".repeat(100);
+        let folder = repo.join(&long).join(&long);
+        std::fs::create_dir_all(&folder).unwrap();
+        for n in 0..9000 {
+            std::fs::write(folder.join(format!("{long}{n}")), "x\n").unwrap();
+        }
+        for state in [".opencode", "src/.openshield", ".heatrun-x"] {
+            std::fs::create_dir_all(repo.join(state)).unwrap();
+            std::fs::write(repo.join(state).join("s"), "state\n").unwrap();
+        }
+        std::fs::write(repo.join(".heatrun-note"), "state\n").unwrap();
+        let (files, untracked) = changed_files(&repo, &base).unwrap();
+        assert_eq!((files.len(), untracked.len()), (9000, 9000));
+        let dest = root.join("agent.diff");
+        assert_eq!(write_diff(&repo, &base, &dest).unwrap(), (9000, 0));
+        assert!(!std::fs::read_to_string(dest).unwrap().contains("+state"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_checkout_holds_nothing_later_than_its_commit() {
+        let root = temp_root();
+        let src = root.join("src-repo");
+        init_repo(&src);
+        let identity = ["-c", "user.name=h", "-c", "user.email=h@example.com"];
+        let run = |args: &[&str]| {
+            assert!(
+                git(&src)
+                    .args(identity)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        run(&["tag", "v1"]);
+        run(&["commit", "-q", "--allow-empty", "-m", "base"]);
+        let base = rev(&src);
+        std::fs::write(src.join("fix.txt"), "the answer\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "fix"]);
+        run(&["tag", "v2"]);
+        let fix = rev(&src);
+
+        let dest = root.join("checkout");
+        let source = src.to_string_lossy();
+        // A short id will do in a task file.
+        let got = checkout_task(&source, &base[..10], &root.join("cache"), &dest).unwrap();
+        assert_eq!(got, base);
+        assert_eq!(rev(&dest), base);
+        let has = |id: &str| {
+            git(&dest)
+                .args(["cat-file", "-e", id])
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(has("v1"));
+        assert!(!has("v2") && !has(&fix));
+        let log = git(&dest)
+            .args(["log", "--all", "--format=%s"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&log.stdout);
+        let mut log: Vec<&str> = log.lines().collect();
+        log.sort();
+        assert_eq!(log, ["base", "init"]);
+        assert!(!dest.join(".git").join("FETCH_HEAD").exists());
+        assert!(
+            !dest
+                .join(".git")
+                .join("objects")
+                .join("info")
+                .join("alternates")
+                .exists()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The default `--out` is relative, and children start in the checkout.
+    #[cfg(unix)]
+    #[test]
+    fn relative_paths_reach_the_children_as_absolute_ones() {
+        let root = temp_root();
+        let src = root.join("src-repo");
+        init_repo(&src);
+        let task_dir = root.join("suite").join("tasks").join("t");
+        std::fs::create_dir_all(&task_dir).unwrap();
+        std::fs::write(
+            task_dir.join("task.toml"),
+            format!(
+                "id = \"t\"\nsource = \"s\"\norigin = \"o\"\nrepo = \"{}\"\nbase_commit = \"{}\"\nprompt = \"p\"\nsetup = \"test -d \\\"$HEATRUN_ENV\\\"\"\ntest_cmd = \"test -f seen\"\n",
+                src.display(),
+                rev(&src)
+            ),
+        )
+        .unwrap();
+        write_script(
+            &root.join("fake-harness"),
+            "#!/bin/sh\nwhile [ \"$1\" != --dir ]; do shift; done\n[ -d \"$HEATRUN_ENV\" ] && [ -d \"$2/src\" ] && [ -d \"$XDG_CONFIG_HOME\" ] && touch seen\n",
+        );
+        // The same folder, written relative to the current directory.
+        let cwd = std::env::current_dir().unwrap();
+        let mut relative: PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+        relative.push(root.strip_prefix("/").unwrap());
+        let records = run_arena(&RunOptions {
+            suite: relative.join("suite"),
+            tasks: vec![],
+            harnesses: vec!["opencode".into()],
+            jobs: 1,
+            timeout_secs: 30,
+            max_turns: 2,
+            out: relative.join("out"),
+            keep_workdirs: false,
+            openshield_bin: "openshield".into(),
+            opencode_bin: relative.join("fake-harness"),
+            config_home: Some(relative.join("cfg")),
+            resume: false,
+            cache: Some(relative.join("cache")),
+            openshield_model: "m".into(),
+            opencode_model: "m".into(),
+        })
+        .unwrap();
+        assert_eq!(records[0].status, "pass", "{:?}", records[0]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
