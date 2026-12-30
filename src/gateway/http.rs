@@ -542,7 +542,8 @@ async fn handle_tool_execute(Json(body): Json<ToolExecuteRequest>) -> Response {
         RiskLevel::None,
         "legacy gateway",
     );
-    let args = body.args.clone();
+    // The form the policy judged.
+    let args = crate::tools::normalize_tool_args(&body.name, &body.args);
     let name = body.name.clone();
     match tokio::task::spawn_blocking(move || tool.execute(&args)).await {
         Ok(Ok(result)) => Json(ToolExecuteResponse {

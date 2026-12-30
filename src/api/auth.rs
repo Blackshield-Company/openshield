@@ -1329,6 +1329,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_own_settings_need_the_master_token_to_read_and_to_change() {
+        let auth = AuthState::new("master".into(), true);
+        auth.store_pair_token(
+            "pairing".into(),
+            chrono::Utc::now() + chrono::Duration::seconds(120),
+        );
+        let app = crate::api::build_router(state_with(auth));
+        let file = crate::paths::config_dir().unwrap().join("config.toml");
+        for (tool, args) in [
+            ("fs", serde_json::json!({"operation": "cat", "path": file})),
+            (
+                "edit",
+                serde_json::json!({
+                    "operation": "replace", "file": file,
+                    "old_string": "no such text", "new_string": "x"
+                }),
+            ),
+            (
+                "edit",
+                serde_json::json!({
+                    "path": file, "old_string": "no such text", "new_string": "x"
+                }),
+            ),
+        ] {
+            let call = |token| {
+                let body = serde_json::json!({ "args": args.to_string() });
+                let uri = format!("/api/v1/tools/{tool}");
+                let app = app.clone();
+                async move { send(&app, "POST", &uri, Some(token), None, Some(body)).await }
+            };
+            let res = call("pairing").await;
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+            let error = body_json(res).await["error"].to_string();
+            assert!(error.contains("master token"), "{error}");
+            // With it, a change still needs an approval nobody can give here.
+            if tool == "edit" {
+                let error = body_json(call("master").await).await["error"].to_string();
+                assert!(error.contains("requires approval"), "{error}");
+            }
+        }
+    }
+
+    // Decoded once, as the policy sees it, and not run as JSON text.
+    #[tokio::test]
+    async fn test_tool_arguments_may_be_json() {
+        let app = crate::api::build_router(app_state("master", true));
+        let args = serde_json::json!({ "command": "echo from-json" }).to_string();
+        let res = send(
+            &app,
+            "POST",
+            "/api/v1/tools/terminal",
+            Some("master"),
+            None,
+            Some(serde_json::json!({ "args": args })),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await.to_string();
+        assert!(
+            body.contains("from-json") && !body.contains("command"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_agent_task_input_is_validated() {
         let app = crate::api::build_router(app_state("master", true));
         let res = send(
