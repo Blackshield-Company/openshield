@@ -134,7 +134,7 @@ async fn a_revoked_token_ends_a_running_agent_run() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pairing_token_cannot_edit_the_settings_through_a_tool() {
+async fn a_pairing_token_cannot_reach_the_settings_through_a_tool() {
     let home = isolate_home();
     let dir = scratch_dir("settings-edit");
     let mock = MockProvider::start(vec![]).await;
@@ -153,16 +153,23 @@ async fn a_pairing_token_cannot_edit_the_settings_through_a_tool() {
         "new_string": "\"b\""
     });
     let body = json!({"args": args.to_string()});
-    let url = format!("http://{addr}/api/v1/tools/edit");
-    let (status, _) = request("POST", url.clone(), "pairing", Some(body.clone())).await;
+    let edit = format!("http://{addr}/api/v1/tools/edit");
+    let read = format!("http://{addr}/api/v1/tools/fs");
+    let read_body = json!({"args": json!({"operation": "read", "path": settings}).to_string()});
+    for (url, body) in [(&edit, &body), (&read, &read_body)] {
+        let (status, _) = request("POST", url.clone(), "pairing", Some(body.clone())).await;
+        assert_eq!(status, 403, "{url}");
+    }
+    // The master token may read them; a change needs somebody to approve it.
+    let (status, reply) = request("POST", read, MASTER, Some(read_body)).await;
+    assert_eq!(status, 200, "{reply}");
+    let (status, _) = request("POST", edit, MASTER, Some(body)).await;
     assert_eq!(status, 403);
     assert!(
         std::fs::read_to_string(&settings)
             .unwrap()
             .contains("\"a\"")
     );
-    let (status, reply) = request("POST", url, MASTER, Some(body)).await;
-    assert_eq!(status, 200, "{reply}");
     std::fs::remove_file(&settings).unwrap();
 }
 

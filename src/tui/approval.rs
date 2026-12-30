@@ -614,19 +614,25 @@ mod tests {
 
     #[test]
     fn always_is_not_offered_for_sudo_or_a_sensitive_path_and_does_not_cover_them() {
-        for reason in [
-            "Sudo command requires approval",
-            "Access to sensitive path '~/.ssh' requires approval",
-        ] {
+        use crate::security::{SecurityConfig, SecurityDecision, SecurityEngine};
+        let engine = SecurityEngine::new(SecurityConfig::default()).unwrap();
+        for args in ["sudo id", "cat ~/.ssh/id_rsa"] {
+            let SecurityDecision::RequireApproval {
+                reason,
+                risk_level: risk,
+            } = engine.check_tool_call("terminal", args)
+            else {
+                panic!("not held: {args}");
+            };
             let (first, _keep) = question("terminal", RiskLevel::High);
             let mut approvals = Approvals::default();
             approvals.ask(first);
             approvals.answer(Answer::Always);
 
-            let (mut held, mut answer) = question("terminal", RiskLevel::High);
-            held.request.reason = reason.to_string();
+            let (mut held, mut answer) = question("terminal", risk);
+            held.request.reason = reason;
             approvals.ask(held);
-            assert!(answer.try_recv().is_err(), "ran unasked: {reason}");
+            assert!(answer.try_recv().is_err(), "ran unasked: {args}");
 
             let mut screen = Screen {
                 approvals,
