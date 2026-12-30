@@ -113,6 +113,8 @@ fn estimate_cost(model: &str, prompt_tokens: u32, completion_tokens: u32) -> f64
         m if m.contains("claude-3-opus") => (0.015, 0.075),
         m if m.contains("claude-3-sonnet") => (0.003, 0.015),
         m if m.contains("claude-3-haiku") => (0.00025, 0.00125),
+        m if m.contains("claude-sonnet-5") => (0.002, 0.01),
+        m if m.contains("claude-opus-5") => (0.004, 0.02),
         m if m.contains("claude") => (0.003, 0.015),
         m if m.contains("gemini-1.5-pro") => (0.00125, 0.005),
         m if m.contains("gemini") => (0.00035, 0.0014),
@@ -414,6 +416,23 @@ fn xai_static_key(api_key: &str) -> Option<&str> {
     }
 }
 
+/// Which providers do have a key, and how to use one of them.
+fn keyed_models_hint(config: &crate::config::Config) -> String {
+    let keyed = config.models_with_keys();
+    let Some((_, model)) = keyed.first() else {
+        return String::new();
+    };
+    let names: Vec<&str> = keyed.iter().map(|(name, _)| *name).collect();
+    let file = crate::paths::config_dir()
+        .map(|dir| dir.join("config.toml").display().to_string())
+        .unwrap_or_else(|| "config.toml".to_string());
+    format!(
+        "\nThere is a key for: {}. To use it, set `default_model = \"{model}\"` in {file}, \
+         or pass `--model {model}` to `openshield chat`, `agent` or `headless`.",
+        names.join(", ")
+    )
+}
+
 /// If `value` is an unresolved `${VAR}` placeholder, return the variable name.
 pub fn unresolved_env_placeholder(value: &str) -> Option<&str> {
     let v = value.trim();
@@ -534,12 +553,13 @@ impl PendingToolCalls {
             slot = None;
         }
         // Without an id, a name on a call whose arguments are already whole
-        // starts the next one.
+        // starts the next one, unless a server only repeats the name.
         if let Some(current) = slot
             && id.is_empty()
             && !name.is_empty()
             && self.calls.get(&current).is_some_and(|call| {
                 !call.name.is_empty()
+                    && (call.name != name || !args.is_empty())
                     && serde_json::from_str::<serde_json::Value>(&call.arguments)
                         .is_ok_and(|v| v.is_object())
             })
@@ -824,13 +844,19 @@ impl Provider {
             ProviderKind::OpenAiCompatible | ProviderKind::Gemini | ProviderKind::Anthropic
         ) && let Some(var) = unresolved_env_placeholder(&self.api_key)
         {
+            // Not switched to by itself: that would send the prompt to a
+            // company the user did not choose for it.
+            let others = crate::config::Config::load_or_default()
+                .map(|config| keyed_models_hint(&config))
+                .unwrap_or_default();
             anyhow::bail!(
                 "API key for provider '{}' is not set: environment variable {} is undefined. \
                  Export {} (or set `env_file`), or for local servers such as Ollama set \
-                 `api_key` to any non-empty dummy value.",
+                 `api_key` to any non-empty dummy value.{}",
                 self.name,
                 var,
-                var
+                var,
+                others
             );
         }
         Ok(())
@@ -2401,6 +2427,56 @@ mod tests {
         assert!(pending.drain_chunks().is_empty(), "drained calls are gone");
     }
 
+    /// Some servers send whole calls with no id, one after the other.
+    #[test]
+    fn whole_calls_without_ids_stay_separate() {
+        use super::{PendingToolCalls, StreamChunk};
+        use serde_json::json;
+        let calls = |fragments: &[serde_json::Value]| -> Vec<(String, String)> {
+            let mut pending = PendingToolCalls::default();
+            for fragment in fragments {
+                pending.push_fragment(fragment);
+            }
+            pending
+                .drain_chunks()
+                .into_iter()
+                .filter_map(|chunk| match chunk {
+                    StreamChunk::ToolCall {
+                        name, arguments, ..
+                    } => Some((name, arguments)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let two = [
+            ("fs".to_string(), "{\"a\":1}".to_string()),
+            ("terminal".to_string(), "{\"b\":2}".to_string()),
+        ];
+        for extra in [json!({}), json!({"id": "", "index": 0})] {
+            let fragment = |name: &str, arguments: &str| {
+                let mut out = extra.clone();
+                out["function"] = json!({"name": name, "arguments": arguments});
+                out
+            };
+            assert_eq!(
+                calls(&[
+                    fragment("fs", "{\"a\":1}"),
+                    fragment("terminal", "{\"b\":2}")
+                ]),
+                two
+            );
+            // A name repeated on every piece does not make another call.
+            assert_eq!(
+                calls(&[
+                    fragment("fs", "{\"a\""),
+                    fragment("fs", ":1}"),
+                    fragment("fs", "")
+                ]),
+                two[..1]
+            );
+        }
+    }
+
     fn spawn_mock_server(status_line: &'static str, body: &'static str) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2780,6 +2856,52 @@ mod tests {
         assert_eq!(unresolved_env_placeholder("ollama"), None);
         assert_eq!(unresolved_env_placeholder("${}"), None);
         assert_eq!(unresolved_env_placeholder("sk-${abc}"), None);
+    }
+
+    /// `chat_stream` collects the reply for callers that want it whole; it has
+    /// to notice the same trouble as the live form.
+    #[tokio::test]
+    async fn a_collected_reply_reports_errors_and_keeps_split_characters() {
+        let provider = |parts: Vec<Vec<u8>>| {
+            Provider::new_without_cache(
+                "test".to_string(),
+                spawn_raw_server("text/event-stream", parts),
+                "k".to_string(),
+                ProviderKind::OpenAiCompatible,
+                HashMap::new(),
+            )
+        };
+        let event = "data: {\"choices\":[{\"delta\":{\"content\":\"café\"}}]}\n\n";
+        let cut = event.find('é').unwrap() + 1;
+        let split = provider(vec![
+            event.as_bytes()[..cut].to_vec(),
+            event.as_bytes()[cut..].to_vec(),
+            b"data: [DONE]\n\n".to_vec(),
+        ]);
+        let (chunks, _) = split.chat_stream(test_request()).await.unwrap();
+        assert_eq!(chunks.concat(), "café");
+
+        let failed = provider(vec![
+            b"data: {\"error\":{\"message\":\"overloaded\"}}\n\n".to_vec(),
+        ]);
+        let error = failed.chat_stream(test_request()).await.err().unwrap();
+        assert!(error.to_string().contains("overloaded"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_key_names_the_providers_that_have_one() {
+        let mut config = crate::config::Config::default();
+        for provider in config.providers.values_mut() {
+            if !provider.base_url.contains("127.0.0.1") {
+                provider.api_key = "${NOT_SET_API_KEY}".to_string();
+            }
+        }
+        assert_eq!(keyed_models_hint(&config), "");
+        config.providers.get_mut("xai").unwrap().api_key = "a key".to_string();
+        let hint = keyed_models_hint(&config);
+        assert!(hint.contains("a key for: xai."), "{hint}");
+        assert!(hint.contains("default_model = \"grok-4.7\""), "{hint}");
+        assert!(hint.contains("--model grok-4.7"), "{hint}");
     }
 
     #[tokio::test]

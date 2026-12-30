@@ -15,7 +15,7 @@
 //! be safe, since the system prompt is rebuilt between user turns.
 
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
 use super::{Message, StreamChunk, ToolCallFunction, ToolCallRequest, ToolDefinition};
@@ -181,6 +181,9 @@ pub(super) fn messages(history: &[Message]) -> Vec<Value> {
     }
 
     let mut out: Vec<Value> = Vec::new();
+    // The API refuses a conversation in which an id is used twice, and other
+    // providers start counting again (`call_0`) in every turn.
+    let mut used: HashSet<String> = HashSet::new();
     let mut index = 0;
     while index < history.len() {
         let message = &history[index];
@@ -192,7 +195,7 @@ pub(super) fn messages(history: &[Message]) -> Vec<Value> {
                 }
             }
             "assistant" if has_tool_calls(message) => {
-                let blocks = replay.remove(&index).unwrap_or_else(|| {
+                let mut blocks = replay.remove(&index).unwrap_or_else(|| {
                     let mut blocks = Vec::new();
                     if !message.content.trim().is_empty() {
                         blocks.push(json!({"type": "text", "text": message.content}));
@@ -207,11 +210,19 @@ pub(super) fn messages(history: &[Message]) -> Vec<Value> {
                     }
                     blocks
                 });
-                let mut open: Vec<String> = blocks
-                    .iter()
-                    .filter(|b| b["type"] == "tool_use")
-                    .filter_map(|b| b["id"].as_str().map(str::to_string))
-                    .collect();
+                // The id its result asks for, and the one sent.
+                let mut open: Vec<(String, String)> = Vec::new();
+                for block in blocks.iter_mut().filter(|b| b["type"] == "tool_use") {
+                    let id = block["id"].as_str().unwrap_or_default().to_string();
+                    let mut sent = id.clone();
+                    let mut number = 2;
+                    while !used.insert(sent.clone()) {
+                        sent = format!("{id}_{number}");
+                        number += 1;
+                    }
+                    block["id"] = json!(sent);
+                    open.push((id, sent));
+                }
                 out.push(json!({"role": "assistant", "content": blocks}));
 
                 // Every result of this turn goes into one user message, and
@@ -226,13 +237,12 @@ pub(super) fn messages(history: &[Message]) -> Vec<Value> {
                     } else {
                         result.content.clone()
                     };
-                    let position = result
-                        .tool_call_id
-                        .as_ref()
-                        .and_then(|id| open.iter().position(|open_id| *open_id == wire_id(id)));
+                    let position = result.tool_call_id.as_ref().and_then(|id| {
+                        open.iter().position(|(open_id, _)| *open_id == wire_id(id))
+                    });
                     match position {
                         Some(position) => {
-                            let id = open.remove(position);
+                            let (_, id) = open.remove(position);
                             results.push(json!({
                                 "type": "tool_result",
                                 "tool_use_id": id,
@@ -246,7 +256,7 @@ pub(super) fn messages(history: &[Message]) -> Vec<Value> {
                     }
                     next += 1;
                 }
-                for id in open {
+                for (_, id) in open {
                     results.push(json!({
                         "type": "tool_result",
                         "tool_use_id": id,
@@ -591,6 +601,44 @@ mod tests {
         assert_eq!(filled["tool_use_id"], "orphan_a");
         assert_eq!(filled["is_error"], true);
         assert_eq!(out[4]["content"], "never mind");
+    }
+
+    /// A session that started with another provider: its ids hold characters
+    /// this API refuses, and start over in every turn.
+    #[test]
+    fn ids_from_other_providers_are_made_valid_and_unique() {
+        let turn = |text: &str| {
+            [
+                Message {
+                    tool_calls: Some(vec![call("functions.fs:0", "fs", "{}")]),
+                    ..message("assistant", "")
+                },
+                tool_result("functions.fs:0", text),
+            ]
+        };
+        let mut history = vec![message("user", "go")];
+        history.extend(turn("first"));
+        history.extend(turn("second"));
+        let out = messages(&history);
+        let mut seen = HashSet::new();
+        for (call, result, text) in [(1, 2, "first"), (3, 4, "second")] {
+            let id = out[call]["content"][0]["id"].as_str().unwrap();
+            assert!(
+                id.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+                "{id}"
+            );
+            assert!(seen.insert(id.to_string()), "{id} is used twice");
+            assert_eq!(out[result]["content"][0]["tool_use_id"], id);
+            assert_eq!(out[result]["content"][0]["content"], text);
+        }
+    }
+
+    #[test]
+    fn a_history_that_starts_with_a_reply_gets_a_user_message_first() {
+        let out = messages(&[message("assistant", "recalled"), message("user", "hi")]);
+        let roles: Vec<&str> = out.iter().filter_map(|m| m["role"].as_str()).collect();
+        assert_eq!(roles, ["user", "assistant", "user"]);
     }
 
     #[test]
