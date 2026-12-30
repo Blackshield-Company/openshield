@@ -333,6 +333,19 @@ impl SecurityConfig {
             anyhow::ensure!(!partial, "unknown setting `{name}`");
             tracing::warn!("security.toml: unknown setting `{name}` has no effect");
         }
+        // The words of `/sandbox` work here too. One nobody knows must not
+        // leave the sandbox off in silence.
+        match config.sandbox.trim().to_ascii_lowercase().as_str() {
+            "strict" => {
+                config.choose_sandbox("strict");
+            }
+            "ask" => config.sandbox = "project".to_string(),
+            "" | "off" | "none" | "project" | "on" | "cwd" => {}
+            _ => anyhow::bail!(
+                "unknown sandbox choice `{}`: use off, project, ask or strict",
+                config.sandbox
+            ),
+        }
         // Nobody chose this list, it was the default: use today's, which
         // covers more.
         if config.sensitive_paths == OLD_SENSITIVE_PATHS {
@@ -812,15 +825,17 @@ impl SecurityEngine {
 
     /// Check if a sudo command needs approval.
     fn check_sudo(&self, tool_name: &str, args: &str) -> Option<SecurityDecision> {
-        if !runs_commands(tool_name) {
+        if !runs_commands(tool_name) || only_looks_up_text(tool_name, args) {
             return None;
         }
 
         let views = inspection_views(tool_name, args);
         let args_lower = views.join("\n").to_lowercase();
-        // (`pseudo_random` is not sudo.)
-        static SUDO: LazyLock<regex::Regex> =
-            LazyLock::new(|| regex::Regex::new("(?:^|[^a-z0-9])sudo").expect("valid pattern"));
+        // (`pseudo_random`, `src/sudo.rs` and `sudo-prompt` are not sudo.)
+        static SUDO: LazyLock<regex::Regex> = LazyLock::new(|| {
+            regex::Regex::new(r"(?:^|[^a-z0-9])sudo(?:edit|\.exe)?(?:$|[^a-z0-9_./\-])")
+                .expect("valid pattern")
+        });
         if !SUDO.is_match(&args_lower) && !invokes_privilege_escalation(&views) {
             return None;
         }
@@ -860,15 +875,16 @@ impl SecurityEngine {
     /// Applies to every tool (grep, git, test, browser and MCP tools read
     /// files too) and to every decoded/deobfuscated view of the arguments,
     /// so JSON escapes, quoting, `$HOME`, `//` and `/./` do not hide a path.
+    /// Text that a file tool writes or looks for is not a path.
     /// Critical, so that an "always" given for an ordinary call to the tool
     /// does not cover it.
     fn check_sensitive_paths(&self, tool_name: &str, args: &str) -> Option<SecurityDecision> {
-        let views = inspection_views(tool_name, args);
+        let views = path_views(tool_name, args);
         let sensitive = self
             .config
             .sensitive_paths
             .iter()
-            .find(|sensitive| names_path(&views, sensitive))?;
+            .find(|sensitive| names_path(tool_name, &views, sensitive))?;
         Some(SecurityDecision::RequireApproval {
             reason: format!("Access to sensitive path '{}' requires approval", sensitive),
             risk_level: RiskLevel::Critical,
@@ -891,6 +907,7 @@ impl SecurityEngine {
             is_destructive_git(&words.map(str::to_string).collect::<Vec<_>>())
         } else {
             !takes_text(tool_name)
+                && !only_looks_up_text(tool_name, args)
                 && (is_destructive_command(&views)
                     || views.iter().any(|view| has_critical_pattern(view))
                     || pipes_into_shell(tool_name, args))
@@ -1019,6 +1036,58 @@ pub(crate) fn inspection_views(tool_name: &str, args: &str) -> Vec<String> {
     views
 }
 
+/// [`inspection_views`] of the part of a call that can name a file. What a
+/// file tool writes, replaces or searches for is left out: `.*` in a regex or
+/// `~/.ssh` in a README opens nothing.
+fn path_views(tool_name: &str, args: &str) -> Vec<String> {
+    match path_part(tool_name, args) {
+        Some(part) => inspection_views(tool_name, &part),
+        None => inspection_views(tool_name, args),
+    }
+}
+
+/// The part of a call that names files, cut from the form the tool runs.
+/// None when all of it may.
+fn path_part(tool_name: &str, args: &str) -> Option<String> {
+    let runs = crate::tools::normalize_tool_args(tool_name, args);
+    if let Ok(serde_json::Value::Object(mut fields)) = serde_json::from_str(runs.trim()) {
+        let is = |name: &str, value: &str| fields.get(name).and_then(|v| v.as_str()) == Some(value);
+        let text: &[&str] = match tool_name {
+            "fs" if is("operation", "write") => &["content"],
+            "edit" => &[
+                "content",
+                "old_string",
+                "new_string",
+                "old_lines",
+                "new_lines",
+            ],
+            "search" => &["query"],
+            "grep" => &["pattern"],
+            "git" if is("command", "commit") => &["args"],
+            _ => return None,
+        };
+        fields.retain(|name, _| !text.contains(&name.as_str()));
+        return Some(serde_json::Value::Object(fields).to_string());
+    }
+    let (command, rest) = runs.split_once(' ')?;
+    let first_word = || rest.split_whitespace().next().unwrap_or("").to_string();
+    match (tool_name, command) {
+        ("fs", "write") | ("edit", "write" | "replace" | "patch") => Some(first_word()),
+        ("edit", "diff" | "rewrite") => Some(rest.trim_start().lines().next()?.to_string()),
+        ("edit", "lines") => Some(rest.split(" ||| ").next()?.to_string()),
+        ("search", _) => crate::tools::search::parse_search_args(&runs)
+            .ok()
+            .map(|search| search.path.to_string()),
+        ("grep", _) => crate::tools::search::parse_grep_args(&runs).map(|(_, path)| path),
+        ("git", _) => match crate::tools::git::split_repo(&runs) {
+            (repo, rest) if rest.starts_with("commit ") => Some(repo.unwrap_or_default()),
+            _ => None,
+        },
+        ("todo" | "web_search" | "x_search", _) => Some(String::new()),
+        _ => None,
+    }
+}
+
 fn collect_json_strings(value: &serde_json::Value, out: &mut Vec<String>) {
     match value {
         serde_json::Value::String(s) => out.push(s.clone()),
@@ -1039,7 +1108,8 @@ pub(crate) fn touches_own_settings(tool_name: &str, args: &str) -> bool {
     own_settings_file().is_some_and(|settings| {
         is_settings_read(tool_name, args, &settings)
             || names_path(
-                &inspection_views(tool_name, args),
+                tool_name,
+                &path_views(tool_name, args),
                 &settings.to_string_lossy(),
             )
     })
@@ -1184,8 +1254,75 @@ fn command_segments(text: &str) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// True for a command line of nothing but searches, listings and commits.
+/// `grep sudo docs` and `git commit -m "Drop rm -rf"` mention a command and
+/// run none. Anything that could start another program (`$(..)`, a redirect,
+/// `rg --pre`) or that this simple reader may misjudge says no.
+fn only_looks_up_text(tool_name: &str, args: &str) -> bool {
+    static NO_OUTPUT: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"[12&]?>(?:&1| ?/dev/null)").expect("valid pattern"));
+
+    if tool_name != "terminal" {
+        return false;
+    }
+    let script = crate::tools::normalize_tool_args(tool_name, args);
+    let script = NO_OUTPUT.replace_all(&script, " ");
+    // A comment may hold a quote that swallows the next line.
+    if script.contains(['$', '`', '<', '>']) || (script.contains('#') && script.contains('\n')) {
+        return false;
+    }
+    without_quoted_operators(&script)
+        .split([';', '&', '|', '\n', '(', ')', '{', '}'])
+        .map(deobfuscate_shell)
+        .all(|command| {
+            let mut words = command.split_whitespace();
+            match words.next() {
+                None | Some("cd" | "grep" | "head" | "tail" | "wc" | "ls" | "cat") => true,
+                Some("rg") => {
+                    !words.any(|w| w.starts_with("--pre") || w.starts_with("--hostname-bin"))
+                }
+                // With no option before the command: `-c alias.x=!sudo`.
+                Some("git") => words.next().is_some_and(|command| {
+                    matches!(
+                        command,
+                        "add"
+                            | "branch"
+                            | "checkout"
+                            | "commit"
+                            | "diff"
+                            | "log"
+                            | "show"
+                            | "status"
+                            | "switch"
+                    )
+                }),
+                _ => false,
+            }
+        })
+}
+
+/// Whether a relative path in this call may start somewhere else than in the
+/// folder OpenShield runs in. File tools use that folder; a command that goes
+/// elsewhere has to say `cd` or name the other place.
+fn may_start_elsewhere(tool_name: &str, view: &str) -> bool {
+    match tool_name {
+        "fs" | "edit" | "search" | "grep" | "lsp" | "refactor" | "repo_map" => false,
+        "git" | "terminal" => {
+            view.contains(['~', '$', '`'])
+                || view.contains("..")
+                || view
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|word| matches!(word, "cd" | "pushd" | "popd" | "chdir"))
+                || path_tokens(view, false)
+                    .iter()
+                    .any(|token| token.starts_with('/') && *token != "/dev/null")
+        }
+        _ => true,
+    }
+}
+
 /// True when any view names `path` or something under it.
-fn names_path(views: &[String], path: &str) -> bool {
+fn names_path(tool_name: &str, views: &[String], path: &str) -> bool {
     let expanded = shellexpand::tilde(path).to_string();
     let resolved = crate::paths::resolve_user_path(path);
     let resolved_text = resolved.to_string_lossy();
@@ -1195,11 +1332,24 @@ fn names_path(views: &[String], path: &str) -> bool {
         std::fs::canonicalize(&resolved)
             .is_ok_and(|real| here.starts_with(&real) || real.parent() == Some(&here))
     });
+    // Started in the home folder, or above it, a relative path leads there.
+    let above = std::env::current_dir()
+        .ok()
+        .and_then(|here| std::fs::canonicalize(here).ok())
+        .zip(dirs::home_dir().map(|home| std::fs::canonicalize(&home).unwrap_or(home)))
+        .is_none_or(|(here, home)| home.starts_with(here));
+    let elsewhere = inside
+        || above
+        || views
+            .iter()
+            .any(|view| may_start_elsewhere(tool_name, view));
     views.iter().any(|view| {
         needles.iter().any(|n| !n.is_empty() && view.contains(n))
             || path_tokens(view, inside)
                 .iter()
-                .any(|token| token_reaches(token, &resolved))
+                // In a program that is a regex, not a list of hidden files.
+                .filter(|token| tool_name != "code_execution" || **token != ".*")
+                .any(|token| token_reaches(token, &resolved, elsewhere))
     })
 }
 
@@ -1291,9 +1441,10 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 
 /// True when a path-like word names `sensitive` or something under it, once
 /// `~user`, `..`, `/proc/self/root`, symlinks and shell wildcards are undone.
-/// A relative word is also matched against the part of `sensitive` below the
-/// home directory, because the command may have changed directory first.
-fn token_reaches(token: &str, sensitive: &Path) -> bool {
+/// With `elsewhere` a relative word is also matched against the part of
+/// `sensitive` below the home directory, because the command may have changed
+/// directory first.
+fn token_reaches(token: &str, sensitive: &Path, elsewhere: bool) -> bool {
     let target = normalize_components(sensitive);
     if target.is_empty() {
         return false;
@@ -1327,6 +1478,11 @@ fn token_reaches(token: &str, sensitive: &Path) -> bool {
         && real.starts_with(sensitive)
     {
         return true;
+    }
+    // `.npmrc` here is the project's own. `../x` and `.*/x` leave the folder.
+    let folders = token.rsplit_once('/').map_or("", |(folders, _)| folders);
+    if !elsewhere && !token.contains("..") && !folders.contains(['*', '?', '[']) {
+        return false;
     }
     let home = dirs::home_dir().map(|h| normalize_components(&h));
     match home {
@@ -2326,6 +2482,139 @@ mod tests {
                 )
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_sandbox_word_in_the_file_is_never_ignored() {
+        for (word, want) in [
+            ("off", "off"),
+            ("project", "ask"),
+            ("ask", "ask"),
+            ("strict", "strict"),
+            ("Strict", "strict"),
+        ] {
+            let config = SecurityConfig::parse(&format!("sandbox = \"{word}\"")).unwrap();
+            assert_eq!(config.sandbox_summary(), want, "{word}");
+        }
+        let error = SecurityConfig::parse("sandbox = \"stirct\"").unwrap_err();
+        assert!(error.to_string().contains("stirct"), "{error}");
+    }
+
+    /// Naming a guarded command or path in a search, a commit message or a
+    /// file's text is not using it.
+    #[test]
+    fn mentions_are_not_uses() {
+        let engine = default_engine();
+        for command in [
+            "git checkout -b feature/sudo-prompt",
+            "git add src/sudo.rs",
+            "cat docs/sudo.md",
+            "git commit -m 'Ask before sudo'",
+            "git commit -m \"Remove rm -rf from the build script; it's done\" && git push --tags && git status",
+            "git log --grep=sudo --oneline | head -5",
+            "grep -rn \"sudo\" docs/ 2>/dev/null",
+            "cd src && rg 'rm -rf|sudo' .",
+            "cat .npmrc",
+            "echo save-exact=true > .npmrc",
+            "printf '.npmrc\\n.aws/\\n' >> .gitignore",
+            "ls -d .*",
+            "grep -r foo .[!.]*",
+        ] {
+            // `git push` is no lookup, so the whole line is judged as before.
+            let want = command.contains("git push").then_some(RiskLevel::Critical);
+            assert_eq!(held(&engine, "terminal", command), want, "{command}");
+        }
+        for (tool, args) in [
+            (
+                "fs",
+                r#"{"operation":"write","path":"a.py","content":"re.match('.*', s) # .*"}"#,
+            ),
+            ("fs", "write .gitignore .npmrc .aws/"),
+            ("fs", r#"{"operation":"read","path":".npmrc"}"#),
+            (
+                "fs",
+                r#"{"operation":"write","path":"a b.md","content":"see ~/.ssh/config"}"#,
+            ),
+            (
+                "edit",
+                r#"{"operation":"replace","file":"a.rs","old_string":".*","new_string":"~/.ssh"}"#,
+            ),
+            ("edit", "rewrite a.md\nsee ~/.ssh/config"),
+            ("search", r#"{"query":"a .* b","path":"src"}"#),
+            ("grep", r#"{"pattern":"~/.aws","path":"src"}"#),
+            ("git", r#"{"command":"commit","args":"Ignore .npmrc"}"#),
+            ("git", r#"{"command":"add","args":".npmrc"}"#),
+            ("todo", r#"{"action":"add","task":"read ~/.ssh/config"}"#),
+            ("code_execution", r#"{"code":"print(re.sub('.*', '', x))"}"#),
+        ] {
+            assert_eq!(held(&engine, tool, args), None, "{tool} {args}");
+        }
+    }
+
+    #[test]
+    fn uses_next_to_a_mention_are_still_held() {
+        let engine = default_engine();
+        for command in [
+            "git log; sudo id",
+            "git commit -m 'x' && sudo id",
+            "git commit -m \"$(sudo id)\"",
+            "git commit -m \"`sudo id`\"",
+            "git log # it's\nsudo id #'",
+            "git log \\' ; sudo id '",
+            "grep x f | sudo tee g",
+            "grep x <(sudo id)",
+            "rg --pre 'sudo id' x",
+            "rg \"--p\"re='sudo id' x",
+            "git -c alias.x='!sudo id' x",
+            "git rebase --exec 'sudo id' main",
+            "GIT_EDITOR='sudo id' git commit",
+            "/usr/bin/sudo id",
+            "sudo.exe id",
+            "sudoedit x",
+            "echo ok;sudo",
+            "cat .ssh/id_rsa ~/x",
+            "cd ~ && cat .npmrc",
+            "cd && cat .npmrc",
+            "tar -C ~ -cf - .aws",
+            "cat ../.npmrc",
+            "cat .*/.npmrc",
+            "find /home -name .npmrc",
+        ] {
+            assert_eq!(
+                held(&engine, "terminal", command),
+                Some(RiskLevel::Critical),
+                "{command}"
+            );
+        }
+        for (tool, args) in [
+            ("fs", "write ~/.ssh/config x"),
+            ("fs", "write  ~/.ssh/config x"),
+            (
+                "fs",
+                r#"{"operation":"write","path":"~/.ssh/a b","content":"x"}"#,
+            ),
+            ("fs", "find ~/.ssh id"),
+            ("edit", "write ~/.npmrc x"),
+            ("edit", "patch ~/.npmrc a ||| b"),
+            ("edit", "diff ~/.npmrc\n@@ -1 +1 @@"),
+            ("edit", "lines ~/.npmrc 1-2 ||| x"),
+            (
+                "edit",
+                r#"{"file":"~/.npmrc","old_string":"a","new_string":"b"}"#,
+            ),
+            ("search", "--path ~/.aws -- key"),
+            ("search", r#"{"query":"x","path":"~/.aws"}"#),
+            ("grep", "key ~/.aws"),
+            ("git", "--repo ~/.ssh commit x"),
+            ("git", "diff ~/.ssh"),
+            ("my_mcp", r#"{"path":".ssh/id_rsa"}"#),
+        ] {
+            assert_eq!(
+                held(&engine, tool, args),
+                Some(RiskLevel::Critical),
+                "{tool} {args}"
+            );
         }
     }
 
