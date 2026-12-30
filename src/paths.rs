@@ -127,7 +127,7 @@ pub fn migrate_legacy() {
     #[cfg(target_os = "macos")]
     if let Err(err) = migrate_legacy_in(|key| std::env::var(key).ok(), dirs::home_dir().as_deref())
     {
-        tracing::warn!("XDG path migration failed: {err}");
+        tracing::error!("moving files to the XDG directories failed: {err}");
     }
 }
 
@@ -212,11 +212,24 @@ fn merge_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     if !path_exists(dst) {
         return move_tree(src, dst);
     }
+    #[cfg(unix)]
+    let data_entries = data_entry_names(src);
     for entry in std::fs::read_dir(src)? {
         let name = entry?.file_name();
         let (from, to) = (src.join(&name), dst.join(&name));
+        #[cfg(unix)]
+        if !path_exists(&to) && std::fs::symlink_metadata(&from).is_ok_and(|meta| meta.is_symlink())
+        {
+            // A dotfile manager's link stays, and works from both sides. Those
+            // to the data moved just before are not needed here.
+            if !data_entries.iter().any(|entry| name == entry.as_str()) {
+                std::os::unix::fs::symlink(&from, &to)?;
+            }
+            continue;
+        }
         if real_metadata(&from).is_some() && path_exists(&to) {
-            tracing::warn!(
+            // Said once and never again, so at the level shown by default.
+            tracing::error!(
                 "{} was not moved: {} exists already",
                 from.display(),
                 to.display()
@@ -265,6 +278,17 @@ fn relocate_data_entries(from: &Path, to: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     for name in data_entry_names(from) {
+        // The journal of a database that stays must not end up beside the
+        // other one of that name: SQLite would write it into that.
+        let database = ["-wal", "-shm", "-journal"]
+            .iter()
+            .find_map(|suffix| name.strip_suffix(suffix));
+        if let Some(database) = database
+            && real_metadata(&from.join(database)).is_some()
+            && path_exists(&to.join(database))
+        {
+            continue;
+        }
         move_tree(&from.join(&name), &to.join(name))?;
     }
     Ok(())
@@ -820,6 +844,41 @@ mod tests {
         assert_eq!(std::fs::read(config.join("memory.db")).unwrap(), b"legacy");
         assert_eq!(std::fs::read(new_cache.join("a.txt")).unwrap(), b"new");
         assert_eq!(std::fs::read(old_cache.join("a.txt")).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migration_keeps_linked_settings_and_journals_with_their_database() {
+        let home = tempfile::tempdir().unwrap();
+        let old = home.path().join("Library/Application Support/openshield");
+        let new = home.path().join(".config/openshield");
+        let data = home.path().join(".local/share/openshield");
+        for dir in [&old, &new, &data] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let dotfile = home.path().join("dotfiles-security.toml");
+        std::fs::write(&dotfile, b"policy").unwrap();
+        std::os::unix::fs::symlink("../../../dotfiles-security.toml", old.join("security.toml"))
+            .unwrap();
+        std::fs::write(old.join("skills.db"), b"moves").unwrap();
+        std::fs::write(new.join("desktop.token"), b"token").unwrap();
+        std::fs::write(old.join("memory.db"), b"old").unwrap();
+        std::fs::write(old.join("memory.db-wal"), b"old journal").unwrap();
+        std::fs::write(data.join("memory.db"), b"new").unwrap();
+
+        migrate_legacy_in(no_env, Some(home.path())).unwrap();
+
+        assert_eq!(std::fs::read(new.join("security.toml")).unwrap(), b"policy");
+        assert_eq!(std::fs::read(data.join("memory.db")).unwrap(), b"new");
+        assert!(!path_exists(&data.join("memory.db-wal")));
+        assert_eq!(std::fs::read(data.join("skills.db")).unwrap(), b"moves");
+        assert!(!path_exists(&new.join("skills.db")));
+        // The one that lost its place is kept, whole.
+        assert_eq!(std::fs::read(new.join("memory.db")).unwrap(), b"old");
+        assert_eq!(
+            std::fs::read(new.join("memory.db-wal")).unwrap(),
+            b"old journal"
+        );
     }
 
     #[test]
