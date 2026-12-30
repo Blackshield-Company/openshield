@@ -105,13 +105,16 @@ impl AgentRunner {
         )
         .unwrap_or_else(|e| {
             tracing::warn!(
-                "Failed to initialize security engine for swarm agent: {}. Using default.",
+                "Failed to initialize security engine for swarm agent: {}. \
+                 Its tool calls are refused.",
                 e
             );
-            crate::security::SecurityEngine::new(crate::security::SecurityConfig::default())
-                .unwrap_or_else(|_| {
-                    panic!("Failed to create default security engine for swarm agent");
-                })
+            // Not the defaults: they allow more than the user's rules may.
+            let mut rules = crate::security::SecurityConfig::ask_for_everything();
+            rules.choose_sandbox("off");
+            crate::security::SecurityEngine::new(rules).unwrap_or_else(|_| {
+                panic!("Failed to create default security engine for swarm agent");
+            })
         });
 
         Self {

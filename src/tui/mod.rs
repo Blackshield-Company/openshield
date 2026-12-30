@@ -6148,7 +6148,14 @@ async fn handle_slash_result(
                     app.add_system_message(format!("Error: {}", e));
                 }
             } else if let Some(profile_name) = mode_str.strip_prefix("profile:") {
-                if let Err(e) = app.profile_registry.switch(profile_name) {
+                if app.rules_missing && matches!(profile_name, "coding" | "yolo") {
+                    // As with yolo mode: these answer the questions that
+                    // stand in for the user's own rules.
+                    app.add_system_message(format!(
+                        "⚠️ Profile '{profile_name}' not applied: security.toml could not be \
+                         loaded, so your own rules are unknown. Fix it and start OpenShield again."
+                    ));
+                } else if let Err(e) = app.profile_registry.switch(profile_name) {
                     app.add_system_message(format!("❌ {}", e));
                 } else {
                     // A profile is a new set of rules: nothing allowed before
@@ -7065,6 +7072,13 @@ mod app_tests {
             assert_eq!(decision(&app, "terminal", "ls"), "ask");
         }
         assert!(feed(&app).contains("YOLO mode stays off"));
+        // Nor may a profile that allows more than asking.
+        for profile in ["coding", "yolo"] {
+            command(&mut app, &format!("/profile {profile}")).await;
+            assert_eq!(decision(&app, "terminal", "ls"), "ask", "{profile}");
+        }
+        command(&mut app, "/profile readonly").await;
+        assert_ne!(decision(&app, "terminal", "ls"), "run");
 
         let app = test_app();
         assert_eq!(decision(&app, "terminal", "ls"), "run");
