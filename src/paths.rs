@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 const APP: &str = "openshield";
+#[cfg(any(test, target_os = "macos"))]
 const MIGRATED_MARKER: &str = ".xdg-migrated";
 
 #[derive(Clone, Copy)]
@@ -121,17 +122,17 @@ pub fn migrate_legacy() {
     }
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn config_dir_from(env: impl Fn(&str) -> Option<String>, home: Option<&Path>) -> Option<PathBuf> {
     base_dir_from(Base::Config, env, home)
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn data_dir_from(env: impl Fn(&str) -> Option<String>, home: Option<&Path>) -> Option<PathBuf> {
     base_dir_from(Base::Data, env, home)
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn cache_dir_from(env: impl Fn(&str) -> Option<String>, home: Option<&Path>) -> Option<PathBuf> {
     base_dir_from(Base::Cache, env, home)
 }
@@ -151,7 +152,7 @@ fn base_dir_from(
     home.map(|home| home.join(base.fallback_rel()).join(APP))
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn migrate_legacy_in(
     env: impl Fn(&str) -> Option<String>,
     home: Option<&Path>,
@@ -194,7 +195,7 @@ fn migrate_legacy_in(
 
 /// [`move_tree`], or entry by entry when `dst` is there already: 1.2.2 made
 /// `~/.config/openshield` on macOS for `desktop.token` alone.
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn merge_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     if src == dst || real_metadata(src).is_none() {
         return Ok(());
@@ -218,7 +219,7 @@ fn merge_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn write_migration_marker(marker: &Path) -> std::io::Result<()> {
     use std::io::Write;
 
@@ -249,7 +250,7 @@ fn write_migration_marker(marker: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn relocate_data_entries(from: &Path, to: &Path) -> std::io::Result<()> {
     if from == to || real_metadata(from).is_none() {
         return Ok(());
@@ -260,7 +261,7 @@ fn relocate_data_entries(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn data_entry_names(dir: &Path) -> Vec<String> {
     let mut names = vec![
         "memory.db".to_string(),
@@ -293,12 +294,12 @@ fn data_entry_names(dir: &Path) -> Vec<String> {
     names
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn move_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     move_tree_with(src, dst, false, verify_tree)
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn move_tree_with(
     src: &Path,
     dst: &Path,
@@ -319,7 +320,7 @@ fn move_tree_with(
     Ok(())
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn move_path(
     src: &Path,
     dst: &Path,
@@ -353,7 +354,7 @@ fn move_path(
     remove_path(src)
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn staging_path(dst: &Path) -> std::io::Result<PathBuf> {
     let name = dst.file_name().ok_or_else(|| {
         std::io::Error::new(
@@ -367,7 +368,7 @@ fn staging_path(dst: &Path) -> std::io::Result<PathBuf> {
     Ok(dst.with_file_name(staging))
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn already_exists(path: &Path) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
@@ -375,7 +376,7 @@ fn already_exists(path: &Path) -> std::io::Error {
     )
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     let meta = std::fs::symlink_metadata(src)?;
     if meta.file_type().is_symlink() {
@@ -415,7 +416,7 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::copy(src, dst).map(|_| ())
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn verify_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     let src_meta = std::fs::symlink_metadata(src)?;
     let dst_meta = std::fs::symlink_metadata(dst)?;
@@ -447,14 +448,14 @@ fn verify_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     Err(verification_failed(src, dst, "unsupported file type"))
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn directory_entries(path: &Path) -> std::io::Result<Vec<std::ffi::OsString>> {
     std::fs::read_dir(path)?
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect()
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn verify_file(src: &Path, dst: &Path, src_len: u64, dst_len: u64) -> std::io::Result<()> {
     use std::io::Read;
 
@@ -483,7 +484,7 @@ fn verify_file(src: &Path, dst: &Path, src_len: u64, dst_len: u64) -> std::io::R
     Ok(())
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn verification_failed(src: &Path, dst: &Path, reason: &str) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidData,
@@ -495,7 +496,7 @@ fn verification_failed(src: &Path, dst: &Path, reason: &str) -> std::io::Error {
     )
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn remove_path(path: &Path) -> std::io::Result<()> {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return Ok(());
@@ -507,7 +508,7 @@ fn remove_path(path: &Path) -> std::io::Result<()> {
     }
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn leave_redirect(src: &Path, dst: &Path, source_is_dir: bool) {
     #[cfg(unix)]
     if let Err(err) = std::os::unix::fs::symlink(dst, src) {
@@ -526,7 +527,7 @@ fn leave_redirect(src: &Path, dst: &Path, source_is_dir: bool) {
     }
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 #[cfg(unix)]
 fn write_moved_note(src: &Path, dst: &Path, source_is_dir: bool) -> std::io::Result<()> {
     use std::io::Write;
@@ -549,12 +550,12 @@ fn write_moved_note(src: &Path, dst: &Path, source_is_dir: bool) -> std::io::Res
     Ok(())
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn path_exists(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn real_metadata(path: &Path) -> Option<std::fs::Metadata> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() {
