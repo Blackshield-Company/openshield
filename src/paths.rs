@@ -103,17 +103,18 @@ pub fn resolve_user_path(path: &str) -> PathBuf {
     PathBuf::from(shellexpand::tilde(path).as_ref())
 }
 
-/// Move legacy macOS `dirs` locations (and data files that used to live in
-/// the config dir) into the XDG directories. Never fatal: errors are logged.
-/// Runs once, marked by `data_dir/.xdg-migrated`. Does not overwrite an
-/// existing destination. On unix the old path is left as a symlink, or a
-/// `MOVED_TO_XDG.txt` note if the symlink cannot be created.
+/// Move the files older versions kept under `~/Library` on macOS into the
+/// XDG directories. Never fatal: errors are logged. Runs once per home, not
+/// once per data directory. Never overwrites: a file that exists on both
+/// sides stays where it is and is named in a warning. The old path is left
+/// as a symlink, or a `MOVED_TO_XDG.txt` note if none can be created.
+///
+/// Only macOS moves anything. On other systems earlier versions already
+/// followed `XDG_*_HOME`, so a value that differs from last time (a demo, a
+/// test, the terminal of a snap or flatpak) is another set of files, not a
+/// new home for these.
 pub fn migrate_legacy() {
-    #[cfg(not(all(unix, not(target_os = "android"))))]
-    {
-        return;
-    }
-    #[cfg(all(unix, not(target_os = "android")))]
+    #[cfg(target_os = "macos")]
     if let Err(err) = migrate_legacy_in(|key| std::env::var(key).ok(), dirs::home_dir().as_deref())
     {
         tracing::warn!("XDG path migration failed: {err}");
@@ -158,48 +159,63 @@ fn migrate_legacy_in(
     let Some(home) = home else {
         return Ok(());
     };
-    let Some(data) = data_dir_from(&env, Some(home)) else {
+    let old_config = home.join("Library/Application Support").join(APP);
+    let old_cache = home.join("Library/Caches").join(APP);
+    // The marker lies with the old files: another `XDG_DATA_HOME` later on
+    // must not move them again. A moved directory is a symlink by now.
+    let marker = old_config.join(MIGRATED_MARKER);
+    let pending = || {
+        !path_exists(&marker)
+            && (real_metadata(&old_config).is_some() || real_metadata(&old_cache).is_some())
+    };
+    if !pending() {
+        return Ok(());
+    }
+    let (Some(config), Some(data), Some(cache)) = (
+        config_dir_from(&env, Some(home)),
+        data_dir_from(&env, Some(home)),
+        cache_dir_from(&env, Some(home)),
+    ) else {
         return Ok(());
     };
-    let marker = data.join(MIGRATED_MARKER);
-    if path_exists(&marker) {
+    // One process at a time: checking that a destination is free and then
+    // renaming onto it is two steps, and a second process that had seen the
+    // old file would rename the symlink left there over the moved one.
+    let lock = std::fs::File::create(home.join("Library").join(".openshield-xdg-migration.lock"))?;
+    lock.lock()?;
+    if !pending() {
         return Ok(());
     }
-    let config = config_dir_from(&env, Some(home));
-    let cache = cache_dir_from(&env, Some(home));
-
-    if let Some(cache) = &cache {
-        for src in [
-            home.join("Library/Caches").join(APP),
-            home.join(".cache").join(APP),
-        ] {
-            move_tree(&src, cache)?;
-        }
-    }
-    move_tree(&home.join(".local/share").join(APP), &data)?;
-
-    let config_roots = [
-        home.join("Library/Application Support").join(APP),
-        home.join(".config").join(APP),
-    ];
-    let mut config_sources: Vec<PathBuf> = config_roots.to_vec();
-    if let Some(cfg) = &config {
-        if !config_sources.iter().any(|path| path == cfg) {
-            config_sources.push(cfg.clone());
-        }
-        for src in &config_sources {
-            relocate_data_entries(src, &data)?;
-        }
-        for src in &config_roots {
-            move_tree(src, cfg)?;
-        }
-    } else {
-        for src in &config_sources {
-            relocate_data_entries(src, &data)?;
-        }
-    }
-
+    relocate_data_entries(&old_config, &data)?;
+    merge_tree(&old_config, &config)?;
+    merge_tree(&old_cache, &cache)?;
     write_migration_marker(&marker)
+}
+
+/// [`move_tree`], or entry by entry when `dst` is there already: 1.2.2 made
+/// `~/.config/openshield` on macOS for `desktop.token` alone.
+#[cfg(any(test, all(unix, not(target_os = "android"))))]
+fn merge_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if src == dst || real_metadata(src).is_none() {
+        return Ok(());
+    }
+    if !path_exists(dst) {
+        return move_tree(src, dst);
+    }
+    for entry in std::fs::read_dir(src)? {
+        let name = entry?.file_name();
+        let (from, to) = (src.join(&name), dst.join(&name));
+        if real_metadata(&from).is_some() && path_exists(&to) {
+            tracing::warn!(
+                "{} was not moved: {} exists already",
+                from.display(),
+                to.display()
+            );
+            continue;
+        }
+        move_tree(&from, &to)?;
+    }
+    Ok(())
 }
 
 #[cfg(any(test, all(unix, not(target_os = "android"))))]
