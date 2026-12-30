@@ -29,7 +29,7 @@ use crate::providers::{
 };
 use crate::security::{SecurityDecision, SecurityEngine};
 use crate::skills::{SkillRegistry, format_skills_prompt};
-use crate::tools::{execute_tool, get_openai_tool_definitions, normalize_tool_args};
+use crate::tools::{execute_tool, get_openai_tool_definitions};
 
 use super::event::HarnessEvent;
 use super::response::{HarnessResponse, HarnessState, ModelResponse, ToolExecutionResult};
@@ -1500,19 +1500,21 @@ impl HarnessEngine {
             }
         }
 
-        // Normalize args and execute — inside spawn_blocking with a hard
-        // timeout so a stuck tool (e.g. a terminal command waiting on stdin)
+        // Execute (`execute_tool` normalizes the arguments, once: doing it
+        // here as well would decode a nested JSON string that the check above
+        // never looked at) — inside spawn_blocking with a hard timeout so a stuck tool (e.g. a terminal command waiting on stdin)
         // can never wedge the whole turn forever. Timeout comes from
         // [autonomy] tool_timeout_secs; 0 = no limit (fully autonomous).
-        let normalized_args = normalize_tool_args(tool_name, args);
+        let run_args = args.clone();
         let tool_timeout_secs = self.app_config.autonomy.tool_timeout_secs;
         let tool_name_owned = tool_name.clone();
-        let process_owner = self.config.process_owner;
-        let exec_handle = tokio::task::spawn_blocking(move || match process_owner {
-            Some(owner) => crate::process::with_owner(owner, || {
-                execute_tool(&tool_name_owned, &normalized_args)
-            }),
-            None => execute_tool(&tool_name_owned, &normalized_args),
+        // Without an owner of its own a call could not be stopped below.
+        let process_owner = self
+            .config
+            .process_owner
+            .unwrap_or_else(crate::process::new_owner);
+        let exec_handle = tokio::task::spawn_blocking(move || {
+            crate::process::with_owner(process_owner, || execute_tool(&tool_name_owned, &run_args))
         });
         let exec_result = if tool_timeout_secs == 0 {
             exec_handle
@@ -1528,9 +1530,7 @@ impl HarnessEngine {
                 Ok(join_result) => join_result
                     .unwrap_or_else(|e| Some(Err(anyhow::anyhow!("Tool task panicked: {}", e)))),
                 Err(_) => {
-                    if let Some(owner) = process_owner {
-                        crate::process::kill_owner(owner);
-                    }
+                    crate::process::kill_owner(process_owner);
                     Some(Err(anyhow::anyhow!(
                         "Tool '{}' timed out after {}s",
                         tool_name,
@@ -1914,6 +1914,36 @@ mod tests {
             .expect("tool call result");
         assert!(!result.success);
         assert!(result.result.contains("Approval required"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn json_inside_the_arguments_is_not_unpacked_a_second_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let kept = dir.path().join("kept");
+        std::fs::create_dir(&kept).expect("mkdir");
+        let engine = gate_test_engine();
+        // Decoded once this is a harmless word for the shell, decoded twice
+        // it is a delete.
+        let inner = format!(r#"{{"command":"r\u006d -r {}"}}"#, kept.display());
+        let call = critical_tool_call(&inner);
+        let result = engine.execute_tool_call(&call).await.expect("result");
+        assert!(kept.exists(), "ran what was not judged: {}", result.result);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_timed_out_command_is_stopped_without_a_configured_owner() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = dir.path().join("marker");
+        let mut engine = gate_test_engine();
+        assert!(engine.config.process_owner.is_none());
+        engine.app_config.autonomy.tool_timeout_secs = 1;
+        let call = critical_tool_call(&format!("sleep 3; touch {}", marker.display()));
+        let result = engine.execute_tool_call(&call).await.expect("result");
+        assert!(result.result.contains("timed out"), "{}", result.result);
+        tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+        assert!(!marker.exists(), "the command went on after its time limit");
     }
 
     #[cfg(unix)]
