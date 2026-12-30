@@ -1715,6 +1715,27 @@ impl App {
         ask_phrases.iter().any(|p| lower.contains(p))
     }
 
+    /// Whether the agent is working on an answer.
+    fn turn_is_running(&self) -> bool {
+        self.is_streaming || self.stream_rx.is_some()
+    }
+
+    /// End the running turn: a held call is refused, the command it runs is
+    /// killed, and no further model request or tool call is made.
+    fn stop_turn(&mut self) {
+        self.is_streaming = false;
+        self.stream_start_time = None;
+        self.streaming_content.clear();
+        self.reasoning_content.clear();
+        self.is_reasoning = false;
+        self.approvals.clear();
+        self.stream_rx = None;
+        // Dropping the task ends the engine too, see `stream_model_response_task`.
+        if let Some(handle) = self.stream_task.take() {
+            handle.abort();
+        }
+    }
+
     fn auto_continue(&mut self) {
         // Configurable via [autonomy] max_auto_continues in config.toml.
         // 0 = unlimited: keep going until the model emits TASK_COMPLETE
@@ -1792,7 +1813,20 @@ pub async fn run(config: Config) -> Result<()> {
     }
     let mut last_tick = Instant::now();
 
+    // A closed window or a kill must not leave a command running behind it.
+    tokio::spawn(async {
+        let signal = crate::mcp::session::termination_signal().await;
+        crate::process::kill_all();
+        restore_terminal();
+        let stop_mcp = crate::mcp::session::shared();
+        let _ = tokio::time::timeout(Duration::from_secs(5), stop_mcp.shutdown()).await;
+        std::process::exit(128 + signal);
+    });
+
     let result = run_app(&mut app, &mut last_tick).await;
+
+    // The process waits for the turn's thread, so quitting must end it.
+    app.stop_turn();
 
     // Cleanup MCP connections
     app.shutdown_mcp().await;
@@ -1917,25 +1951,16 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
         }
 
         // Stall watchdog: if a stream has been inactive for over
-        // [autonomy] stream_stall_timeout_secs, unwedge the UI no matter where
+        // [autonomy] stream_stall_timeout_secs, end the turn no matter where
         // the background task is stuck (hung HTTP request, stuck tool, dead
-        // channel). 0 = disabled (fully autonomous). The orphaned task's sends
-        // will fail silently once we drop the receiver.
+        // channel). 0 = disabled (fully autonomous).
         let stall_timeout = app.config.autonomy.stream_stall_timeout_secs;
         if stall_timeout > 0
             && app.is_streaming
             && let Some(started) = app.stream_start_time
             && started.elapsed() > Duration::from_secs(stall_timeout)
         {
-            app.is_streaming = false;
-            app.stream_start_time = None;
-            app.is_reasoning = false;
-            app.reasoning_content.clear();
-            app.stream_rx = None;
-            // Abort the background task to prevent memory leak from orphaned task
-            if let Some(handle) = app.stream_task.take() {
-                handle.abort();
-            }
+            app.stop_turn();
             app.add_system_message(format!(
                 "⚠️ Response stalled for {} minutes — stream reset so you can keep chatting. \
                  Type 'continue' to retry the last turn. \
@@ -2478,6 +2503,9 @@ async fn handle_input(app: &mut App, key: KeyEvent) -> Result<bool> {
 
                 if app.ctrl_c_count >= 2 {
                     return Ok(true);
+                } else if app.turn_is_running() {
+                    app.stop_turn();
+                    app.add_system_message("⏹ Stopped. Press Ctrl+C again to quit.".to_string());
                 } else if !app.input.is_empty() {
                     app.input.clear();
                     app.cursor_position = 0;
@@ -4325,19 +4353,9 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
                 || *word == "hold on"
                 || *word == "hold up"
                 || *word == "pause")
-                && (app.is_streaming || app.stream_rx.is_some())
+                && app.turn_is_running()
             {
-                app.is_streaming = false;
-                app.stream_start_time = None;
-                app.streaming_content.clear();
-                app.reasoning_content.clear();
-                app.is_reasoning = false;
-                app.approvals.clear();
-                app.stream_rx = None; // drop receiver → background task's tx.send() will fail
-                // Abort the background task to prevent memory leak from orphaned task
-                if let Some(handle) = app.stream_task.take() {
-                    handle.abort();
-                }
+                app.stop_turn();
             }
             app.add_system_message(response.to_string());
             return Ok(());
@@ -5229,12 +5247,18 @@ async fn stream_model_response_task(
     let tx_for_blocking = tx.clone();
     let history_for_blocking = history;
 
+    // The engine runs on a blocking thread, which aborting this task (stop,
+    // stall reset, quit) does not reach. It watches this channel: the sender
+    // going away with this task ends the turn.
+    let (_running, mut stopped) = tokio::sync::watch::channel(());
+    let process_owner = crate::process::new_owner();
+
     let handle = tokio::task::spawn_blocking(move || -> Result<()> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .context("failed to build local runtime for harness streaming")?;
-        rt.block_on(async {
+        let turn = async {
             let harness_config = crate::harness::HarnessConfig {
                 primary_model: model_for_blocking,
                 max_tool_loops: 10,
@@ -5242,7 +5266,7 @@ async fn stream_model_response_task(
                 memory_context_limit: 5,
                 skills_enabled: true,
                 secondary_models: Vec::new(),
-                process_owner: None,
+                process_owner: Some(process_owner),
                 headless_mode: false,
                 stream_stall_timeout: None,
                 stream_retry_base_delay: None,
@@ -5350,6 +5374,17 @@ async fn stream_model_response_task(
                     run_result.map(|_| ())
                 })
                 .await
+        };
+        let finished = rt.block_on(async {
+            tokio::select! {
+                biased;
+                _ = stopped.changed() => None,
+                result = turn => Some(result),
+            }
+        });
+        finished.unwrap_or_else(|| {
+            kill_tool(rt, process_owner);
+            Ok(())
         })
     });
 
@@ -5368,6 +5403,25 @@ async fn stream_model_response_task(
             Err(anyhow::anyhow!("Harness task panicked: {}", e))
         }
     }
+}
+
+/// End the tool a stopped turn was running. It is on a thread of its own and
+/// may start one program after another, so kill them until it is done. One
+/// that is busy without a program (a web request) is left to its own timeout.
+fn kill_tool(rt: tokio::runtime::Runtime, owner: crate::process::ProcessOwner) {
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let killer = std::thread::spawn({
+        let done = done.clone();
+        move || {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                crate::process::kill_owner(owner);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    });
+    rt.shutdown_timeout(Duration::from_secs(2));
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = killer.join();
 }
 
 #[allow(dead_code)]
@@ -6835,5 +6889,119 @@ mod app_tests {
             assert!(app.stream_task.is_none() && app.stream_rx.is_none());
             assert_eq!(app.mode, AppMode::Normal, "{text}");
         }
+    }
+
+    /// A model on loopback that asks for `tool` in every answer. Counts the
+    /// requests it gets.
+    fn model_that_never_stops(
+        name: &str,
+        args: serde_json::Value,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/v1", listener.local_addr().expect("addr"));
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let call = serde_json::json!({"choices": [{"index": 0, "finish_reason": null,
+            "delta": {"tool_calls": [{"index": 0, "id": "c1", "type": "function",
+                "function": {"name": name, "arguments": args.to_string()}}]}}]});
+        let end = serde_json::json!({"choices": [{"index": 0, "delta": {},
+            "finish_reason": "tool_calls"}]});
+        let body = format!("data: {call}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+        let count = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                let mut seen = Vec::new();
+                let mut buffer = [0u8; 65536];
+                while let Ok(n) = stream.read(&mut buffer)
+                    && n > 0
+                {
+                    seen.extend_from_slice(&buffer[..n]);
+                }
+                if seen.starts_with(b"POST") {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (url, requests)
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..600 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("waited 30 s for {what}");
+    }
+
+    /// Start a turn against a model that asks for `args` on every request.
+    async fn app_with_turn(
+        name: &str,
+        args: serde_json::Value,
+    ) -> (App, Arc<std::sync::atomic::AtomicUsize>) {
+        let (url, requests) = model_that_never_stops(name, args);
+        let mut app = test_app();
+        app.evolution = None;
+        for provider in app.config.providers.values_mut() {
+            provider.base_url = url.clone();
+            provider.api_key = "k".to_string();
+            provider.env_file = None;
+        }
+        app.config.auto_route = false;
+        process_user_input(&mut app, "go on and on".to_string())
+            .await
+            .expect("turn started");
+        assert!(app.turn_is_running());
+        (app, requests)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_ends_the_turn_and_its_further_tool_calls() {
+        let args = serde_json::json!({"operation": "list", "path": "."});
+        let (mut app, requests) = app_with_turn("fs", args).await;
+        let count = || requests.load(std::sync::atomic::Ordering::SeqCst);
+        until("the second request", || count() >= 2).await;
+        process_user_input(&mut app, "stop".to_string())
+            .await
+            .expect("stop");
+        assert!(!app.turn_is_running());
+        // One request may be on its way.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let after = count();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(count(), after, "the agent went on after stop");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_kills_the_command_that_is_running() {
+        let dir = crate::paths::data_dir()
+            .expect("test home")
+            .join("stopped-command");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let (started, late) = (dir.join("started"), dir.join("late"));
+        let command = format!(
+            "touch {}; sleep 2; touch {}",
+            started.display(),
+            late.display()
+        );
+        let args = serde_json::json!({ "command": command });
+        let (mut app, _) = app_with_turn("terminal", args).await;
+        until("the command", || started.exists()).await;
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let quit = handle_input(&mut app, ctrl_c).await.expect("ctrl+c");
+        assert!(!quit, "the first Ctrl+C only stops the turn");
+        assert!(!app.turn_is_running());
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!late.exists(), "the command ran on after Ctrl+C");
     }
 }
