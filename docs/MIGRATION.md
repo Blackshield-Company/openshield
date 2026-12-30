@@ -127,7 +127,9 @@ These apply to `openshield serve` (port 9310).
   gets `403` unless it comes from the desktop app, from a page on this machine
   (`http://localhost`, `http://127.0.0.1`, any port) or from an entry of
   `[desktop] allowed_origins`. `Origin: null` is refused too. Requests without
-  `Origin` (CLI, native apps, curl) are not affected.
+  `Origin` (CLI, native apps, curl) are not affected. The OpenShield browser
+  extension needs this step: its settings page shows the origin to add, and
+  `openshield serve` reads the list when it starts.
 - **Sockets end with their token.** The token is checked on every frame, before
   every message the server sends, and every 5 seconds during a run. When a
   pairing token expires or is revoked, the socket gets an error frame, closes,
