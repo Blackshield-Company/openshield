@@ -10,7 +10,7 @@
 # default features).
 #
 # Environment overrides:
-#   OPENSHIELD_VERSION  release tag to install (default: latest), e.g. v1.1.0
+#   OPENSHIELD_VERSION  release tag to install (default: latest), e.g. v1.1.0 or 1.1.0
 #   BIN_DIR             install directory (default: ~/.local/bin)
 #   OPENSHIELD_FROM_SOURCE=1  skip the binary download, build with cargo
 #   OPENSHIELD_SKIP_CHECKSUM=1  install even when the .sha256 file or a sha256
@@ -26,6 +26,10 @@ REPO_URL="https://github.com/${OWNER_REPO}"
 VERSION="${OPENSHIELD_VERSION:-latest}"
 BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
 DRY_RUN="${DRY_RUN:-0}"
+# Release tags start with a v: `1.3.0` means v1.3.0.
+case "$VERSION" in
+    [0-9]*) VERSION="v${VERSION}" ;;
+esac
 
 say() { printf '%s\n' "$*"; }
 err() { printf 'error: %s\n' "$*" >&2; }
@@ -122,10 +126,30 @@ install_binary() {
         err "${exe} not found in ${archive}"
         exit 1
     fi
-    mkdir -p "$BIN_DIR"
-    install -m 0755 "$found" "${BIN_DIR}/${exe}" 2> /dev/null \
-        || { cp "$found" "${BIN_DIR}/${exe}" && chmod 0755 "${BIN_DIR}/${exe}"; }
+    chmod 0755 "$found"
+    if ! "$found" --version > /dev/null; then
+        err "the downloaded ${exe} does not start on this system (see above); nothing was installed"
+        err "(Linux builds need glibc 2.35 or newer and libssl.so.3; OPENSHIELD_FROM_SOURCE=1 builds one here;"
+        err "if ${tmp} does not allow programs to run, set TMPDIR to a directory that does)"
+        exit 1
+    fi
+    # `set -e` is off in here (the caller tests our status), so check each step.
+    if ! mkdir -p "$BIN_DIR" || ! place_binary "$found" "${BIN_DIR}/${exe}"; then
+        err "could not write ${BIN_DIR}/${exe}"
+        exit 1
+    fi
     say "Installed ${BIN_DIR}/${exe}"
+}
+
+# Put the new binary beside the old one, then rename it over: a full disk or a
+# running openshield must not leave half a file or none.
+place_binary() { # from to
+    local fresh="${2}.new.$$"
+    if cp "$1" "$fresh" && chmod 0755 "$fresh" && mv -f "$fresh" "$2"; then
+        return 0
+    fi
+    rm -f "$fresh"
+    return 1
 }
 
 # Verify archive against the published .sha256. Fails closed: a missing
@@ -179,6 +203,10 @@ version_gt() {
     b="${2#v}"
     a="${a%%[-+]*}"
     b="${b%%[-+]*}"
+    # A name such as `main` is no number; git will say whether it is a tag.
+    case "$a$b" in
+        *[!0-9.]*) return 1 ;;
+    esac
     IFS=. read -r a_major a_minor a_patch <<< "$a"
     IFS=. read -r b_major b_minor b_patch <<< "$b"
     a_major=$((10#${a_major:-0}))
@@ -202,7 +230,8 @@ install_from_source() {
         err "cargo not found. Install Rust from https://rustup.rs and re-run this script."
         exit 1
     fi
-    local args=(install --git "${REPO_URL}.git" --locked)
+    # --force: cargo refuses to replace a binary it did not install itself.
+    local args=(install --git "${REPO_URL}.git" --locked --force)
     local tag="$VERSION"
     if [ "$tag" = "latest" ]; then
         tag="$(latest_release_tag)"
