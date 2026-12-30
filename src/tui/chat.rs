@@ -55,7 +55,8 @@ pub(crate) fn handle_user_tool_invocation(app: &mut App, input: &str) -> Result<
 
     app.add_system_message(format!("🔧 Using tool: {}", tool_name));
 
-    match found_tool.execute(args) {
+    // The form the check above judged.
+    match found_tool.execute(&crate::tools::normalize_tool_args(tool_name, args)) {
         Ok(result) => {
             let sanitized = app.security_engine.sanitize_output(tool_name, &result);
             // Tools report usage/parse failures as Ok(String) — detect them.

@@ -1255,8 +1255,9 @@ fn run_checked_tool(tool_name: &str, args: &str) -> String {
     }
 
     match find_tool(tool_name) {
+        // The form the check above judged.
         Some(tool) => tool
-            .execute(args)
+            .execute(&crate::tools::normalize_tool_args(tool_name, args))
             .unwrap_or_else(|e| format!("Tool error: {}", e)),
         None => format!("Unknown tool: {}", tool_name),
     }
@@ -1442,5 +1443,7 @@ mod tests {
     fn a_tool_that_needs_approval_is_not_run() {
         let said = run_checked_tool("terminal", "sudo true");
         assert!(said.starts_with(['🔒', '🚫']), "{said}");
+        let said = run_checked_tool("fs", r#"{"operation":"stat","path":"Cargo.toml"}"#);
+        assert!(said.contains("bytes"), "{said}");
     }
 }

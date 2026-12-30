@@ -978,6 +978,8 @@ async fn main() -> anyhow::Result<()> {
                                 }
 
                                 println!("🔧 Executing: {} {}", tool_name, args);
+                                // The form the check above judged.
+                                let args = tools::normalize_tool_args(&tool_name, &args);
                                 match tools::find_tool(&tool_name) {
                                     Some(tool) => match tool.execute(&args) {
                                         Ok(result) => {
