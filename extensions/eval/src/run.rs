@@ -1066,6 +1066,8 @@ mod tests {
     }
 
     /// Thousands of new files, harness state and a user's own diff program.
+    /// Not on Windows, where git by default refuses paths as long as these.
+    #[cfg(unix)]
     #[test]
     fn diff_of_very_many_files_leaves_out_harness_state() {
         let root = temp_root();
