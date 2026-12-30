@@ -659,7 +659,6 @@ mod tests {
         app.clone().oneshot(req).await.unwrap().status()
     }
 
-    #[cfg(unix)]
     fn token_test_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "openshield-auth-{name}-{}-{}",
@@ -723,6 +722,26 @@ mod tests {
         assert!(!token.is_empty());
         assert!(std::fs::read_to_string(&path).unwrap().trim() == token);
         assert_eq!(token_mode(&path), 0o600);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn two_first_starts_at_once_agree_on_the_token() {
+        let dir = token_test_dir("race");
+        for round in 0..50 {
+            let path = dir.join(format!("{round}.token"));
+            let path = path.to_str().unwrap();
+            let go = std::sync::Barrier::new(2);
+            let start = || {
+                go.wait();
+                ensure_token_file(path).unwrap()
+            };
+            let (a, b) = std::thread::scope(|s| {
+                let (a, b) = (s.spawn(start), s.spawn(start));
+                (a.join().unwrap(), b.join().unwrap())
+            });
+            assert_eq!(a, b, "round {round}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

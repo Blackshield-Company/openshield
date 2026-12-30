@@ -56,6 +56,21 @@ pub struct MockProvider {
 pub enum MockScript {
     Message(serde_json::Value),
     Stall(String),
+    /// A whole event stream, sent as it is.
+    Events(String),
+}
+
+/// A reply that asks for one tool call.
+pub fn tool_call(id: &str, tool: &str, arguments: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [{
+            "id": id,
+            "type": "function",
+            "function": {"name": tool, "arguments": arguments.to_string()}
+        }]
+    })
 }
 
 impl MockProvider {
@@ -140,6 +155,13 @@ impl MockProvider {
                                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                                 body.len(),
                                 body
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.shutdown().await;
+                        }
+                        MockScript::Events(events) => {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{events}"
                             );
                             let _ = sock.write_all(resp.as_bytes()).await;
                             let _ = sock.shutdown().await;

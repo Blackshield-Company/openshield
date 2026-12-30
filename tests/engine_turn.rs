@@ -110,3 +110,31 @@ async fn a_turn_cut_off_at_the_tool_limit_says_so() {
         Some("tool_calls")
     );
 }
+
+/// Some providers number their calls from 0 in every conversation.
+#[tokio::test]
+async fn a_repeated_tool_call_id_does_not_fail_the_turn() {
+    let here = scratch_dir("engine-turn-listed");
+    let answer = serde_json::json!({"role": "assistant", "content": "It is empty."});
+    let mock = MockProvider::start_messages(vec![
+        asks_to_list("fs:0", &here),
+        answer.clone(),
+        asks_to_list("fs:0", &here),
+        answer,
+    ])
+    .await;
+    let (mut engine, _dir) = engine_for(&mock, 5);
+    for _ in 0..2 {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        engine
+            .run_turn_streaming("what is in there?", tx, true)
+            .await
+            .unwrap();
+        let mut ran = 0;
+        while let Ok(event) = rx.try_recv() {
+            ran += matches!(event, openshield::harness::HarnessEvent::ToolResult { .. }) as usize;
+        }
+        assert_eq!(ran, 1);
+    }
+    assert_eq!(mock.request_count(), 4);
+}

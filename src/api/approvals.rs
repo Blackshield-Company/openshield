@@ -707,6 +707,36 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_request_whose_turn_ended_is_withdrawn() {
+        let state = Arc::new(ApprovalsState::new());
+        let mut events = state.subscribe();
+        let waiting = tokio::spawn({
+            let state = state.clone();
+            async move {
+                let req = ApprovalRequest {
+                    tool_name: "terminal".into(),
+                    args: "{}".into(),
+                    risk: crate::security::RiskLevel::High,
+                    reason: "test".into(),
+                };
+                state.request("s".into(), req).await
+            }
+        });
+        let asked = events.recv().await.unwrap();
+        let id = asked["data"]["id"].as_str().unwrap();
+        waiting.abort();
+        let withdrawn = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("told that the request is over")
+            .unwrap();
+        assert_eq!(withdrawn["type"], "approval_res");
+        assert_eq!(withdrawn["data"]["id"], id);
+        assert_eq!(withdrawn["data"]["decision"], "rejected");
+        assert!(state.pending_list().is_empty());
+        assert!(!state.resolve(id, ApprovalDecision::Approve));
+    }
+
     #[test]
     fn test_log_safe_args_redacts_and_truncates() {
         let key = format!("sk-{}", "a".repeat(48));
