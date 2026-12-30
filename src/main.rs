@@ -4,7 +4,6 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use std::path::PathBuf;
 #[cfg(feature = "web-api")]
 use std::sync::Arc;
 
@@ -278,7 +277,7 @@ enum Commands {
         #[arg(short, long, default_value_t = 1000)]
         debounce: u64,
     },
-    /// Use a config profile
+    /// Config profiles (not available yet)
     Profile {
         #[arg(default_value = "")]
         name: String,
@@ -1594,35 +1593,12 @@ async fn main() -> anyhow::Result<()> {
                 std::process::exit(1);
             }
         }
-        Some(Commands::Profile { name }) => {
-            if name.is_empty() {
-                println!("🛡 Config Profiles");
-                println!("Usage: openshield profile <name>");
-                println!();
-                println!("Profiles are stored in ~/.config/openshield/profiles/");
-                println!(
-                    "Each profile is a separate config.json with its own model, provider, and settings."
-                );
-            } else {
-                let profile_dir = crate::paths::config_dir()
-                    .map(|d| d.join("profiles"))
-                    .unwrap_or_else(|| PathBuf::from(".openshield/profiles"));
-                let profile_path = profile_dir.join(format!("{}.json", name));
-                if profile_path.exists() {
-                    println!("✅ Profile '{}' found at {}", name, profile_path.display());
-                    println!(
-                        "   To use: set OPENSHIELD_PROFILE={} or use --profile flag (coming soon)",
-                        name
-                    );
-                } else {
-                    println!("📭 Profile '{}' not found.", name);
-                    println!("   Create one by copying your config:");
-                    println!(
-                        "   cp ~/.config/openshield/config.json {}",
-                        profile_path.display()
-                    );
-                }
-            }
+        Some(Commands::Profile { .. }) => {
+            println!("🛡 Config profiles are not available yet; nothing was changed.");
+            println!();
+            println!("For a second set of settings on Linux or macOS, give OpenShield another");
+            println!("config folder:  XDG_CONFIG_HOME=/path/to/folder openshield");
+            println!("For stricter or looser security rules, use /profile in the TUI.");
         }
         Some(Commands::Export { name }) => {
             println!("🛡 Export session to markdown");

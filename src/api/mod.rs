@@ -92,8 +92,8 @@ pub struct AppState {
     /// Embedders may opt out explicitly with
     /// [`auth::AuthState::insecure_disabled`] (loopback only, loudly logged).
     pub auth: Option<Arc<auth::AuthState>>,
-    /// Human-in-the-loop approval bridge (M3): pending High/Critical tool
-    /// calls, the `/ws/v1/chat` approval event broadcast, and the WS client
+    /// Human-in-the-loop approval bridge (M3): tool calls held by the
+    /// policy, the `/ws/v1/chat` approval event broadcast, and the WS client
     /// counter that decides whether the human gate engages.
     pub approvals: Arc<approvals::ApprovalsState>,
     /// Swarm engine handle (M5): the engine owned by this API server

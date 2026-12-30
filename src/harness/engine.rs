@@ -178,7 +178,6 @@ fn record_attempt_event(
 pub struct HarnessConfig {
     /// Maximum tool calling loops per turn.
     pub max_tool_loops: usize,
-    /// Whether to require user approval for tool calls.
     /// Whether to enable multi-model responses.
     pub multi_model_enabled: bool,
     /// Number of past messages to inject from memory.

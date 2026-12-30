@@ -128,8 +128,8 @@ impl Default for EditConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutonomyConfig {
-    /// Master switch for fully autonomous operation: tool approval prompts
-    /// AUTO-APPROVE on timeout instead of being skipped.
+    /// For unattended sessions: a tool approval prompt nobody answers is
+    /// refused after `approval_timeout_secs`, so the run can go on.
     pub enabled: bool,
     /// Hard timeout for ONE tool execution (e.g. a long build). 0 = no limit.
     pub tool_timeout_secs: u64,
@@ -138,8 +138,8 @@ pub struct AutonomyConfig {
     pub stream_stall_timeout_secs: u64,
     pub headless_stream_stall_retries: u32,
     pub headless_stream_stall_timeout_secs: u64,
-    /// How long a tool approval prompt waits before timing out.
-    /// With `enabled = true`, timeout approves; otherwise it skips.
+    /// With `enabled = true`: how long a tool approval prompt in the TUI
+    /// waits before the call is refused. Otherwise it waits for an answer.
     pub approval_timeout_secs: u64,
     /// Maximum automatic "continue" nudges when the model asks to proceed
     /// mid-task, before requiring explicit user input. 0 = unlimited.
@@ -316,7 +316,7 @@ pub struct Config {
     #[serde(default = "default_code_index_enabled")]
     pub code_index_enabled: bool,
     /// Mascot sprite shown on the splash screen. Defaults to "none" (the
-    /// Black Steel shield layout); "blackshield-mercenary" is the stock
+    /// shield without a mascot); "blackshield-mercenary" is the stock
     /// knight sprite.
     /// Custom sprites: drop `*.ans`/`*.txt` files in
     /// ~/.config/openshield/sprites/ (they override stock sprites of the
@@ -383,8 +383,8 @@ fn default_code_index_enabled() -> bool {
     true
 }
 
-/// Default: no mascot sprite, so the splash shows the Black Steel shield
-/// beside the wordmark. Opt into the knight with
+/// Default: no mascot sprite, so the splash shows the shield beside the
+/// wordmark. Opt into the knight with
 /// `sprite = "blackshield-mercenary"` or `/sprite blackshield-mercenary`.
 /// A sprite set explicitly in config.toml is always kept.
 fn default_sprite() -> String {

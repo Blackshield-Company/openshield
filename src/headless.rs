@@ -1,11 +1,11 @@
 //! Headless / CI-CD mode for OpenShield
 //!
-//! Run OpenShield non-interactively: `openshield --autonomous "implement feature X"`
+//! Run OpenShield non-interactively: `openshield headless "implement feature X"`
 //! Outputs structured JSON or plain text for piping into other tools.
 //!
 //! Features:
-//!   --yolo          Auto-approve all tool calls (no interactive prompts)
-//!   --autonomous    Full autonomy mode: no approvals, auto-commits, auto-tests
+//!   --yolo          Run every tool call but sudo and sensitive paths
+//!   --autonomous    Like --yolo, and test and commit the result
 //!   --json          Output NDJSON for structured consumption
 //!   --timeout       Max seconds to run (default: 300)
 //!   --max-turns     Max model requests for the whole run, tool rounds
@@ -134,7 +134,8 @@ pub struct HeadlessConfig {
     pub config_dir: Option<std::path::PathBuf>,
     pub task: String,
     pub yolo: bool,
-    /// Full autonomy mode — bypasses all approvals, auto-commits, auto-tests.
+    /// Like `yolo` (every call but sudo and sensitive paths runs unasked),
+    /// and tests and commits the result.
     pub autonomous: bool,
     pub json: bool,
     pub timeout_secs: u64,
