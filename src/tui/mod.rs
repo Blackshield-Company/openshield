@@ -1891,7 +1891,19 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
         if app.approvals.drop_abandoned() {
             crate::tui::render::request_redraw();
         }
-        if let Some(waited) = app.approvals.shown_for() {
+        let now = Instant::now();
+        // Not while keys wait to be read: one of them may show that the last
+        // was part of a word.
+        if !crossterm::event::poll(Duration::ZERO)?
+            && let Some(note) = app.approvals.settle(now)
+        {
+            app.add_system_message(note);
+            crate::tui::render::request_redraw();
+        }
+        if app.approvals.needs_redraw(now) {
+            crate::tui::render::request_redraw();
+        }
+        if let Some(waited) = app.approvals.waited() {
             // The turn waits for the user, so it has not stalled.
             app.stream_start_time = Some(Instant::now());
             // Unattended: refuse after a while so the run can go on.
@@ -1943,6 +1955,7 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
                 // enter every key twice.
                 Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Release => {}
                 Event::Paste(text) => {
+                    app.approvals.note_paste(Instant::now());
                     // Like typing, a paste goes to the input line, not behind
                     // the splash.
                     if app.mode == AppMode::Splash {
@@ -1960,6 +1973,10 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
                     crate::tui::render::request_redraw();
                 }
                 Event::Resize(..) => crate::tui::render::request_redraw(),
+                // The approval box comes first, and it must hear of every key.
+                Event::Key(key) if app.approvals.press(&key, Instant::now()) => {
+                    crate::tui::render::request_redraw();
+                }
                 Event::Key(key) => {
                     // Vim mode intercepts keys for the input area
                     if app.vim_mode
@@ -2277,18 +2294,6 @@ async fn handle_input(app: &mut App, key: KeyEvent) -> Result<bool> {
         if !splash_key_types_text(&key) {
             return Ok(false); // Don't exit
         }
-    }
-
-    // A held tool call: only an answer counts. Ctrl+C still does its job.
-    let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
-    if app.approvals.current().is_some() && !ctrl_c {
-        if let Some(answer) = app.approvals.answer_for(&key)
-            && let Some(note) = app.approvals.answer(answer)
-        {
-            app.add_system_message(note);
-        }
-        crate::tui::render::request_redraw();
-        return Ok(false);
     }
 
     // Command palette mode: handle palette navigation
