@@ -1226,34 +1226,7 @@ fn is_destructive_command(views: &[String]) -> bool {
 
 /// Redact common secret patterns from text.
 pub fn redact_secrets(text: &str) -> String {
-    let mut result = text.to_string();
-
-    // API keys
-    let patterns = [
-        // Prefixed provider keys first, so the generic `sk-` rule below
-        // does not leave half a key behind.
-        (r"sk-ant-[A-Za-z0-9_\-]{20,}", "sk-ant-***"),
-        (r"sk-proj-[A-Za-z0-9_\-]{20,}", "sk-proj-***"),
-        (r"sk-[A-Za-z0-9_\-]{32,}", "sk-***"),
-        (r"github_pat_[A-Za-z0-9_]{22,}", "github_pat_***"),
-        (r"gh[pousr]_[A-Za-z0-9]{36,}", "gh*_***"),
-        (r"xox[abposr]-[A-Za-z0-9\-]{10,}", "xox*-***"),
-        (r"AIza[0-9A-Za-z_\-]{35}", "AIza***"),
-        (
-            r"(?i)(authorization:\s*bearer\s+)[A-Za-z0-9._~+/=\-]{16,}",
-            "${1}***",
-        ),
-        (r"sk-[a-zA-Z0-9]{48}", "sk-***"),
-        (r"ghp_[a-zA-Z0-9]{36}", "ghp_***"),
-        (r"gho_[a-zA-Z0-9]{36}", "gho_***"),
-        (r"AKIA[0-9A-Z]{16}", "AKIA***"),
-    ];
-
-    for (pattern, replacement) in &patterns {
-        if let Ok(re) = regex::Regex::new(pattern) {
-            result = re.replace_all(&result, *replacement).to_string();
-        }
-    }
+    let (mut result, _) = openshield_sdk::redact::mask_key_formats(text);
 
     // Generic long base64-like token. A checksum (all hex) and a long path
     // (short pieces between slashes) are not secrets and stay readable.
@@ -1711,6 +1684,18 @@ mod tests {
         let out = redact_secrets("Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345");
         assert!(!out.contains("abcdefghijklmnop"), "{out}");
         assert_eq!(redact_secrets("plain text"), "plain text");
+    }
+
+    #[test]
+    fn output_keeps_file_names_and_source_code() {
+        let engine = default_engine();
+        for text in [
+            "docs/task-implement-user-authentication-flow-v2.md",
+            "Client(token=token, url=url)",
+            "password=None, otp=None",
+        ] {
+            assert_eq!(engine.sanitize_output("fs", text), text);
+        }
     }
 
     #[test]
