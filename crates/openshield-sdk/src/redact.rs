@@ -160,7 +160,8 @@ fn mask_assigned(text: &str, count: &mut usize) -> String {
     ASSIGNED
         .replace_all(text, |caps: &Captures| {
             let value = &caps[3];
-            if value.is_empty() || value == MASK {
+            let closed = value.trim_end_matches([',', ')', ';']);
+            if value.is_empty() || closed == MASK {
                 return caps[0].to_string();
             }
             if is_about_a_secret(&caps[2]) {
@@ -176,11 +177,8 @@ fn mask_assigned(text: &str, count: &mut usize) -> String {
             let end = if capitals && !value.starts_with(['"', '\'']) {
                 value.len()
             } else {
-                value.trim_end_matches([',', ')', ';']).len()
+                closed.len()
             };
-            if &value[..end] == MASK {
-                return caps[0].to_string();
-            }
             *count += 1;
             format!("{}={MASK}{}", &caps[1], &value[end..])
         })
@@ -376,6 +374,7 @@ mod tests {
             ("password=p,ss;w)rd\nok", "password=***\nok"),
             ("API_TOKEN=swordfish, x", "API_TOKEN=*** x"),
             ("API_TOKEN=Xy(z9]q", "API_TOKEN=***"),
+            ("run(API_TOKEN=\"hunter2\", x)", "run(API_TOKEN=***, x)"),
             ("db.password=blue.sky", "db.password=***"),
             ("if token==\"hunter2\": pass", "if token=*** pass"),
         ] {
