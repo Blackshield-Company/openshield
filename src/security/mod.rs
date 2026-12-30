@@ -32,7 +32,10 @@ pub use profiles::*;
 pub use sandbox::*;
 
 /// Security configuration stored in user's config directory.
+///
+/// A file may leave settings out; they get their default.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SecurityConfig {
     pub version: String,
     /// Working directory restriction. None = current dir, Some = enforced.
@@ -42,22 +45,23 @@ pub struct SecurityConfig {
     /// External (outside working dir) filesystem policy: "ask" (default,
     /// OpenCode parity — routes to the human approval gate), "deny"
     /// (legacy hard jail), "allow" (no restriction; same as allow_escape).
-    #[serde(default = "default_external_access")]
     pub external_access: String,
     /// Where file and shell tools may work when no `working_directory` is
     /// set: "off" (default: anywhere) or "project" (the directory OpenShield
     /// was started in; what is outside goes by `external_access`). The user's
     /// choice: set it here or with `/sandbox` in the TUI.
-    #[serde(default = "default_sandbox")]
     pub sandbox: String,
     /// Sudo configuration.
     pub sudo: SudoConfig,
     /// Tool permission levels.
     pub tool_permissions: HashMap<String, PermissionLevel>,
+    /// Permission of every tool `tool_permissions` does not name. Not set:
+    /// such a tool goes by the risk of each call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_permission: Option<PermissionLevel>,
     /// Sensitive paths that require approval to access.
     pub sensitive_paths: Vec<String>,
     /// User-configured allowed paths (from FilesystemConfig). Empty = no restriction.
-    #[serde(default)]
     pub allowed_paths: Vec<String>,
     /// Patterns for sensitive data detection.
     pub sensitive_patterns: Vec<String>,
@@ -74,6 +78,7 @@ pub struct SecurityConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SudoConfig {
     /// Whether sudo commands are allowed at all.
     pub enabled: bool,
@@ -90,24 +95,33 @@ pub struct SudoConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RiskLevel {
+    #[serde(alias = "none")]
     None,
+    #[serde(alias = "low")]
     Low,
+    #[serde(alias = "medium")]
     Medium,
+    #[serde(alias = "high")]
     High,
+    #[serde(alias = "critical")]
     Critical,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum PermissionLevel {
     /// Tool can run without approval.
+    #[serde(alias = "allow")]
     Allow,
     /// Tool requires human approval before execution.
+    #[serde(alias = "ask")]
     Ask,
     /// Tool is completely disabled.
+    #[serde(alias = "deny")]
     Deny,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct IdentityConfig {
     /// Whether zero-trust mode is enabled.
     pub zero_trust_enabled: bool,
@@ -198,19 +212,9 @@ impl Default for SecurityConfig {
             allow_escape_working_dir: false,
             external_access: default_external_access(),
             sandbox: default_sandbox(),
-            sudo: SudoConfig {
-                enabled: true,
-                persist_password: false,
-                password_hash: None,
-                always_approve_commands: vec![
-                    "rm".to_string(),
-                    "dd".to_string(),
-                    "mkfs".to_string(),
-                    "fdisk".to_string(),
-                ],
-                approval_timeout_secs: 300,
-            },
+            sudo: SudoConfig::default(),
             tool_permissions,
+            default_permission: None,
             sensitive_paths: vec![
                 "/etc/shadow".to_string(),
                 "/etc/passwd".to_string(),
@@ -242,13 +246,19 @@ impl Default for SecurityConfig {
             // FULL-SEND MODE: Auto-approve up to High risk (mkdir, curl, redirects, ssh)
             // Only Critical (rm -rf, mkfs, fdisk, format) requires approval
             auto_approve_risk_level: RiskLevel::High,
-            identity: IdentityConfig {
-                zero_trust_enabled: true,
-                credential_ttl_secs: 3600,
-                max_concurrent_sessions: 5,
-                allowed_endpoints: vec![],
-                blocked_endpoints: vec![],
-            },
+            identity: IdentityConfig::default(),
+        }
+    }
+}
+
+impl Default for IdentityConfig {
+    fn default() -> Self {
+        Self {
+            zero_trust_enabled: true,
+            credential_ttl_secs: 3600,
+            max_concurrent_sessions: 5,
+            allowed_endpoints: vec![],
+            blocked_endpoints: vec![],
         }
     }
 }
@@ -270,21 +280,86 @@ impl Default for SudoConfig {
     }
 }
 
+/// The `sensitive_paths` that 1.2.2 and earlier wrote into every new
+/// security.toml.
+const OLD_SENSITIVE_PATHS: [&str; 6] = [
+    "/etc/shadow",
+    "/etc/passwd",
+    "~/.ssh",
+    "~/.gnupg",
+    "~/.config/openshield",
+    "~/.hermes",
+];
+
+/// Settings that older versions did not write.
+const NEWER_SETTINGS: [&str; 3] = ["external_access", "sandbox", "allowed_paths"];
+
+/// The first setting in `file` that is not in `known`, and whether `file`
+/// leaves out one that older versions always wrote.
+fn compare_settings(file: &toml::Table, known: &toml::Table) -> (Option<String>, bool) {
+    let mut unknown = file.keys().find(|key| !known.contains_key(*key)).cloned();
+    let mut partial = known
+        .keys()
+        .any(|key| !file.contains_key(key) && !NEWER_SETTINGS.contains(&key.as_str()));
+    for section in ["sudo", "identity"] {
+        let table = |all: &toml::Table| all.get(section).and_then(|v| v.as_table()).cloned();
+        if let (Some(file), Some(known)) = (table(file), table(known)) {
+            let (name, missing) = compare_settings(&file, &known);
+            unknown = unknown.or(name.map(|name| format!("{section}.{name}")));
+            partial |= missing;
+        }
+    }
+    (unknown, partial)
+}
+
 impl SecurityConfig {
+    /// Read the text of a security.toml. Settings left out get their default,
+    /// but a name nobody knows is then an error: `tool_permision` would
+    /// otherwise be a rule that silently does nothing.
+    fn parse(content: &str) -> Result<Self> {
+        let mut config: SecurityConfig = toml::from_str(content)?;
+        let file: toml::Table = toml::from_str(content)?;
+        let (unknown, partial) = compare_settings(&file, &toml::Table::try_from(&config)?);
+        if let Some(name) = unknown {
+            anyhow::ensure!(!partial, "unknown setting `{name}`");
+            tracing::warn!("security.toml: unknown setting `{name}` has no effect");
+        }
+        // Nobody chose this list, it was the default: use today's, which
+        // covers more.
+        if config.sensitive_paths == OLD_SENSITIVE_PATHS {
+            config.sensitive_paths = Self::default().sensitive_paths;
+        }
+        Ok(config)
+    }
+
     pub fn load() -> Result<Self> {
         let config_dir = crate::paths::config_dir().context("No config directory found")?;
+        Self::load_from(&config_dir)
+    }
+
+    fn load_from(config_dir: &Path) -> Result<Self> {
         let path = config_dir.join("security.toml");
 
-        let mut config = if path.exists() {
-            let content = std::fs::read_to_string(&path)
-                .with_context(|| format!("Failed to read {}", path.display()))?;
-            let config: SecurityConfig =
-                toml::from_str(&content).context("Failed to parse security.toml")?;
-            config
-        } else {
-            let config = SecurityConfig::default();
-            config.save()?;
-            config
+        let mut config = match std::fs::read_to_string(&path) {
+            Ok(content) => Self::parse(&content).context("Failed to parse security.toml")?,
+            // A link that leads nowhere is a policy that is missing, not none.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && ![config_dir, &path]
+                        .iter()
+                        .any(|p| p.is_symlink() && !p.exists()) =>
+            {
+                let config = SecurityConfig::default();
+                // A read-only folder is no reason to stop: without a file
+                // the defaults are the policy.
+                if let Err(e) = config.save_to(config_dir) {
+                    tracing::warn!("default security.toml not written: {e:#}");
+                }
+                config
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("Failed to read {}", path.display()));
+            }
         };
 
         // Sync allowed_paths from main config.toml
@@ -313,31 +388,50 @@ impl SecurityConfig {
         Self::load()
     }
 
+    /// The policy to use when `security.toml` cannot be read: every tool asks
+    /// before each call (and is refused where nobody can answer), so no rule
+    /// in the file is lost without the user seeing the call. Yolo mode skips
+    /// such questions; a front end must not switch it on over this policy.
+    pub fn ask_for_everything() -> Self {
+        let mut config = Self {
+            tool_permissions: HashMap::new(),
+            default_permission: Some(PermissionLevel::Ask),
+            auto_approve_risk_level: RiskLevel::None,
+            ..Self::default()
+        };
+        config.choose_sandbox("ask");
+        config
+    }
+
     /// For front ends that cannot refuse to start (TUI, CLI, channels): like
-    /// [`SecurityConfig::load_effective`], but a broken `security.toml` is
-    /// logged as an error (and printed once) before falling back to the
-    /// defaults, instead of being swallowed.
+    /// [`SecurityConfig::load_effective`], but with a broken `security.toml`
+    /// the error is logged (and printed once) and every tool asks, see
+    /// [`SecurityConfig::ask_for_everything`].
     pub fn load_or_default_logged() -> Self {
         match Self::load_effective() {
             Ok(config) => config,
             Err(e) => {
                 static WARNED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
-                tracing::error!("security.toml could not be loaded, using defaults: {e:#}");
+                tracing::error!("security.toml could not be loaded, asking for everything: {e:#}");
                 if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     eprintln!(
-                        "⚠ security.toml could not be loaded ({e:#}); your custom security \
-                         rules are NOT in effect until it is fixed"
+                        "⚠ security.toml could not be loaded ({e:#}); until it is fixed, \
+                         every tool call needs your approval"
                     );
                 }
-                Self::default()
+                Self::ask_for_everything()
             }
         }
     }
 
     pub fn save(&self) -> Result<()> {
         let config_dir = crate::paths::config_dir().context("No config directory found")?;
-        std::fs::create_dir_all(&config_dir)?;
+        self.save_to(&config_dir)
+    }
+
+    fn save_to(&self, config_dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(config_dir)?;
 
         let path = config_dir.join("security.toml");
         // Mask password before saving
@@ -354,10 +448,16 @@ impl SecurityConfig {
     }
 
     pub fn get_tool_permission(&self, tool_name: &str) -> PermissionLevel {
+        self.chosen_permission(tool_name)
+            .unwrap_or(PermissionLevel::Ask)
+    }
+
+    /// What the policy says about a tool, by name or for all unnamed ones.
+    fn chosen_permission(&self, tool_name: &str) -> Option<PermissionLevel> {
         self.tool_permissions
             .get(tool_name)
+            .or(self.default_permission.as_ref())
             .cloned()
-            .unwrap_or(PermissionLevel::Ask)
     }
 }
 
@@ -556,8 +656,8 @@ impl SecurityEngine {
         }
 
         // A tool the policy sets to "ask" is asked about on every call. A tool
-        // the policy does not list goes by its risk, as before.
-        if self.config.tool_permissions.get(tool_name) == Some(&PermissionLevel::Ask) {
+        // the policy says nothing about goes by its risk.
+        if self.config.chosen_permission(tool_name) == Some(PermissionLevel::Ask) {
             return SecurityDecision::RequireApproval {
                 reason: format!("Tool '{}' is set to ask before each use", tool_name),
                 risk_level: self.assess_risk(tool_name, args).max(RiskLevel::Medium),
@@ -1296,6 +1396,101 @@ mod tests {
         table.remove("sandbox");
         let loaded: SecurityConfig = toml::Value::Table(table).try_into().unwrap();
         assert_eq!(loaded.sandbox, "off");
+    }
+
+    #[test]
+    fn a_security_file_may_name_only_what_it_changes() {
+        let config = SecurityConfig::parse(
+            "auto_approve_risk_level = \"medium\"\n\
+             [tool_permissions]\nterminal = \"ask\"\ngit = \"deny\"\nfs = \"allow\"\n\
+             [sudo]\nenabled = false\n",
+        )
+        .unwrap();
+        assert_eq!(config.auto_approve_risk_level, RiskLevel::Medium);
+        assert_eq!(config.get_tool_permission("terminal"), PermissionLevel::Ask);
+        assert_eq!(config.get_tool_permission("git"), PermissionLevel::Deny);
+        assert!(!config.sudo.enabled);
+        assert_eq!(config.sudo.approval_timeout_secs, 300);
+        assert_eq!(
+            config.sensitive_paths,
+            SecurityConfig::default().sensitive_paths
+        );
+        // A rule that would do nothing, and a file that is not one.
+        for broken in [
+            "[tool_permision]\nterminal = \"deny\"\n",
+            "[sudo]\nenable = false\n",
+            "[tool_permissions]\nterminal = \"never\"\n",
+            "sandbox = [",
+        ] {
+            assert!(SecurityConfig::parse(broken).is_err(), "{broken}");
+        }
+        // A complete file with a setting from another version still loads.
+        let mut table = toml::Table::try_from(SecurityConfig::default()).unwrap();
+        table.insert("from_the_future".to_string(), true.into());
+        assert!(SecurityConfig::parse(&toml::to_string(&table).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn the_old_default_paths_become_todays_and_a_chosen_list_stays() {
+        let mut config = SecurityConfig {
+            sensitive_paths: OLD_SENSITIVE_PATHS.map(str::to_string).to_vec(),
+            ..SecurityConfig::default()
+        };
+        let load = |config: &SecurityConfig| {
+            let dir = tempfile::tempdir().unwrap();
+            config.save_to(dir.path()).unwrap();
+            SecurityConfig::load_from(dir.path()).unwrap()
+        };
+        assert_eq!(
+            load(&config).sensitive_paths,
+            SecurityConfig::default().sensitive_paths
+        );
+        config.sensitive_paths.pop();
+        assert_eq!(load(&config).sensitive_paths, config.sensitive_paths);
+    }
+
+    #[test]
+    fn defaults_are_used_when_no_file_can_be_written_but_not_over_a_bad_one() {
+        // Nobody, root included, can create a folder here.
+        #[cfg(target_os = "linux")]
+        assert!(SecurityConfig::load_from(Path::new("/proc/openshield")).is_ok());
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("not-there");
+        assert!(SecurityConfig::load_from(&missing).is_ok());
+        assert!(missing.join("security.toml").exists());
+
+        let broken = dir.path().join("broken");
+        std::fs::create_dir(&broken).unwrap();
+        std::fs::write(broken.join("security.toml"), "tool_permissions = 3").unwrap();
+        assert!(SecurityConfig::load_from(&broken).is_err());
+        // Present but not readable as text.
+        std::fs::write(broken.join("security.toml"), b"\xff\xfe").unwrap();
+        assert!(SecurityConfig::load_from(&broken).is_err());
+        #[cfg(unix)]
+        {
+            let gone = dir.path().join("gone");
+            std::os::unix::fs::symlink(dir.path().join("nowhere"), &gone).unwrap();
+            assert!(SecurityConfig::load_from(&gone).is_err());
+        }
+    }
+
+    #[test]
+    fn without_a_readable_policy_every_tool_asks() {
+        let engine = SecurityEngine::new(SecurityConfig::ask_for_everything()).unwrap();
+        for (tool, args) in [
+            ("fs", "read Cargo.toml"),
+            ("terminal", "ls"),
+            ("other", "{}"),
+        ] {
+            assert!(
+                matches!(
+                    engine.check_tool_call_with_mode(tool, args, true, false),
+                    SecurityDecision::RequireApproval { .. }
+                ),
+                "{tool}"
+            );
+        }
     }
 
     fn decision(engine: &SecurityEngine, tool: &str, args: &str) -> SecurityDecision {
