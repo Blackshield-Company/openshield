@@ -170,9 +170,13 @@ pub fn filter_disabled(tools: Vec<Arc<dyn Tool>>, disabled: &[String]) -> Vec<Ar
         .into_iter()
         .filter(|t| {
             let key = t.policy_key();
-            !disabled
-                .iter()
-                .any(|d| d == t.name() || key.as_deref() == Some(d.as_str()))
+            !disabled.iter().any(|d| {
+                d == t.name()
+                    || key.as_deref() == Some(d.as_str())
+                    // An MCP tool such as `files.read` is offered as
+                    // `files_read`; its own name still turns it off.
+                    || crate::mcp::pool::model_safe_name(d) == t.name()
+            })
         })
         .collect()
 }

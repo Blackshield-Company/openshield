@@ -97,8 +97,54 @@ pub struct StdioTransport {
     /// server to exit (tokio's `shutdown()` only flushes it).
     stdin: Option<ChildStdin>,
     stdout_reader: BufReader<ChildStdout>,
+    stderr: StderrTail,
     pid: u32,
     tracked: bool,
+}
+
+/// The last words of a server, for the error when it exits. They are not
+/// passed on as they come: that would write over the terminal interface.
+struct StderrTail {
+    text: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl StderrTail {
+    const KEPT: usize = 2000;
+
+    fn follow(mut stderr: tokio::process::ChildStderr) -> Self {
+        let text = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tail = text.clone();
+        let reader = tokio::spawn(async move {
+            let mut chunk = [0u8; 1024];
+            while let Ok(read) = tokio::io::AsyncReadExt::read(&mut stderr, &mut chunk).await {
+                if read == 0 {
+                    break;
+                }
+                if let Ok(mut tail) = tail.lock() {
+                    tail.extend_from_slice(&chunk[..read]);
+                    let surplus = tail.len().saturating_sub(Self::KEPT);
+                    tail.drain(..surplus);
+                }
+            }
+        });
+        Self { text, reader }
+    }
+
+    /// `: <text>` for the end of an error message, or nothing.
+    async fn after_exit(&mut self) -> String {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), &mut self.reader).await;
+        let text = self
+            .text
+            .lock()
+            .map(|tail| tail.clone())
+            .unwrap_or_default();
+        let text = String::from_utf8_lossy(&text);
+        match text.trim() {
+            "" => String::new(),
+            text => format!(": {}", crate::security::redact_secrets(text)),
+        }
+    }
 }
 
 impl StdioTransport {
@@ -111,7 +157,7 @@ impl StdioTransport {
         cmd.args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::piped())
             // A connection dropped mid-handshake (e.g. a timed-out probe
             // from the desktop "Test" button) must not leave the server
             // process running.
@@ -131,9 +177,11 @@ impl StdioTransport {
         crate::process::track(pid, None);
         let stdin = child.stdin.take().context("Failed to open stdin")?;
         let stdout = child.stdout.take().context("Failed to open stdout")?;
+        let stderr = child.stderr.take().context("Failed to open stderr")?;
 
         Ok(Self {
             child,
+            stderr: StderrTail::follow(stderr),
             stdin: Some(stdin),
             stdout_reader: BufReader::new(stdout),
             pid,
@@ -171,11 +219,16 @@ impl Transport for StdioTransport {
             .stdin
             .as_mut()
             .context("MCP stdio transport is closed")?;
-        stdin
-            .write_all(line.as_bytes())
-            .await
-            .context("Failed to write to stdin")?;
-        stdin.flush().await.context("Failed to flush stdin")?;
+        let written = match stdin.write_all(line.as_bytes()).await {
+            Ok(()) => stdin.flush().await,
+            failed => failed,
+        };
+        if let Err(error) = written {
+            anyhow::bail!(
+                "Failed to write to the MCP server: {error}{}",
+                self.stderr.after_exit().await
+            );
+        }
 
         // Read until the response to THIS request. A long-lived connection
         // sees server notifications (logging, list_changed), server-initiated
@@ -188,7 +241,10 @@ impl Transport for StdioTransport {
                 .await
                 .context("Failed to read response from stdout")?;
             if read == 0 {
-                anyhow::bail!("MCP server closed the connection (the process exited)");
+                anyhow::bail!(
+                    "MCP server closed the connection (the process exited){}",
+                    self.stderr.after_exit().await
+                );
             }
             let text = response_line.trim();
             if text.is_empty() {
@@ -802,7 +858,18 @@ mod tests {
                                 )
                                 .await;
                             while let Some(text) = events.recv().await {
-                                if socket.write_all(text.as_bytes()).await.is_err() {
+                                // Cut inside the first character of several
+                                // bytes, as a network may.
+                                let cut = text.find(|c: char| !c.is_ascii()).map_or(0, |i| i + 1);
+                                let (start, rest) = text.as_bytes().split_at(cut);
+                                if socket.write_all(start).await.is_err() {
+                                    break;
+                                }
+                                let _ = socket.flush().await;
+                                if cut > 0 {
+                                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                }
+                                if socket.write_all(rest).await.is_err() {
                                     break;
                                 }
                                 let _ = socket.flush().await;
@@ -1001,7 +1068,7 @@ mod tests {
                     let message = request.json();
                     if message.get("id").is_some() && message.get("method").is_some() {
                         let reply = serde_json::json!({ "jsonrpc": "2.0", "id": message["id"],
-                            "result": { "echo": message["method"] } });
+                            "result": { "echo": message["method"], "text": "café" } });
                         let events = format!(
                             "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":999999,\"result\":{{}}}}\n\n\
                              event: message\ndata: {reply}\n\n"
@@ -1038,6 +1105,7 @@ mod tests {
             .await
             .unwrap();
         assert!(raw.contains("\"echo\":\"tools/list\""), "{raw}");
+        assert!(raw.contains("café"), "{raw}");
         transport.close().await.unwrap();
         // Everything after the first try went to the announced address.
         let posts: Vec<String> = seen
@@ -1110,6 +1178,25 @@ print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": [first, secon
         assert!(reply["result"][0]["result"].is_object());
         assert_eq!(reply["result"][1]["error"]["code"], -32601);
         transport.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_server_that_exits_is_quoted_not_shown() {
+        let script = "import sys; sys.stderr.write('starting up\\n' * 1000 + 'no such database'); sys.exit(3)";
+        let mut transport = StdioTransport::new(
+            "python3",
+            &["-c".to_string(), script.to_string()],
+            &HashMap::new(),
+        )
+        .await
+        .expect("python3 should start");
+        // Wait for the exit, so that the request meets a closed connection.
+        let _ = transport.child.wait().await;
+        let request = JsonRpcRequest::new("initialize", None);
+        let error = transport.send_request(&request).await.unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("no such database"), "{error}");
+        assert!(error.len() < 2500, "only the end is kept: {}", error.len());
     }
 
     #[tokio::test]
