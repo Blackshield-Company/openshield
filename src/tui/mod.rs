@@ -185,6 +185,9 @@ pub(crate) struct App {
     /// Selected response index in the comparison overlay.
     comparison_selected: usize,
     pub profile_registry: crate::security::ProfileRegistry,
+    /// security.toml could not be read, so the user's rules are not in effect
+    /// and every call is asked about.
+    rules_missing: bool,
     /// Security engine for guardrails.
     security_engine: crate::security::SecurityEngine,
     /// Autonomous mode — temporarily elevate risk tolerance for full-send coding.
@@ -382,6 +385,11 @@ impl SessionPerformance {
 
 impl App {
     fn new(config: Config) -> Result<Self> {
+        Self::with_rules(config, crate::security::SecurityConfig::load_effective())
+    }
+
+    /// `rules` is what came of loading security.toml.
+    fn with_rules(config: Config, rules: Result<crate::security::SecurityConfig>) -> Result<Self> {
         let (provider_name, provider_config) = config
             .find_provider_for_model(&config.default_model)
             .unwrap_or_else(|| {
@@ -524,9 +532,11 @@ impl App {
             reasoning_content: None,
         };
 
-        let security_engine = crate::security::SecurityEngine::new(
-            crate::security::SecurityConfig::load_or_default_logged(),
-        )?;
+        let (rules, rules_error) = match rules {
+            Ok(rules) => (rules, None),
+            Err(e) => (ask_for_everything(), Some(e)),
+        };
+        let security_engine = crate::security::SecurityEngine::new(rules)?;
 
         // Resolve the mascot sprite from config. "none" disables it;
         // unknown names warn in the chat and fall back to the stock sprite.
@@ -587,6 +597,7 @@ impl App {
             show_comparison: false,
             comparison_selected: 0,
             profile_registry: crate::security::ProfileRegistry::new(),
+            rules_missing: rules_error.is_some(),
             security_engine,
             autonomous_mode: false,
             mcp_pool: crate::mcp::session::shared(),
@@ -703,6 +714,12 @@ impl App {
             reduced_motion_env,
         };
 
+        if let Some(e) = rules_error {
+            app.add_system_message(format!(
+                "⚠️ security.toml could not be loaded, so your rules are not in effect: {e:#}\n\
+                 Until it is fixed and OpenShield is started again, every tool call asks first."
+            ));
+        }
         // Surface unknown-sprite config warnings as a chat system message.
         if let Some(warning) = sprite_warning {
             app.add_system_message(warning);
@@ -721,7 +738,6 @@ impl App {
         }
         if name.eq_ignore_ascii_case("none") {
             self.sprite = None;
-            self.config.sprite = "none".to_string();
             self.add_system_message(
                 "🦞 Sprite disabled — splash screen is banner-only.".to_string(),
             );
@@ -730,7 +746,6 @@ impl App {
                 Some(sprite) => {
                     self.add_system_message(format!("🦞 Sprite: {}", sprite.name));
                     self.sprite = Some(sprite);
-                    self.config.sprite = name.to_string();
                 }
                 None => {
                     self.add_system_message(format!(
@@ -741,7 +756,8 @@ impl App {
                 }
             }
         }
-        if let Err(e) = self.config.save() {
+        let name = if self.sprite.is_some() { name } else { "none" };
+        if let Err(e) = self.save_setting(|config| config.sprite = name.to_string()) {
             self.add_system_message(format!("⚠️ Sprite changed but config save failed: {}", e));
         }
     }
@@ -765,14 +781,13 @@ impl App {
             MotionCommand::Still => true,
             MotionCommand::Toggle => !self.reduced_motion,
         };
-        self.config.reduced_motion = want_still;
         self.reduced_motion = want_still || self.reduced_motion_env;
         let mut msg = self.motion_status();
         if !want_still && self.reduced_motion_env {
             msg.push_str(" NO_MOTION or REDUCE_MOTION is set, so the sprite stays still.");
         }
         self.add_system_message(msg);
-        if let Err(e) = self.config.save() {
+        if let Err(e) = self.save_setting(|config| config.reduced_motion = want_still) {
             self.add_system_message(format!("⚠️ Motion changed but config save failed: {}", e));
         }
     }
@@ -783,6 +798,40 @@ impl App {
         } else {
             "🛡 Motion: on (animated sprite).".to_string()
         }
+    }
+
+    /// Change one setting here and in config.toml. The rest of this session's
+    /// config may be older than the file (the desktop app and `/mcp` edits
+    /// write it too), so only the one setting is written.
+    fn save_setting(&mut self, change: impl Fn(&mut Config)) -> Result<()> {
+        change(&mut self.config);
+        let mut file = Config::load_or_default()?;
+        change(&mut file);
+        file.save()
+    }
+
+    /// Switch autonomous mode. Off means off: yolo mode goes with it.
+    fn set_autonomous(&mut self, on: bool) {
+        self.autonomous_mode = on;
+        if !on {
+            self.yolo_mode = false;
+        }
+        self.apply_modes();
+    }
+
+    /// Switch yolo mode. False when it stays off because the user's own rules
+    /// could not be read: it would skip the questions that stand in for them.
+    fn set_yolo(&mut self, on: bool) -> bool {
+        self.yolo_mode = on && !self.rules_missing;
+        self.apply_modes();
+        self.yolo_mode == on
+    }
+
+    /// Tell the security engine about the modes, after a change of either.
+    fn apply_modes(&self) {
+        self.security_engine.set_yolo_mode(self.yolo_mode);
+        self.security_engine
+            .set_autonomous_mode(self.autonomous_mode || self.yolo_mode);
     }
 
     /// List available sprites and mark the active one.
@@ -1248,6 +1297,7 @@ impl App {
         };
 
         self.clear_conversation();
+        self.approvals.forget_always();
         self.session_id = session_id.to_string();
         for m in window {
             self.messages.push(ChatMessage {
@@ -1804,6 +1854,22 @@ impl App {
         });
         self.stream_task = Some(handle);
     }
+}
+
+/// The rules when security.toml cannot be read: ask before every call. The
+/// defaults would allow what the user's own file may refuse.
+fn ask_for_everything() -> crate::security::SecurityConfig {
+    use crate::security::{PermissionLevel, RiskLevel, SecurityConfig};
+    let mut rules = SecurityConfig {
+        auto_approve_risk_level: RiskLevel::None,
+        ..SecurityConfig::default()
+    };
+    for tool in crate::tools::get_tools() {
+        let name = tool.name().to_string();
+        rules.tool_permissions.insert(name, PermissionLevel::Ask);
+    }
+    rules.choose_sandbox("ask");
+    rules
 }
 
 pub async fn run(config: Config) -> Result<()> {
@@ -2589,8 +2655,7 @@ async fn handle_input(app: &mut App, key: KeyEvent) -> Result<bool> {
             app.bookmark_manager.toggle();
         }
         KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.autonomous_mode = !app.autonomous_mode;
-            app.security_engine.set_autonomous_mode(app.autonomous_mode);
+            app.set_autonomous(!app.autonomous_mode);
             let status = if app.autonomous_mode {
                 "🚀 Autonomous mode ON — risky tools run without asking (curl, ssh, redirects). sudo, sensitive paths and critical commands still ask."
             } else {
@@ -2940,9 +3005,8 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
                 } else {
                     match crate::security::SecurityEngine::new(config.clone()) {
                         Ok(engine) => {
-                            engine.set_yolo_mode(app.yolo_mode);
-                            engine.set_autonomous_mode(app.autonomous_mode || app.yolo_mode);
                             app.security_engine = engine;
+                            app.apply_modes();
                             // Save the choice into the file's own settings:
                             // the running config may carry a /profile that
                             // was only meant for this session.
@@ -3264,6 +3328,7 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
             tracing::warn!("Failed to persist new session {}: {}", session_id, e);
         }
         app.clear_conversation();
+        app.approvals.forget_always();
         app.session_id = session_id.clone();
         app.add_system_message(format!("🆕 New session #{}", &session_id[..8]));
         return Ok(());
@@ -4156,20 +4221,6 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
             }
             Err(e) => app.add_system_message(format!("❌ Repo map failed: {}", e)),
         }
-        return Ok(());
-    }
-
-    if input == "/yolo" {
-        app.yolo_mode = !app.yolo_mode;
-        app.security_engine.set_yolo_mode(app.yolo_mode);
-        app.security_engine
-            .set_autonomous_mode(app.yolo_mode || app.autonomous_mode);
-        let status = if app.yolo_mode { "ON ✅" } else { "OFF ❌" };
-        app.add_system_message(format!(
-            "🤘 YOLO mode is {} — tool calls will {}be auto-approved.",
-            status,
-            if app.yolo_mode { "" } else { "NOT " }
-        ));
         return Ok(());
     }
 
@@ -5842,6 +5893,15 @@ async fn handle_slash_result(
                     let provider = app.provider.clone();
                     let model = app.model.clone();
                     let task = args.clone();
+                    let security = match crate::security::SecurityConfig::load_effective()
+                        .and_then(crate::security::SecurityEngine::new)
+                    {
+                        Ok(security) => security,
+                        Err(e) => {
+                            app.add_system_message(format!("❌ Headless task not started: {e:#}"));
+                            return Ok(true);
+                        }
+                    };
 
                     tokio::spawn(async move {
                         let config = crate::headless::HeadlessConfig {
@@ -5857,15 +5917,6 @@ async fn handle_slash_result(
                             stream_stall_retries: None,
                             stream_stall_timeout: None,
                             stream_retry_base_delay: None,
-                        };
-                        let security = match crate::security::SecurityConfig::load_effective()
-                            .and_then(crate::security::SecurityEngine::new)
-                        {
-                            Ok(s) => s,
-                            Err(e) => {
-                                tracing::error!("[headless] Security init failed: {}", e);
-                                return;
-                            }
                         };
                         match crate::headless::run_headless(config, provider, model, security, None)
                             .await
@@ -5988,11 +6039,18 @@ async fn handle_slash_result(
                     ));
                 }
                 "autonomous" => {
-                    app.autonomous_mode = value;
-                    app.security_engine.set_autonomous_mode(value);
+                    app.set_autonomous(value);
+                    if !value {
+                        // "Safe" also takes back what was allowed for good.
+                        app.approvals.forget_always();
+                    }
                     app.add_system_message(format!(
                         "🤖 Autonomous mode: {}",
-                        if value { "ON" } else { "OFF" }
+                        if value {
+                            "ON"
+                        } else {
+                            "OFF, and yolo mode too"
+                        }
                     ));
                 }
                 "auto_context" => {
@@ -6024,12 +6082,14 @@ async fn handle_slash_result(
                     }
                 },
                 "yolo" => {
-                    app.yolo_mode = value;
-                    // The security engine decides what runs unprompted; the
-                    // flag alone changed only the status line.
-                    app.security_engine.set_yolo_mode(value);
-                    app.security_engine
-                        .set_autonomous_mode(value || app.autonomous_mode);
+                    if !app.set_yolo(value) {
+                        app.add_system_message(
+                            "⚠️ YOLO mode stays off: security.toml could not be loaded, so your \
+                             own rules are unknown. Fix it and start OpenShield again."
+                                .to_string(),
+                        );
+                        return Ok(true);
+                    }
                     app.add_system_message(format!(
                         "⚡ YOLO mode: {}",
                         if value {
@@ -6104,11 +6164,15 @@ async fn handle_slash_result(
                 if let Err(e) = app.profile_registry.switch(profile_name) {
                     app.add_system_message(format!("❌ {}", e));
                 } else {
+                    // A profile is a new set of rules: nothing allowed before
+                    // reaches into it, nor into the rest of a running turn.
+                    app.yolo_mode = false;
+                    app.apply_modes();
+                    app.approvals.forget_always();
                     // Apply profile to security engine config
                     let new_config = app
                         .profile_registry
                         .apply_to_config(&app.security_engine.config);
-                    let was_autonomous = app.autonomous_mode;
                     app.security_engine = crate::security::SecurityEngine::new(new_config)
                         .unwrap_or_else(|e| {
                             app.add_system_message(format!(
@@ -6117,7 +6181,7 @@ async fn handle_slash_result(
                             ));
                             app.security_engine.clone()
                         });
-                    app.security_engine.set_autonomous_mode(was_autonomous);
+                    app.apply_modes();
                     app.add_system_message(format!("🔒 {}", app.profile_registry.active_summary()));
                 }
             } else {
@@ -6809,17 +6873,44 @@ mod app_tests {
     /// An app on its own database. Unit tests have a home of their own, see
     /// `paths::configured_dir`.
     pub(crate) fn test_app() -> App {
+        app_with_rules(Ok(crate::security::SecurityConfig::default()))
+    }
+
+    fn app_with_rules(rules: Result<crate::security::SecurityConfig>) -> App {
         let dir = crate::paths::data_dir().expect("test home");
         std::fs::create_dir_all(&dir).expect("test home");
-        let mut config = Config {
+        let config = Config {
             memory_db_path: dir.join(format!("{}.db", Uuid::new_v4())),
             code_index_enabled: false,
+            sprite: "none".to_string(),
             ..Config::default()
         };
-        config.sprite = "none".to_string();
-        let mut app = App::new(config).expect("app");
+        let mut app = App::with_rules(config, rules).expect("app");
         app.mode = AppMode::Normal;
         app
+    }
+
+    async fn command(app: &mut App, input: &str) {
+        process_user_input(app, input.to_string())
+            .await
+            .expect(input);
+    }
+
+    fn feed(app: &App) -> String {
+        app.messages
+            .iter()
+            .map(|m| m.content.clone() + "\n")
+            .collect()
+    }
+
+    /// How a call is decided: "run", "ask" or "refuse".
+    fn decision(app: &App, tool: &str, args: &str) -> &'static str {
+        use crate::security::SecurityDecision;
+        match app.security_engine.check_tool_call(tool, args) {
+            SecurityDecision::Allow => "run",
+            SecurityDecision::RequireApproval { .. } => "ask",
+            SecurityDecision::Deny { .. } => "refuse",
+        }
     }
 
     fn metrics() -> StreamMetrics {
@@ -6965,5 +7056,248 @@ mod app_tests {
         assert!(!app.turn_is_running());
         tokio::time::sleep(Duration::from_secs(4)).await;
         assert!(!late.exists(), "the command ran on after Ctrl+C");
+    }
+
+    #[tokio::test]
+    async fn rules_that_cannot_be_read_mean_asking_for_everything() {
+        let mut app = app_with_rules(Err(anyhow::anyhow!("expected `=` at line 3")));
+        assert!(feed(&app).contains("security.toml could not be loaded"));
+        assert!(feed(&app).contains("expected `=` at line 3"));
+        for (tool, args) in [
+            ("terminal", "ls"),
+            ("fs", "read a.txt"),
+            ("edit", "write a b"),
+            ("code_execution", "print(1)"),
+        ] {
+            assert_eq!(decision(&app, tool, args), "ask", "{tool}");
+        }
+        // Yolo would skip exactly these questions.
+        for switch in ["/yolo", "/yolo on"] {
+            command(&mut app, switch).await;
+            assert!(!app.yolo_mode);
+            assert_eq!(decision(&app, "terminal", "ls"), "ask");
+        }
+        assert!(feed(&app).contains("YOLO mode stays off"));
+
+        let app = test_app();
+        assert_eq!(decision(&app, "terminal", "ls"), "run");
+        assert!(!feed(&app).contains("security.toml"));
+    }
+
+    #[tokio::test]
+    async fn yolo_mode_ends_with_safe_and_with_a_profile() {
+        const CALL: &str = "rm -rf build";
+        for end in [
+            &["/safe"][..],
+            &["/mode safe"],
+            &["/yolo off"],
+            &["/profile safe"],
+            &["/profile safe", "/sandbox off"],
+        ] {
+            let mut app = test_app();
+            assert_eq!(decision(&app, "terminal", CALL), "ask");
+            command(&mut app, "/yolo").await;
+            assert_eq!(decision(&app, "terminal", CALL), "run");
+            command(&mut app, "/sandbox off").await;
+            assert_eq!(decision(&app, "terminal", CALL), "run", "still yolo");
+            for input in end {
+                command(&mut app, input).await;
+            }
+            assert!(!app.yolo_mode, "{end:?}");
+            assert_eq!(decision(&app, "terminal", CALL), "ask", "{end:?}");
+        }
+        // The key for the same switch.
+        let mut app = test_app();
+        command(&mut app, "/yolo").await;
+        let ctrl_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        handle_input(&mut app, ctrl_a).await.expect("on");
+        handle_input(&mut app, ctrl_a).await.expect("off");
+        assert_eq!(decision(&app, "terminal", CALL), "ask");
+    }
+
+    #[tokio::test]
+    async fn always_does_not_outlive_the_session_or_its_rules() {
+        use crate::security::RiskLevel;
+        let question = || {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let request = crate::harness::ApprovalRequest {
+                tool_name: "terminal".to_string(),
+                args: "curl example.com".to_string(),
+                risk: RiskLevel::High,
+                reason: "risk".to_string(),
+            };
+            (approval::Question { request, reply }, answer)
+        };
+        for end in ["/new", "/resume", "/profile safe", "/safe"] {
+            let mut app = test_app();
+            app.add_user_message("something to resume".to_string());
+            let old = app.session_id.clone();
+            command(&mut app, "/new").await;
+            let (first, _keep) = question();
+            app.approvals.ask(first);
+            app.approvals.answer(approval::Answer::Always);
+            match end {
+                "/resume" => command(&mut app, &format!("/resume {old}")).await,
+                end => command(&mut app, end).await,
+            }
+            let (later, mut answer) = question();
+            app.approvals.ask(later);
+            assert!(answer.try_recv().is_err(), "ran unasked after {end}");
+        }
+    }
+
+    #[tokio::test]
+    async fn commands_do_what_they_say() {
+        let mut app = test_app();
+        command(&mut app, "/effort low").await;
+        assert_eq!(app.config.effort_level, "low");
+        assert!(app.model_messages[0].content.contains("EFFORT: LOW"));
+
+        app.add_user_message("hello".to_string());
+        let id = app.session_id.clone();
+        let archived = |app: &App| {
+            let all = app.memory.get_archived_sessions(10).expect("list");
+            all.iter().any(|s| s.id == id)
+        };
+        command(&mut app, "/archive").await;
+        assert!(archived(&app));
+        command(&mut app, &format!("/unarchive {id}")).await;
+        assert!(!archived(&app));
+
+        // Too short to compact: one line that says so, and no claim after it.
+        let mut app = test_app();
+        command(&mut app, "/compact").await;
+        assert_eq!(app.messages.len(), 1, "{}", feed(&app));
+
+        command(&mut app, "/sandbox").await;
+        assert!(!feed(&app).contains("refused in this terminal"));
+        command(&mut app, "help").await;
+        for gone in ["Ctrl+L", "Ctrl+B", "Ctrl+M", "Model selector"] {
+            assert!(!feed(&app).contains(gone), "{gone}");
+        }
+    }
+
+    #[test]
+    fn a_saved_setting_leaves_the_rest_of_the_file_alone() {
+        let mut app = test_app();
+        // Meanwhile another program chose a persona.
+        let mut file = Config::load_or_default().expect("config");
+        file.agent_persona = Some("picked-elsewhere".to_string());
+        file.save().expect("save");
+        app.set_motion("off");
+        let file = Config::load_or_default().expect("config");
+        assert_eq!(file.agent_persona.as_deref(), Some("picked-elsewhere"));
+        assert!(file.reduced_motion && app.config.reduced_motion);
+    }
+
+    #[test]
+    fn a_live_answer_keeps_its_spaces_and_line_breaks() {
+        let mut app = test_app();
+        apply_stream_event(&mut app, StreamEvent::Start);
+        for chunk in [
+            "The",
+            " quick",
+            " fox",
+            "\n\n",
+            "- one",
+            "\n- ",
+            "two\n",
+            "TOOL",
+            ":fs list\n",
+            "<thi",
+            "nk>hidden",
+            "</think>",
+            "end",
+            "<think>open",
+        ] {
+            apply_stream_event(&mut app, StreamEvent::Chunk(chunk.to_string()));
+        }
+        for chunk in ["first", " thought\n", "second"] {
+            apply_stream_event(&mut app, StreamEvent::ReasoningChunk(chunk.to_string()));
+        }
+        let lines: Vec<String> = components::chat::feed_lines(&app, 80)
+            .iter()
+            .map(|line| mouse::strip_ansi(line).trim_end().to_string())
+            .collect();
+        let all = lines.join("\n");
+        assert!(
+            all.contains("The quick fox\n\n- one\n- two\nend\n"),
+            "{all}"
+        );
+        assert!(all.contains("first thought\nsecond"), "{all}");
+        for hidden in ["TOOL:", "hidden", "open"] {
+            assert!(!all.contains(hidden), "{hidden}: {all}");
+        }
+    }
+
+    #[test]
+    fn nothing_the_terminal_would_obey_is_drawn() {
+        const HOSTILE: &str = "a\u{1b}]0;title\u{7}b\u{1b}[2J\u{9b}2J\tc\u{202e}d";
+        let mut app = test_app();
+        let args = serde_json::json!({"operation": "write",
+            "file": format!("{HOSTILE}\nx"), "new_string": HOSTILE});
+        apply_stream_event(
+            &mut app,
+            StreamEvent::ToolResult {
+                name: "edit".to_string(),
+                args: args.to_string(),
+                result: HOSTILE.to_string(),
+                success: true,
+            },
+        );
+        app.add_assistant_message(HOSTILE.to_string(), None, None);
+        apply_stream_event(
+            &mut app,
+            StreamEvent::MultiModelResponse {
+                name: HOSTILE.to_string(),
+                content: HOSTILE.to_string(),
+                metrics: metrics(),
+            },
+        );
+        app.is_streaming = true;
+        app.streaming_content = HOSTILE.to_string();
+        app.is_reasoning = true;
+        app.reasoning_content = HOSTILE.to_string();
+        app.input = format!("{HOSTILE}\r{HOSTILE}");
+        app.mcp_splash_notes.push_back(format!("{HOSTILE}\n"));
+
+        let ours = regex::Regex::new("\u{1b}\\[[0-9;]*m").expect("pattern");
+        let clean = |text: &str| {
+            let text = ours.replace_all(text, "").into_owned();
+            !text.chars().any(|c| c.is_control() || c == '\u{202e}')
+        };
+        let (feed, _) = mouse::build_rendered_lines(&app, 60);
+        assert!(feed.iter().filter(|line| line.contains("␛]0;")).count() >= 7);
+        for line in &feed {
+            assert!(clean(line), "{line:?}");
+        }
+        for line in components::chat::wrap_input_text(&app.input, 20) {
+            assert!(clean(&line), "{line:?}");
+        }
+        assert!(!app.mcp_splash_notes.is_empty());
+        for (line, _) in app.mcp_splash_lines() {
+            assert!(clean(&line), "{line:?}");
+        }
+        // What was pasted is sent as it was.
+        assert!(app.input.contains('\t'));
+    }
+
+    #[test]
+    fn a_panic_beside_the_interface_leaves_its_terminal_alone() {
+        use std::sync::atomic::Ordering;
+        TUI_ACTIVE.store(true, Ordering::SeqCst);
+        let printed = std::thread::Builder::new()
+            .name("tokio-runtime-worker".to_string())
+            .spawn(leave_after_panic)
+            .expect("thread")
+            .join()
+            .expect("join");
+        let still_active = TUI_ACTIVE.swap(false, Ordering::SeqCst);
+        assert!(still_active, "the terminal was taken from a running TUI");
+        assert!(!printed);
+        assert!(
+            leave_after_panic(),
+            "without the TUI every panic is printed"
+        );
     }
 }
