@@ -140,12 +140,12 @@ fn tool_reach(out: &mut Reach, tool: &str, args: &str, cwd: &Path) {
         }
         "search" => {
             if let Ok(search) = crate::tools::search::parse_search_args(args) {
-                out.touch(cwd, search.path);
+                out.touch(cwd, &search.path);
             }
         }
         "grep" => {
-            if let Some((_, path)) = args.rsplit_once(' ') {
-                out.touch(cwd, path.trim());
+            if let Some((_, path)) = crate::tools::search::parse_grep_args(args) {
+                out.touch(cwd, &path);
             }
         }
         "git" => git_reach(out, args, cwd),
@@ -219,11 +219,9 @@ fn json_reach(out: &mut Reach, args: &str, cwd: &Path) {
 }
 
 fn git_reach(out: &mut Reach, args: &str, cwd: &Path) {
-    let (dir, args) = match args.strip_prefix("--repo ") {
-        Some(rest) => rest.split_once(' ').unwrap_or((rest, "")),
-        None => (".", args),
-    };
-    let dir = cwd.join(dir);
+    let (dir, args) = crate::tools::git::split_repo(args);
+    let args = args.as_str();
+    let dir = cwd.join(dir.as_deref().unwrap_or("."));
     out.touch_path(&dir.to_string_lossy(), &dir);
     touch_repository(out, &dir);
     let (command, rest) = args.split_once(' ').unwrap_or((args, ""));
