@@ -144,11 +144,19 @@ fn newest_stash() -> Result<Option<String>> {
     Ok((rev.status.success() && !commit.is_empty()).then_some(commit))
 }
 
+/// `text` with something of its own behind it. Two stashes of the same changes
+/// within one second would otherwise be the same commit, and the second would
+/// look as if nothing had been taken out of the tree.
+fn stash_message(text: &str) -> String {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    format!("{text} [{}]", &id[..8])
+}
+
 /// Create a git stash checkpoint and leave the working tree as it was.
 /// Returns the stash commit (stable while other stashes come and go), or
 /// "clean" when there was nothing to save.
 pub fn stash_checkpoint(name: &str) -> Result<String> {
-    let msg = format!("openshield-checkpoint: {}", name);
+    let msg = stash_message(&format!("openshield-checkpoint: {name}"));
     let before = newest_stash()?;
     let output = git(&["stash", "push", "-m", &msg, "--include-untracked"])?;
     if !output.status.success() {
@@ -186,7 +194,7 @@ pub fn restore_stash(stash_ref: &str) -> Result<String> {
         "stash",
         "push",
         "-m",
-        "openshield-before-restore",
+        &stash_message("openshield-before-restore"),
         "--include-untracked",
     ])?;
     if !aside.status.success() {
@@ -502,6 +510,22 @@ mod tests {
         let git_ref = result.unwrap();
         assert_eq!(git_ref, "clean");
 
+        std::env::set_current_dir(original).unwrap();
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn saving_twice_within_a_second_keeps_the_changes_in_the_tree() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let dir = temp_git_repo();
+        let original = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+        fs::write("work.txt", "unsaved work").unwrap();
+        for _ in 0..6 {
+            let saved = stash_checkpoint("same name").unwrap();
+            assert_ne!(saved, "clean");
+            assert_eq!(fs::read_to_string("work.txt").unwrap(), "unsaved work");
+        }
         std::env::set_current_dir(original).unwrap();
         cleanup(&dir);
     }
