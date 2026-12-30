@@ -96,6 +96,16 @@ pub fn parse_text_command(text: &str) -> Option<BuiltinCommand> {
     }
 }
 
+/// Whether `text` is a command meant for another bot (`/new@OtherBot`), which
+/// every bot in the same group receives too.
+pub fn is_for_another_bot(text: &str, our_name: &str) -> bool {
+    text.trim()
+        .strip_prefix('/')
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|command| command.split_once('@'))
+        .is_some_and(|(_, bot)| !bot.eq_ignore_ascii_case(our_name))
+}
+
 /// Redact secrets and PII from text that will leave the process toward a
 /// chat platform.
 pub fn redact_outbound(text: &str) -> String {
@@ -133,6 +143,21 @@ mod tests {
                 code: "deadbeef".into()
             })
         );
+    }
+
+    #[test]
+    fn commands_for_other_bots_are_told_apart() {
+        for ours in [
+            "/new",
+            "/new@OurBot",
+            " /new@ourbot now",
+            "/shield mail a@b.c",
+            "me@x",
+        ] {
+            assert!(!is_for_another_bot(ours, "OurBot"), "{ours}");
+        }
+        assert!(is_for_another_bot("/new@OtherBot", "OurBot"));
+        assert!(is_for_another_bot(" /shield@OtherBot hi", "OurBot"));
     }
 
     #[test]

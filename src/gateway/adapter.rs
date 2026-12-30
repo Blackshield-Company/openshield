@@ -150,6 +150,56 @@ pub struct ApprovalView {
     pub decision: Option<String>,
 }
 
+/// Most messages that may go ahead of an approval card.
+pub const MAX_APPROVAL_PARTS: usize = 10;
+
+/// The text of an approval card in at most `max_units` UTF-16 units, and the
+/// messages to send ahead of it. A call that does not fit on the card is
+/// shown in full first, never cut: the end of it may be the dangerous part.
+/// An error when it is too long even for that, so nobody approves it unseen.
+pub fn approval_messages(
+    req: &ApprovalView,
+    format: impl Fn(&ApprovalView) -> String,
+    max_units: usize,
+) -> Result<(Vec<String>, String)> {
+    let units = |s: &str| s.encode_utf16().count();
+    let card = format(req);
+    if units(&card) <= max_units {
+        return Ok((Vec::new(), card));
+    }
+    let length = req.args.chars().count();
+    let parts = split_message(
+        &format!(
+            "Full call waiting for approval, {}:\n{}",
+            req.tool, req.args
+        ),
+        max_units,
+    );
+    let card = format(&ApprovalView {
+        args: format!(
+            "see the full call above ({length} characters in {} messages)",
+            parts.len()
+        ),
+        ..req.clone()
+    });
+    if parts.len() > MAX_APPROVAL_PARTS || units(&card) > max_units {
+        anyhow::bail!("the call is too long to show ({length} characters)");
+    }
+    Ok((parts, card))
+}
+
+/// An adapter failure that trying again cannot fix, like a refused token.
+#[derive(Debug)]
+pub struct PermanentFailure(pub &'static str);
+
+impl std::fmt::Display for PermanentFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PermanentFailure {}
+
 /// Handle returned by [`ChannelAdapter::send_approval`] so the card can be edited.
 #[derive(Debug, Clone)]
 pub struct ApprovalHandle {
@@ -158,7 +208,7 @@ pub struct ApprovalHandle {
 }
 
 /// Kind of inbound event from a platform adapter.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboundKind {
     Message {
         text: String,
@@ -193,7 +243,9 @@ pub struct Inbound {
 pub trait ChannelAdapter: Send + Sync + 'static {
     fn platform(&self) -> Platform;
 
-    /// Connect and run until `shutdown` is set or the connection ends.
+    /// Connect and run until `shutdown` is set or the connection ends. The
+    /// supervisor calls it again after a failure, unless that is a
+    /// [`PermanentFailure`].
     async fn start(&self, tx: mpsc::Sender<Inbound>, shutdown: watch::Receiver<bool>)
     -> Result<()>;
 
@@ -311,6 +363,54 @@ mod tests {
         // A different user is unaffected.
         assert!(lim.allow(Platform::Telegram, "other"));
         assert!(lim.allow(Platform::Discord, "u"));
+    }
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    fn request(args: String) -> ApprovalView {
+        ApprovalView {
+            id: "id-1".into(),
+            session: "s".into(),
+            risk: "high".into(),
+            tool: "terminal".into(),
+            args,
+            reason: "r".into(),
+            expires: None,
+            decision: None,
+        }
+    }
+    fn plain(req: &ApprovalView) -> String {
+        format!("card {} {}", req.id, req.args)
+    }
+
+    #[test]
+    fn a_long_call_is_shown_whole_ahead_of_a_short_card() {
+        let (before, card) = approval_messages(&request("ls".into()), plain, 2000).unwrap();
+        assert!(before.is_empty());
+        assert_eq!(card, "card id-1 ls");
+
+        let args = format!("{} && rm -rf /srv", "echo 🦞 ".repeat(1400));
+        let (before, card) = approval_messages(&request(args.clone()), plain, 2000).unwrap();
+        assert!(before.len() > 1);
+        for part in before.iter().chain([&card]) {
+            assert!(part.encode_utf16().count() <= 2000);
+        }
+        let shown: String = before.concat().split_whitespace().collect();
+        let whole: String = args.split_whitespace().collect();
+        assert!(shown.ends_with(&whole), "nothing of the call is left out");
+        assert!(card.contains("full call above"), "{card}");
+    }
+
+    #[test]
+    fn a_call_too_long_to_show_is_an_error() {
+        assert!(approval_messages(&request("x".repeat(50_000)), plain, 2000).is_err());
+        // The rest of the card can be too long as well.
+        let mut req = request("ls".into());
+        req.id = "x".repeat(3000);
+        assert!(approval_messages(&req, plain, 2000).is_err());
     }
 }
 
