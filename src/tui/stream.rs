@@ -109,12 +109,11 @@ pub(crate) fn apply_stream_event(app: &mut App, event: StreamEvent) {
             app.stream_start_time = Some(Instant::now());
         }
         StreamEvent::Chunk(chunk) => {
-            let cleaned = strip_think_tags(&chunk);
-            app.streaming_content.push_str(&strip_tool_lines(&cleaned));
+            // As it came; it is cleaned as a whole when it is drawn.
+            app.streaming_content.push_str(&chunk);
         }
         StreamEvent::ReasoningChunk(chunk) => {
-            let cleaned = strip_tool_lines(&chunk);
-            app.reasoning_content.push_str(&cleaned);
+            app.reasoning_content.push_str(&chunk);
             app.is_reasoning = true;
         }
         StreamEvent::ResponseComplete { content, metrics } => {
@@ -134,7 +133,7 @@ pub(crate) fn apply_stream_event(app: &mut App, event: StreamEvent) {
                 Some(&format!("tokens={}", metrics.tokens_generated)),
             );
 
-            let reasoning_to_save = Some(app.reasoning_content.clone());
+            let reasoning_to_save = Some(strip_tool_lines(&app.reasoning_content));
 
             let embedded_tools = parse_embedded_tools(&content);
             if !embedded_tools.is_empty() {
@@ -367,6 +366,8 @@ pub(crate) fn apply_stream_event(app: &mut App, event: StreamEvent) {
             if !clean.trim().is_empty() {
                 app.add_assistant_message(clean, None, None);
             }
+            // It now stands in the feed; the next round starts afresh.
+            app.streaming_content.clear();
         }
         StreamEvent::FollowUp(content) => {
             // FollowUp is the final response after autonomous tool execution.

@@ -11,8 +11,6 @@
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use unicode_width::UnicodeWidthChar;
 
-use crate::tui::theme::{ansi_fg, ansi_reset};
-
 /// Simple rectangle for hit testing.
 #[derive(Debug, Clone, Copy)]
 pub struct Rect {
@@ -124,7 +122,7 @@ pub fn translate_mouse_event(event: MouseEvent, app: &crate::tui::App) -> MouseA
 }
 
 /// Strip ANSI escape sequences from a string.
-fn strip_ansi(s: &str) -> String {
+pub(crate) fn strip_ansi(s: &str) -> String {
     let mut result = String::with_capacity(s.len());
     let mut in_escape = false;
     for ch in s.chars() {
@@ -204,278 +202,16 @@ fn slice_display_columns(line: &str, start_col: usize, end_col: usize) -> String
 }
 
 /// Build the list of rendered chat lines exactly as they appear on screen.
-/// This mirrors the layout in `components::chat::draw_unified_feed` so that
-/// mouse selection can extract the precise visible text.
 ///
 /// Returns `(lines, visible_scroll)` where `lines` is every line in the entire
 /// virtual feed and `visible_scroll` is the clamped scroll offset used to slice
 /// into the currently visible window.
 pub fn build_rendered_lines(app: &crate::tui::App, width: usize) -> (Vec<String>, usize) {
-    let inner_width = width.saturating_sub(2); // 1-char padding each side
-
-    let mut all_lines: Vec<String> = Vec::new();
-
-    // System info header (same labels as draw_unified_feed)
-    all_lines.push(format_info_line("Model", &app.model, inner_width));
-    all_lines.push(format_info_line(
-        "Session",
-        &app.session_id[..app.session_id.len().min(24)],
-        inner_width,
-    ));
-    all_lines.push(format_info_line(
-        "Ctx",
-        &format!("{} / {}", app.context_used(), app.model_context_length),
-        inner_width,
-    ));
-    all_lines.push(format_info_line(
-        "Tokens",
-        &app.tokens_used.to_string(),
-        inner_width,
-    ));
-    all_lines.push(format_info_line(
-        "Tools",
-        &app.tool_calls_count.to_string(),
-        inner_width,
-    ));
-    all_lines.push(format_info_line("Branch", "main", inner_width));
-
-    // Separator
-    if crate::tui::theme::current_theme().is_neon() {
-        all_lines.push(crate::tui::theme::rule(
-            inner_width,
-            crate::tui::theme::current_theme().border,
-        ));
-    } else {
-        all_lines.push(format!(
-            "{}─{}",
-            ansi_fg(crate::tui::theme::current_theme().border),
-            ansi_reset()
-        ));
-    }
-
-    // Messages
-    for (idx, msg) in app.messages.iter().enumerate() {
-        let is_selected =
-            app.mode == crate::tui::AppMode::CopySelect && app.copy_selected_idx == Some(idx);
-        let msg_lines = format_message_for_selection(msg, inner_width, is_selected);
-        all_lines.extend(msg_lines);
-        all_lines.push(String::new()); // separator
-    }
-
-    // Streaming content
-    if app.is_streaming && !app.streaming_content.is_empty() {
-        let streaming_lines = format_streaming_for_selection(&app.streaming_content, inner_width);
-        all_lines.extend(streaming_lines);
-    }
-
-    // Reasoning content
-    if app.is_reasoning && !app.reasoning_content.is_empty() {
-        let reasoning_lines = format_reasoning_for_selection(&app.reasoning_content, inner_width);
-        all_lines.extend(reasoning_lines);
-    }
-
-    (all_lines, app.effective_scroll())
-}
-
-fn format_info_line(label: &str, value: &str, width: usize) -> String {
-    let theme = crate::tui::theme::current_theme();
-    let label_color = ansi_fg(crate::tui::theme::info_label_color());
-    let value_color = ansi_fg(theme.fg);
-    let reset = ansi_reset();
-    let label_w = 10usize;
-    let value_w = width.saturating_sub(label_w + 2);
-    format!(
-        "{}{:>label_w$}{} {}{:<value_w$}{}",
-        label_color,
-        label,
-        reset,
-        value_color,
-        value.chars().take(value_w).collect::<String>(),
-        reset,
-        label_w = label_w,
-        value_w = value_w
+    let inner_width = width.saturating_sub(2) as u16; // 1-char padding each side
+    (
+        crate::tui::components::chat::feed_lines(app, inner_width),
+        app.effective_scroll(),
     )
-}
-
-/// Same as `components::chat::format_message` but without dropping text and
-/// producing one rendered line per display line so the row-to-text mapping is
-/// exact.
-fn format_message_for_selection(
-    msg: &crate::tui::ChatMessage,
-    width: usize,
-    is_selected: bool,
-) -> Vec<String> {
-    let mut lines = Vec::new();
-
-    let theme = crate::tui::theme::current_theme();
-    let (role_icon, role_color, role_name) = crate::tui::theme::role_style(&msg.role);
-
-    let header = if is_selected {
-        format!(
-            "{}▶ {} {} {}{}{}",
-            ansi_fg(theme.accent_secondary),
-            role_icon,
-            role_name,
-            ansi_fg(theme.muted),
-            " [COPY]",
-            ansi_reset()
-        )
-    } else {
-        format!(
-            "{}{} {} {}{}",
-            ansi_fg(role_color),
-            role_icon,
-            role_name,
-            ansi_fg(theme.muted),
-            ansi_reset()
-        )
-    };
-    lines.push(header);
-
-    // Mirror the inline tool diff/preview block from components::chat so
-    // row-to-text mapping stays exact. Same line emission: header line, then
-    // body lines wrapped at width-4 with a 2-space indent.
-    if let Some(ref tr) = msg.tool_render {
-        let theme = crate::tui::theme::current_theme();
-        let op_label = match tr.op {
-            "write" => "write",
-            "patch" => "patch",
-            _ => "edit",
-        };
-        lines.push(format!(
-            "{}⚒ {} → {}{}",
-            ansi_fg(theme.accent_tertiary),
-            op_label,
-            tr.path,
-            ansi_reset()
-        ));
-        for body_line in tr.body.lines() {
-            let wrapped = wrap_line(body_line, width.saturating_sub(4));
-            for w in wrapped {
-                lines.push(format!("{}  {}{}", ansi_fg(theme.muted), w, ansi_reset()));
-            }
-        }
-    }
-
-    if msg.role == "assistant" {
-        lines.extend(crate::tui::code_display::render_content_lines(
-            &msg.content,
-            width.saturating_sub(2),
-            theme.fg,
-        ));
-    } else {
-        let body = if msg.role == "system" {
-            crate::tui::theme::system_body_color(&msg.content).unwrap_or(theme.fg)
-        } else {
-            theme.fg
-        };
-        for content_line in msg.content.lines() {
-            let wrapped = wrap_line(content_line, width.saturating_sub(2));
-            for w in wrapped {
-                lines.push(format!("{}{}{}", ansi_fg(body), w, ansi_reset()));
-            }
-        }
-    }
-
-    for response in &msg.multi_model_responses {
-        lines.push(format!(
-            "{}  ↳ {} ({}ms, {}tok){}",
-            ansi_fg(theme.muted),
-            response.model_name,
-            response.latency_ms,
-            response.tokens,
-            ansi_reset()
-        ));
-        for line in response.content.lines() {
-            let wrapped = wrap_line(line, width.saturating_sub(6));
-            for w in wrapped {
-                lines.push(format!("{}    {}{}", ansi_fg(theme.muted), w, ansi_reset()));
-            }
-        }
-    }
-
-    lines
-}
-
-fn format_streaming_for_selection(content: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let theme = crate::tui::theme::current_theme();
-    let (mark, mark_color, _) = crate::tui::theme::role_style("assistant");
-    let header = if theme.is_neon() {
-        format!(
-            "{}{} OpenShield {}(streaming…){}",
-            ansi_fg(mark_color),
-            mark,
-            ansi_fg(theme.muted),
-            ansi_reset()
-        )
-    } else {
-        format!(
-            "{}🛡 Shield {}(streaming…){}",
-            ansi_fg(theme.highlight),
-            ansi_fg(theme.muted),
-            ansi_reset()
-        )
-    };
-    lines.push(header);
-
-    lines.extend(crate::tui::code_display::render_content_lines(
-        content,
-        width.saturating_sub(2),
-        theme.fg,
-    ));
-    lines
-}
-
-fn format_reasoning_for_selection(content: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let theme = crate::tui::theme::current_theme();
-    let header = format!(
-        "{}💭 Reasoning {}(thinking…){}",
-        ansi_fg(theme.muted),
-        ansi_fg(theme.muted),
-        ansi_reset()
-    );
-    lines.push(header);
-
-    for line in content.lines() {
-        let wrapped = wrap_line(line, width.saturating_sub(2));
-        for w in wrapped {
-            lines.push(format!("{}{}{}", ansi_fg(theme.muted), w, ansi_reset()));
-        }
-    }
-    lines
-}
-
-/// Simple word-wrap that respects display width (mirrors components::chat).
-fn wrap_line(line: &str, width: usize) -> Vec<String> {
-    if width == 0 {
-        return vec![line.to_string()];
-    }
-    let mut result = Vec::new();
-    let mut current = String::new();
-    let mut current_width = 0usize;
-
-    for ch in line.chars() {
-        let ch_width = ch.width().unwrap_or(1);
-        if current_width + ch_width > width && !current.is_empty() {
-            result.push(current);
-            current = String::new();
-            current_width = 0;
-        }
-        current.push(ch);
-        current_width += ch_width;
-    }
-
-    if !current.is_empty() {
-        result.push(current);
-    }
-
-    if result.is_empty() {
-        result.push(String::new());
-    }
-
-    result
 }
 
 /// Copy the given text to the system clipboard using arboard.

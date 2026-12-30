@@ -904,7 +904,11 @@ impl App {
             return Vec::new();
         };
         let mut lines = vec![(format!("🔌 {badge}"), all_up)];
-        lines.extend(self.mcp_splash_notes.iter().map(|n| (n.clone(), all_up)));
+        // The text of a notice comes from the server or its error output.
+        lines.extend(self.mcp_splash_notes.iter().map(|note| {
+            let note = components::chat::printable(note).replace('\n', " ");
+            (note, all_up)
+        }));
         lines
     }
 
@@ -2317,7 +2321,7 @@ impl App {
     pub(crate) fn sprite_state(&self) -> crate::tui::sprites::SpriteState {
         crate::tui::sprites::agent_sprite_state(
             self.is_streaming,
-            !self.streaming_content.is_empty(),
+            !self.streaming_content.trim().is_empty(),
             self.approvals.current().is_some() || self.mode == AppMode::Agent,
         )
     }

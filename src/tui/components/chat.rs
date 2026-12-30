@@ -8,7 +8,7 @@ use crossterm::{
 
 use crate::tui::code_display::render_content_lines;
 use crate::tui::theme::*;
-use crate::tui::{App, ChatMessage};
+use crate::tui::{App, ChatMessage, strip_think_tags, strip_tool_lines};
 
 /// Draw the unified message feed — full width, no borders, everything scrolls.
 /// `area` is (x, y, width, height) in terminal coordinates.
@@ -24,72 +24,7 @@ pub fn draw_unified_feed(
 
     let inner_width = width.saturating_sub(2); // 1-char padding each side
     let inner_height = height as usize;
-
-    // Build a flat list of all visible lines in the feed:
-    // system info header + messages + streaming content + reasoning
-    let mut all_lines: Vec<String> = Vec::new();
-
-    // ── System info header (scrolls with feed) ───────────────────────────────
-    all_lines.push(format_info_line("Model", &app.model, inner_width as usize));
-    all_lines.push(format_info_line(
-        "Session",
-        &app.session_id[..app.session_id.len().min(24)],
-        inner_width as usize,
-    ));
-    all_lines.push(format_info_line(
-        "Ctx",
-        &format!("{} / {}", app.context_used(), app.model_context_length),
-        inner_width as usize,
-    ));
-    all_lines.push(format_info_line(
-        "Tokens",
-        &app.tokens_used.to_string(),
-        inner_width as usize,
-    ));
-    all_lines.push(format_info_line(
-        "Tools",
-        &app.tool_calls_count.to_string(),
-        inner_width as usize,
-    ));
-    all_lines.push(format_info_line("Branch", "main", inner_width as usize));
-
-    // Separator
-    if current_theme().is_neon() {
-        all_lines.push(crate::tui::theme::rule(
-            inner_width as usize,
-            current_theme().border,
-        ));
-    } else {
-        all_lines.push(format!(
-            "{}─{}",
-            ansi_fg(current_theme().border),
-            ansi_reset()
-        ));
-    }
-
-    // ── Messages ────────────────────────────────────────────────────────────
-    for (idx, msg) in app.messages.iter().enumerate() {
-        let is_selected =
-            app.mode == crate::tui::AppMode::CopySelect && app.copy_selected_idx == Some(idx);
-        let msg_lines = format_message(msg, inner_width as usize, is_selected);
-        all_lines.extend(msg_lines);
-        // Thin separator between messages
-        all_lines.push(String::new());
-    }
-
-    // ── Streaming content (if active) ───────────────────────────────────────
-    if app.is_streaming && !app.streaming_content.is_empty() {
-        let streaming_lines =
-            format_streaming_content(&app.streaming_content, inner_width as usize);
-        all_lines.extend(streaming_lines);
-    }
-
-    // ── Reasoning content (if active) ───────────────────────────────────────
-    if app.is_reasoning && !app.reasoning_content.is_empty() {
-        let reasoning_lines =
-            format_reasoning_content(&app.reasoning_content, inner_width as usize);
-        all_lines.extend(reasoning_lines);
-    }
+    let all_lines = feed_lines(app, inner_width);
 
     // Store feed geometry so scroll math (scroll_up/down, PgUp/PgDn, wheel)
     // works in real rendered lines, then resolve the effective scroll offset
@@ -121,6 +56,84 @@ pub fn draw_unified_feed(
     }
 
     Ok(())
+}
+
+/// Every line of the feed: system info header, messages, streaming content
+/// and reasoning. Mouse selection works on the same lines.
+pub(crate) fn feed_lines(app: &App, inner_width: u16) -> Vec<String> {
+    let mut all_lines: Vec<String> = Vec::new();
+
+    // ── System info header (scrolls with feed) ───────────────────────────────
+    all_lines.push(format_info_line("Model", &app.model, inner_width as usize));
+    all_lines.push(format_info_line(
+        "Session",
+        &app.session_id[..app.session_id.len().min(24)],
+        inner_width as usize,
+    ));
+    all_lines.push(format_info_line(
+        "Ctx",
+        &format!("{} / {}", app.context_used(), app.model_context_length),
+        inner_width as usize,
+    ));
+    all_lines.push(format_info_line(
+        "Tokens",
+        &app.tokens_used.to_string(),
+        inner_width as usize,
+    ));
+    all_lines.push(format_info_line(
+        "Tools",
+        &app.tool_calls_count.to_string(),
+        inner_width as usize,
+    ));
+    all_lines.push(format_info_line(
+        "Branch",
+        app.branches
+            .get(app.active_branch)
+            .map_or("main", |b| b.name.as_str()),
+        inner_width as usize,
+    ));
+
+    // Separator
+    if current_theme().is_neon() {
+        all_lines.push(crate::tui::theme::rule(
+            inner_width as usize,
+            current_theme().border,
+        ));
+    } else {
+        all_lines.push(format!(
+            "{}─{}",
+            ansi_fg(current_theme().border),
+            ansi_reset()
+        ));
+    }
+
+    // ── Messages ────────────────────────────────────────────────────────────
+    for (idx, msg) in app.messages.iter().enumerate() {
+        let is_selected =
+            app.mode == crate::tui::AppMode::CopySelect && app.copy_selected_idx == Some(idx);
+        let msg_lines = format_message(msg, inner_width as usize, is_selected);
+        all_lines.extend(msg_lines);
+        // Thin separator between messages
+        all_lines.push(String::new());
+    }
+
+    // ── Streaming content (if active) ───────────────────────────────────────
+    if app.is_streaming && !app.streaming_content.is_empty() {
+        let streaming_lines =
+            format_streaming_content(&live_answer(&app.streaming_content), inner_width as usize);
+        all_lines.extend(streaming_lines);
+    }
+
+    // ── Reasoning content (if active) ───────────────────────────────────────
+    if app.is_reasoning && !app.reasoning_content.is_empty() {
+        let reasoning_lines = format_reasoning_content(
+            &strip_tool_lines(&app.reasoning_content),
+            inner_width as usize,
+        );
+        all_lines.extend(reasoning_lines);
+    }
+
+    all_lines
 }
 
 /// Format a single chat message into displayable strings with ANSI colors.
@@ -198,10 +211,10 @@ fn format_message(msg: &ChatMessage, width: usize, is_selected: bool) -> Vec<Str
             "{}⚒ {} → {}{}",
             ansi_fg(theme.accent_tertiary),
             op_label,
-            tr.path,
+            printable(&tr.path).replace('\n', " "),
             ansi_reset()
         ));
-        for body_line in tr.body.lines() {
+        for body_line in printable(&tr.body).lines() {
             let color = match body_line.chars().next() {
                 Some('-') => theme.error,
                 Some('+') => theme.success,
@@ -243,12 +256,12 @@ fn format_message(msg: &ChatMessage, width: usize, is_selected: bool) -> Vec<Str
         lines.push(format!(
             "{}  ↳ {} ({}ms, {}tok){}",
             ansi_fg(theme.muted),
-            response.model_name,
+            printable(&response.model_name).replace('\n', " "),
             response.latency_ms,
             response.tokens,
             ansi_reset()
         ));
-        for line in response.content.lines() {
+        for line in printable(&response.content).lines() {
             let wrapped = wrap_line(line, width.saturating_sub(6));
             for w in wrapped {
                 lines.push(format!("{}    {}{}", ansi_fg(theme.muted), w, ansi_reset()));
@@ -257,6 +270,17 @@ fn format_message(msg: &ChatMessage, width: usize, is_selected: bool) -> Vec<Str
     }
 
     lines
+}
+
+/// The answer so far without think blocks and `TOOL:` lines. Works on the
+/// whole text: a chunk alone does not show where a line or a block ends, and
+/// cleaning each one lost the spaces and line breaks between them.
+fn live_answer(text: &str) -> String {
+    let mut shown = strip_think_tags(text);
+    if let Some(open) = shown.find("<think>") {
+        shown.truncate(open);
+    }
+    strip_tool_lines(&shown)
 }
 
 fn format_streaming_content(content: &str, width: usize) -> Vec<String> {
@@ -328,7 +352,11 @@ fn format_info_line(label: &str, value: &str, width: usize) -> String {
         label,
         reset,
         value_color,
-        value.chars().take(value_w).collect::<String>(),
+        printable(value)
+            .replace('\n', " ")
+            .chars()
+            .take(value_w)
+            .collect::<String>(),
         reset,
         label_w = label_w,
         value_w = value_w
@@ -366,6 +394,12 @@ fn wrap_line(line: &str, width: usize) -> Vec<String> {
     result
 }
 
+/// The input line as it is drawn. The text itself keeps its tabs and whatever
+/// else was pasted; the terminal must not get to obey it.
+fn wrap_line_input(line: &str, width: usize) -> Vec<String> {
+    wrap_line(&printable(line).replace('\n', " "), width)
+}
+
 /// Calculate the number of display lines needed for the input text.
 /// Handles newlines and Unicode width properly.
 pub(crate) fn calculate_input_lines(text: &str, available_width: usize) -> usize {
@@ -375,7 +409,7 @@ pub(crate) fn calculate_input_lines(text: &str, available_width: usize) -> usize
 
     let mut total_lines = 0;
     for line in text.split('\n') {
-        let wrapped = wrap_line(line, available_width);
+        let wrapped = wrap_line_input(line, available_width);
         total_lines += wrapped.len().max(1);
     }
 
@@ -385,12 +419,12 @@ pub(crate) fn calculate_input_lines(text: &str, available_width: usize) -> usize
 /// Wrap input text into display lines, respecting newlines and Unicode width.
 pub(crate) fn wrap_input_text(text: &str, max_width: usize) -> Vec<String> {
     if text.is_empty() || max_width == 0 {
-        return vec![text.to_string()];
+        return vec![String::new()];
     }
 
     let mut lines = Vec::new();
     for line in text.split('\n') {
-        let wrapped = wrap_line(line, max_width);
+        let wrapped = wrap_line_input(line, max_width);
         for w in wrapped {
             lines.push(w);
         }
