@@ -1877,6 +1877,19 @@ pub fn restore_terminal() {
     let _ = disable_raw_mode();
 }
 
+/// For the panic hook: whether the message may be printed.
+///
+/// A panic on the thread that draws ends the TUI. Leave raw mode and the
+/// alternate screen first, so the message is readable and the shell usable.
+/// A panic elsewhere (a turn, a tool) is reported in the feed and the TUI goes
+/// on, so its terminal must stay as it is and nothing may print over it.
+pub fn leave_after_panic() -> bool {
+    if std::thread::current().name() == Some("main") {
+        restore_terminal();
+    }
+    !TUI_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 struct TerminalGuard;
 
 impl TerminalGuard {

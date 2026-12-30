@@ -378,10 +378,10 @@ async fn main() -> anyhow::Result<()> {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         debug_log(&format!("PANIC: {}", info));
-        // Leave raw mode and the alternate screen first, so the message is
-        // readable and the shell usable afterwards.
         #[cfg(not(target_os = "android"))]
-        crate::tui::restore_terminal();
+        if !crate::tui::leave_after_panic() {
+            return;
+        }
         default_hook(info);
     }));
 
