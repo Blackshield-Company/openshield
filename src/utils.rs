@@ -80,6 +80,7 @@ pub fn write_atomic(path: &std::path::Path, contents: impl AsRef<[u8]>) -> std::
     }
     let mut file = match options.open(&temporary) {
         Ok(file) => file,
+        Err(error) if disk_is_full(&error) => return Err(error),
         Err(_) => return write_in_place(&target, contents),
     };
     let written = (|| {
@@ -95,8 +96,11 @@ pub fn write_atomic(path: &std::path::Path, contents: impl AsRef<[u8]>) -> std::
         let _ = std::fs::remove_file(&temporary);
         return Err(error);
     }
-    if std::fs::rename(&temporary, &target).is_err() {
+    if let Err(error) = std::fs::rename(&temporary, &target) {
         let _ = std::fs::remove_file(&temporary);
+        if disk_is_full(&error) {
+            return Err(error);
+        }
         return write_in_place(&target, contents);
     }
     #[cfg(unix)]
@@ -104,6 +108,13 @@ pub fn write_atomic(path: &std::path::Path, contents: impl AsRef<[u8]>) -> std::
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+/// Whether there is no room for a new file beside the old one. Writing in
+/// place would then empty the old one and fail as well.
+pub(crate) fn disk_is_full(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+    matches!(error.kind(), StorageFull | QuotaExceeded)
 }
 
 /// Whether replacing this file by a rename leaves it the same file to
@@ -136,6 +147,16 @@ fn write_in_place(target: &std::path::Path, contents: &[u8]) -> std::io::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_full_disk_is_told_apart_from_a_rename_that_cannot_work() {
+        let error = std::io::Error::from_raw_os_error;
+        assert!(disk_is_full(&error(libc::ENOSPC)) && disk_is_full(&error(libc::EDQUOT)));
+        for other in [libc::EACCES, libc::EROFS, libc::EBUSY, libc::EXDEV] {
+            assert!(!disk_is_full(&error(other)));
+        }
+    }
 
     #[test]
     fn write_atomic_replaces_the_file_and_leaves_nothing_behind() {

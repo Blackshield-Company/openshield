@@ -1274,7 +1274,9 @@ pub fn write_private(path: &std::path::Path, content: impl AsRef<[u8]>) -> std::
     }
     let mut f = match options.open(&tmp) {
         Ok(f) => f,
-        Err(_) if target.exists() => return write_private_in_place(&target, content.as_ref()),
+        Err(error) if !crate::utils::disk_is_full(&error) && target.exists() => {
+            return write_private_in_place(&target, content.as_ref());
+        }
         Err(error) => return Err(error),
     };
     let written = (|| {
@@ -1294,7 +1296,7 @@ pub fn write_private(path: &std::path::Path, content: impl AsRef<[u8]>) -> std::
     }
     if let Err(error) = std::fs::rename(&tmp, &target) {
         let _ = std::fs::remove_file(&tmp);
-        if !target.is_file() {
+        if crate::utils::disk_is_full(&error) || !target.is_file() {
             return Err(error);
         }
         return write_private_in_place(&target, content.as_ref());
