@@ -425,6 +425,8 @@ impl SseTransport {
         let mut builder = self
             .client
             .get(&self.url)
+            // Open for the whole session: the client's limit would cut it.
+            .timeout(std::time::Duration::from_secs(365 * 24 * 60 * 60))
             .header("Accept", "text/event-stream");
         for (key, val) in &self.headers {
             builder = builder.header(key, val);
@@ -479,8 +481,16 @@ impl SseTransport {
             if !forward(early) {
                 return;
             }
+            // A chunk can end inside a multi-byte character.
+            let mut pending: Vec<u8> = Vec::new();
             while let Some(Ok(chunk)) = stream.next().await {
-                if !forward(parser.push(&String::from_utf8_lossy(&chunk))) {
+                pending.extend_from_slice(&chunk);
+                let whole = match std::str::from_utf8(&pending) {
+                    Err(error) if error.error_len().is_none() => error.valid_up_to(),
+                    _ => pending.len(),
+                };
+                let text: Vec<u8> = pending.drain(..whole).collect();
+                if !forward(parser.push(&String::from_utf8_lossy(&text))) {
                     return;
                 }
             }

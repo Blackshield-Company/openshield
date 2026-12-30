@@ -116,10 +116,11 @@ pub async fn probe(config: &Config, timeout: Duration) -> ProbeReport {
         ));
         let mut probed = Vec::new();
         for tool in tools {
-            let exposed_name = if taken.contains(&tool.name) {
-                format!("{}__{}", server.name, tool.name)
+            let plain = super::pool::model_safe_name(&tool.name);
+            let exposed_name = if taken.contains(&plain) {
+                super::pool::model_safe_name(&format!("{}__{}", server.name, tool.name))
             } else {
-                tool.name.clone()
+                plain
             };
             taken.insert(exposed_name.clone());
             let key = crate::tools::mcp_tool_key(&server.name, &tool.name);

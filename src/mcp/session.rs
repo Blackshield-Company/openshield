@@ -34,6 +34,18 @@ pub async fn acquire(config: &Config) -> Lease {
     Lease { _private: () }
 }
 
+/// Wait until no server is still on its first connection attempt, or `limit`.
+pub async fn wait_until_settled(limit: std::time::Duration) {
+    let _ = tokio::time::timeout(limit, async {
+        while shared().statuses().iter().any(|(_, status)| {
+            status.state == super::pool::ServerState::Connecting && status.attempts == 0
+        }) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+}
+
 impl Lease {
     /// Give the claim back. The pool stops when the last lease is released.
     pub async fn release(self) {

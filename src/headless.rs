@@ -209,8 +209,15 @@ pub async fn run_headless_until(
     if let Some(dir) = crate::mcp::view::ConfigWatch::default_dir() {
         crate::mcp::session::watch_config(dir);
     }
+    // First chance for the servers to come up: the tool list of a run is
+    // fixed when its first request is built.
+    crate::mcp::session::wait_until_settled(Duration::from_secs(10)).await;
+    // The engine runs on a blocking thread, which dropping its future does
+    // not stop. It watches this channel: a value, or the sender going away
+    // (this future dropped), ends the run.
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(());
     let result = tokio::select! {
-        result = run_headless_inner(config, provider, model, security, event_tx, process_owner) => result,
+        result = run_headless_inner(config, provider, model, security, event_tx, process_owner, stop_rx) => result,
         _ = cancel => Err(anyhow::anyhow!("Run cancelled")),
         signal = crate::mcp::session::termination_signal() => {
             crate::capabilities::web::close_browser_session();
@@ -219,6 +226,7 @@ pub async fn run_headless_until(
             std::process::exit(128 + signal);
         }
     };
+    drop(stop_tx);
     crate::capabilities::web::close_browser_session();
     crate::process::kill_owner(process_owner);
     let _ = tokio::time::timeout(Duration::from_secs(5), lease.release()).await;
@@ -232,8 +240,11 @@ async fn run_headless_inner(
     security: SecurityEngine,
     event_tx: Option<mpsc::UnboundedSender<HeadlessEvent>>,
     process_owner: crate::process::ProcessOwner,
+    mut stop: tokio::sync::watch::Receiver<()>,
 ) -> Result<String> {
     let start = Instant::now();
+    // The counters are process-wide; `serve` and the TUI run many.
+    let usage_before = crate::providers::session_token_usage();
     let is_autonomous = config.autonomous || config.yolo;
     // Unattended runs skip the risk prompts through the security engine, which
     // still refuses sudo and sensitive paths. Nothing here can answer a prompt,
@@ -271,7 +282,7 @@ async fn run_headless_inner(
             .build()
             .context("failed to build local runtime for headless harness")?;
 
-        let result = rt.block_on(async {
+        let work = async {
             let mut app_config = crate::config::Config::load_or_default().unwrap_or_default();
             if let Some(retries) = config_blocking.stream_stall_retries {
                 app_config.autonomy.headless_stream_stall_retries = retries;
@@ -289,8 +300,7 @@ async fn run_headless_inner(
                 stream_retry_base_delay: config_blocking.stream_retry_base_delay,
             };
 
-            let memory =
-                crate::memory::MemoryStore::new(&app_config.memory_db_path)?;
+            let memory = crate::memory::MemoryStore::new(&app_config.memory_db_path)?;
             let mut engine =
                 HarnessEngine::new_with_security(harness_config, app_config, memory, security)?;
 
@@ -366,7 +376,10 @@ async fn run_headless_inner(
                         HarnessEvent::Chunk(c) => turn_content.push_str(&c),
                         HarnessEvent::ReasoningChunk(_) => {}
                         HarnessEvent::ToolCall {
-                            id: _, name, arguments, ..
+                            id: _,
+                            name,
+                            arguments,
+                            ..
                         } => {
                             emit(
                                 &event_tx_blocking,
@@ -435,10 +448,23 @@ async fn run_headless_inner(
                     break;
                 }
 
+                // An answer with neither text nor tool calls is a failure of
+                // the provider, not a finished task.
+                let turn_result = turn_result.and_then(|r| {
+                    if r.had_tool_calls || !turn_content.trim().is_empty() {
+                        Ok(r)
+                    } else {
+                        Err(anyhow::anyhow!("the model returned an empty response"))
+                    }
+                });
                 let response = match turn_result {
                     Ok(r) => {
                         consecutive_errors = 0;
-                        if crate::providers::session_token_usage().output_tokens == 0 {
+                        if crate::providers::session_token_usage()
+                            .since(&usage_before)
+                            .output_tokens
+                            == 0
+                        {
                             output_tokens += r.total_tokens;
                         }
                         if r.total_cost_usd > 0.0 {
@@ -467,7 +493,12 @@ async fn run_headless_inner(
                         // A failed turn leaves nothing in the history, so the
                         // message that was being answered goes out again as it
                         // was. Replacing it with a note about the failure would
-                        // leave the model with no task at all.
+                        // leave the model with no task at all. When tools
+                        // already ran, their results are in the history:
+                        // starting over would run them a second time.
+                        if engine.state().tool_rounds_last_turn > 0 {
+                            user_message = "The connection to the model failed partway. Continue the task from the tool results above; do not repeat steps that are done.".to_string();
+                        }
                         tokio::time::sleep(Duration::from_secs(consecutive_errors as u64)).await;
                         continue;
                     }
@@ -502,7 +533,7 @@ async fn run_headless_inner(
                 ));
             }
 
-            let session = crate::providers::session_token_usage();
+            let session = crate::providers::session_token_usage().since(&usage_before);
             let input_tokens = session.input_tokens;
             let output_tokens = if session.output_tokens > 0 {
                 session.output_tokens
@@ -528,6 +559,13 @@ async fn run_headless_inner(
                 reasoning_tokens,
                 cache_read_tokens,
             ))
+        };
+        let result = rt.block_on(async {
+            tokio::select! {
+                biased;
+                _ = stop.changed() => Err(anyhow::anyhow!("Run cancelled")),
+                result = work => result,
+            }
         });
         rt.shutdown_background();
         result
@@ -588,7 +626,7 @@ async fn run_headless_inner(
                     timestamp: now(),
                 },
             );
-            let session = crate::providers::session_token_usage();
+            let session = crate::providers::session_token_usage().since(&usage_before);
             final_error = Some(e);
             (
                 message,
@@ -611,7 +649,7 @@ async fn run_headless_inner(
                     timestamp: now(),
                 },
             );
-            let session = crate::providers::session_token_usage();
+            let session = crate::providers::session_token_usage().since(&usage_before);
             final_error = Some(error);
             (
                 message,

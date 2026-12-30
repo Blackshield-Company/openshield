@@ -680,6 +680,11 @@ impl HarnessEngine {
                         );
                         finish_reason = Some(fr);
                         if terminal {
+                            // The token count comes after the finish reason.
+                            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                                while rx.recv().await.is_some() {}
+                            })
+                            .await;
                             break;
                         }
                     }
@@ -926,14 +931,23 @@ impl HarnessEngine {
                         reasoning_effort: self.reasoning_effort(),
                     };
 
-                    let follow = self
+                    let follow = match self
                         .collect_streaming_request(
                             follow_up_request,
                             &tx,
                             deadline,
                             self.config.headless_mode,
                         )
-                        .await?;
+                        .await
+                    {
+                        Ok(follow) => follow,
+                        Err(error) => {
+                            // The tools ran. Keep what they did, so that a
+                            // retry goes on from there.
+                            self.state.messages = current_messages;
+                            return Err(error);
+                        }
+                    };
                     let follow_content = follow.content;
                     let follow_reasoning = follow.reasoning;
                     let follow_tool_calls = follow.tool_calls;
@@ -1026,8 +1040,11 @@ impl HarnessEngine {
         let _ = tx.send(HarnessEvent::FollowUp(final_content.clone()));
 
         // Save to memory
-        if persist {
-            self.save_turn_to_memory(user_message, &messages, &tool_results)?;
+        if persist
+            && let Err(error) = self.save_turn_to_memory(user_message, &messages, &tool_results)
+        {
+            // The turn is done; failing it now would have it run again.
+            tracing::warn!("could not save the turn to memory: {error:#}");
         }
 
         // Update state
@@ -1612,7 +1629,9 @@ impl HarnessEngine {
         // Save tool calls
         for result in tool_results {
             let tool_call = MemoryToolCall {
-                id: result.tool_call_id.clone(),
+                // A row key. The provider's id is not unique: some start over
+                // in every conversation.
+                id: Uuid::new_v4().to_string(),
                 session_id: self.session_id.clone(),
                 tool_name: result.tool_name.clone(),
                 args: result.args.clone(),

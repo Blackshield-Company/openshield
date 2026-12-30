@@ -200,7 +200,7 @@ pub(super) fn messages(history: &[Message]) -> Vec<Value> {
                     for call in message.tool_calls.iter().flatten() {
                         blocks.push(json!({
                             "type": "tool_use",
-                            "id": call.id,
+                            "id": wire_id(&call.id),
                             "name": call.function.name,
                             "input": tool_input(&call.function.arguments),
                         }));
@@ -229,7 +229,7 @@ pub(super) fn messages(history: &[Message]) -> Vec<Value> {
                     let position = result
                         .tool_call_id
                         .as_ref()
-                        .and_then(|id| open.iter().position(|open_id| open_id == id));
+                        .and_then(|id| open.iter().position(|open_id| *open_id == wire_id(id)));
                     match position {
                         Some(position) => {
                             let id = open.remove(position);
@@ -277,7 +277,29 @@ pub(super) fn messages(history: &[Message]) -> Vec<Value> {
         }
         index += 1;
     }
+    // The API wants a user message first; recalled context or a trimmed
+    // history can start with a reply.
+    if out.first().is_some_and(|m| m["role"] == "assistant") {
+        out.insert(
+            0,
+            json!({"role": "user", "content": "(Earlier conversation, for context.)"}),
+        );
+    }
     out
+}
+
+/// Ids the API takes hold only letters, digits, `_` and `-`; other providers
+/// hand out ids such as `functions.fs:0`.
+fn wire_id(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 /// The finish reason the harness knows for a Messages API `stop_reason`.
@@ -351,6 +373,11 @@ pub(super) struct StreamState {
 }
 
 impl StreamState {
+    /// Whether the reply came to its end (a stop reason, or an error).
+    pub(super) fn is_finished(&self) -> bool {
+        self.finished
+    }
+
     fn slot(&mut self, index: usize) -> &mut Value {
         while self.blocks.len() <= index {
             self.blocks.push(Value::Null);

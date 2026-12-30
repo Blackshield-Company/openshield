@@ -945,7 +945,15 @@ pub fn get_openai_tool_definitions_for(
 ) -> Vec<crate::providers::ToolDefinition> {
     get_openai_tool_definitions()
         .into_iter()
-        .filter(|definition| enabled.is_empty() || enabled.contains(&definition.function.name))
+        // The list names OpenShield's own tools. An MCP server is switched on
+        // in its own section, and its tools by `tools_disabled`.
+        .filter(|definition| {
+            enabled.is_empty()
+                || enabled.contains(&definition.function.name)
+                || MCP_TOOLS
+                    .lock()
+                    .is_ok_and(|mcp| mcp.iter().any(|t| t.name() == definition.function.name))
+        })
         .collect()
 }
 

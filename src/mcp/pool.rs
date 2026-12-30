@@ -31,8 +31,10 @@ use tracing::{info, warn};
 pub struct PoolOptions {
     /// Handshake + first `tools/list` must finish within this.
     pub connect_timeout: Duration,
-    /// Any single request on a live connection.
+    /// A health check on a live connection.
     pub request_timeout: Duration,
+    /// One tool call. Tools may work for minutes (a build, a browser).
+    pub call_timeout: Duration,
     /// How often a healthy connection is checked (and its tools refreshed).
     pub health_interval: Duration,
     /// First reconnect delay; doubles per consecutive failure.
@@ -51,6 +53,7 @@ impl Default for PoolOptions {
         Self {
             connect_timeout: Duration::from_secs(20),
             request_timeout: Duration::from_secs(60),
+            call_timeout: Duration::from_secs(600),
             health_interval: Duration::from_secs(20),
             initial_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(60),
@@ -199,6 +202,21 @@ pub struct ExposedTool {
     pub exposed_name: String,
     /// Deny-list key (`mcp:<server>:<tool>`).
     pub key: String,
+}
+
+/// Providers take tool names of letters, digits, `_` and `-` (64 at most) and
+/// refuse the whole request otherwise; MCP also allows `.` and `/`.
+pub fn model_safe_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect()
 }
 
 impl Default for McpPool {
@@ -403,10 +421,11 @@ impl McpPool {
                 continue;
             }
             for tool in shared.tools() {
-                let exposed_name = if taken.contains(&tool.name) {
-                    format!("{server}__{}", tool.name)
+                let plain = model_safe_name(&tool.name);
+                let exposed_name = if taken.contains(&plain) {
+                    model_safe_name(&format!("{server}__{}", tool.name))
                 } else {
-                    tool.name.clone()
+                    plain
                 };
                 taken.insert(exposed_name.clone());
                 out.push(ExposedTool {
@@ -446,7 +465,7 @@ impl McpPool {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("MCP server '{server}' is not connected"))?;
         let outcome = tokio::time::timeout(
-            self.inner.opts.request_timeout,
+            self.inner.opts.call_timeout,
             conn.call_tool(tool, arguments),
         )
         .await;
@@ -462,7 +481,7 @@ impl McpPool {
                 shared.broken.notify_one();
                 anyhow::bail!(
                     "MCP server '{server}' did not answer within {}s",
-                    self.inner.opts.request_timeout.as_secs()
+                    self.inner.opts.call_timeout.as_secs()
                 )
             }
         }
@@ -782,6 +801,7 @@ mod tests {
         McpPool::new(PoolOptions {
             connect_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(10),
+            call_timeout: Duration::from_secs(10),
             health_interval: Duration::from_millis(100),
             initial_backoff: Duration::from_millis(50),
             max_backoff: Duration::from_millis(200),

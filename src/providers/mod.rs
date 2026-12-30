@@ -49,12 +49,30 @@ pub fn track_usage(cost: &CostInfo) {
 }
 
 /// Split token totals for the current process, used by headless NDJSON.
+#[derive(Debug, Clone, Copy)]
 pub struct SessionTokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
     pub cache_read_tokens: u64,
     pub cost_usd: f64,
+}
+
+impl SessionTokenUsage {
+    /// What was added after `earlier` was read.
+    pub fn since(&self, earlier: &Self) -> Self {
+        Self {
+            input_tokens: self.input_tokens.saturating_sub(earlier.input_tokens),
+            output_tokens: self.output_tokens.saturating_sub(earlier.output_tokens),
+            reasoning_tokens: self
+                .reasoning_tokens
+                .saturating_sub(earlier.reasoning_tokens),
+            cache_read_tokens: self
+                .cache_read_tokens
+                .saturating_sub(earlier.cache_read_tokens),
+            cost_usd: (self.cost_usd - earlier.cost_usd).max(0.0),
+        }
+    }
 }
 
 /// Input/output tokens and estimated cost accumulated by [`track_usage`].
@@ -512,6 +530,19 @@ impl PendingToolCalls {
                 .calls
                 .get(&current)
                 .is_some_and(|call| !call.id.is_empty() && call.id != id)
+        {
+            slot = None;
+        }
+        // Without an id, a name on a call whose arguments are already whole
+        // starts the next one.
+        if let Some(current) = slot
+            && id.is_empty()
+            && !name.is_empty()
+            && self.calls.get(&current).is_some_and(|call| {
+                !call.name.is_empty()
+                    && serde_json::from_str::<serde_json::Value>(&call.arguments)
+                        .is_ok_and(|v| v.is_object())
+            })
         {
             slot = None;
         }
@@ -1540,127 +1571,36 @@ impl Provider {
             ));
         }
 
-        let response = self.send_with_retry(&request, 3).await?;
-        let mut stream = response.bytes_stream();
-        let mut chunks = Vec::new();
+        // One reader for both forms: it splits bytes before decoding, reports
+        // errors sent inside a 2xx stream, and measures inactivity rather
+        // than the length of the reply.
+        let (mut rx, _) = self
+            .chat_stream_realtime_with_stall_timeout(request, Some(Duration::from_secs(120)))
+            .await?;
+        let mut chunks: Vec<String> = Vec::new();
         let mut first_token_time: Option<Instant> = None;
-        let mut buffer = String::new();
-        // FIXED: Use a fixed deadline so empty keepalive chunks don't reset the timer
-        let stream_deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        // Prevent unbounded chunk accumulation for very long responses
-        const MAX_CHUNKS: usize = 10_000;
-        let mut merged_buffer = String::new();
-
-        loop {
-            let remaining = stream_deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                chunks.push("[⏱ Stream timed out after 120s of inactivity]".to_string());
-                break;
-            }
-            let chunk_result = match tokio::time::timeout(remaining, stream.next()).await {
-                Ok(Some(result)) => result,
-                Ok(None) => break, // stream ended normally
-                Err(_) => {
-                    chunks.push("[⏱ Stream timed out after 120s of inactivity]".to_string());
+        while let Some(chunk) = rx.recv().await {
+            match chunk {
+                StreamChunk::Reasoning(r) => chunks.push(format!("<think>{r}</think>")),
+                StreamChunk::Content(c) => {
+                    first_token_time.get_or_insert_with(Instant::now);
+                    chunks.push(c);
+                }
+                StreamChunk::ToolCall { .. } => {}
+                StreamChunk::Stalled(stall) => {
+                    chunks.push(format!(
+                        "[⏱ Stream timed out after {}s of inactivity]",
+                        stall.timeout.as_secs()
+                    ));
                     break;
                 }
-            };
-
-            // CRITICAL FIX: Don't kill the entire stream on a single chunk decode error.
-            // Log it and continue — the next chunk may be fine. This prevents the harness
-            // from dying on transient network hiccups or malformed SSE boundaries.
-            let chunk = match chunk_result {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!("SSE chunk decode error (non-realtime): {}", e);
-                    continue;
+                StreamChunk::Finish(reason)
+                    if reason == FINISH_INTERRUPTED || reason == "error" =>
+                {
+                    let detail = chunks.pop().unwrap_or_default();
+                    anyhow::bail!("{}", detail.trim().trim_matches(['[', ']']));
                 }
-            };
-            let text = String::from_utf8_lossy(&chunk);
-            buffer.push_str(&text);
-
-            // Process complete lines from buffer
-            while let Some(pos) = buffer.find('\n') {
-                let line = buffer[..pos].trim().to_string();
-                buffer = buffer[pos + 1..].to_string();
-
-                if let Some(data) = line.strip_prefix("data:") {
-                    let data = data.trim_start();
-                    if data == "[DONE]" {
-                        continue;
-                    }
-                    if let Ok(event) = serde_json::from_str::<serde_json::Value>(data) {
-                        record_stream_usage(&request.model, &self.kind, &event);
-                        let delta_content = match self.kind {
-                            ProviderKind::OpenAiCompatible | ProviderKind::XaiOauth => {
-                                // Stream both content and reasoning_content (Kimi thinking)
-                                let content = event
-                                    .get("choices")
-                                    .and_then(|c| c.get(0))
-                                    .and_then(|c| c.get("delta"))
-                                    .and_then(|d| d.get("content"))
-                                    .and_then(|c| c.as_str());
-                                let reasoning = event
-                                    .get("choices")
-                                    .and_then(|c| c.get(0))
-                                    .and_then(|c| c.get("delta"))
-                                    .and_then(|d| d.get("reasoning_content"))
-                                    .and_then(|c| c.as_str());
-                                // If we have reasoning content, emit it as a special marker
-                                if let Some(r) = reasoning
-                                    && !r.is_empty()
-                                {
-                                    // Emit reasoning content wrapped in think tags so the TUI can display it
-                                    chunks.push(format!("<think>{}</think>", r));
-                                }
-                                content
-                            }
-                            ProviderKind::Anthropic => event
-                                .get("delta")
-                                .and_then(|d| d.get("text"))
-                                .and_then(|t| t.as_str())
-                                .or_else(|| {
-                                    event
-                                        .get("content_block")
-                                        .and_then(|c| c.get("text"))
-                                        .and_then(|t| t.as_str())
-                                }),
-                            ProviderKind::Gemini => event
-                                .get("candidates")
-                                .and_then(|c| c.get(0))
-                                .and_then(|c| c.get("content"))
-                                .and_then(|c| c.get("parts"))
-                                .and_then(|p| p.get(0))
-                                .and_then(|p| p.get("text"))
-                                .and_then(|t| t.as_str()),
-                            ProviderKind::OpenAiCodex => {
-                                // Responses API SSE: text arrives in
-                                // response.output_text.delta events.
-                                if event.get("type").and_then(|t| t.as_str())
-                                    == Some("response.output_text.delta")
-                                {
-                                    event.get("delta").and_then(|d| d.as_str())
-                                } else {
-                                    None
-                                }
-                            }
-                        };
-
-                        if let Some(delta) = delta_content {
-                            if first_token_time.is_none() {
-                                first_token_time = Some(Instant::now());
-                            }
-                            // Merge chunks if we're approaching the limit to save RAM
-                            if chunks.len() >= MAX_CHUNKS {
-                                merged_buffer.push_str(&chunks.join(""));
-                                chunks.clear();
-                                chunks.push(merged_buffer.clone());
-                                merged_buffer.clear();
-                            }
-                            chunks.push(delta.to_string());
-                        }
-                    }
-                }
+                StreamChunk::Finish(_) => {}
             }
         }
 
@@ -2027,6 +1967,7 @@ impl Provider {
                     {
                         let data = data.trim_start();
                         if data == "[DONE]" {
+                            stream_done = true;
                             continue;
                         }
                         let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
@@ -2285,6 +2226,13 @@ impl Provider {
             }
             // Stream ended normally — send Finish so the TUI knows we're done
             // Flush any remaining tool calls that weren't sent due to missing finish_reason
+            if kind == ProviderKind::Anthropic
+                && interrupted.is_none()
+                && !anthropic_stream.is_finished()
+            {
+                // Every whole reply names its stop reason.
+                interrupted = Some("the reply ended before it was complete".to_string());
+            }
             if let Some(cause) = interrupted {
                 // Calls still being assembled are incomplete: never run them.
                 let _ = tx.send(StreamChunk::Content(format!(

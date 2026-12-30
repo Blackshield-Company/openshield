@@ -363,7 +363,10 @@ fn redact_config_secrets(contents: &str) -> String {
 async fn main() -> anyhow::Result<()> {
     // Logs go to stderr: stdout belongs to the command's own output (JSON
     // events in headless mode, the JSON-RPC stream of `mcp-server`).
+    // `RUST_LOG` picks what is shown; without it, errors only. The builder
+    // alone would show INFO, over the TUI's screen too.
     tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(std::io::stderr)
         .init();
     paths::migrate_legacy();
@@ -739,6 +742,7 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 let mcp_lease = crate::mcp::session::acquire(&config).await;
                 crate::mcp::session::exit_on_termination_signal();
+                crate::mcp::session::wait_until_settled(std::time::Duration::from_secs(10)).await;
                 let agent_config = agent::AgentConfig::from_app_config(&config, model.as_deref());
                 let agent = match agent::Agent::new(agent_config, &config) {
                     Ok(a) => a,
@@ -838,6 +842,7 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 let mcp_lease = crate::mcp::session::acquire(&config).await;
                 crate::mcp::session::exit_on_termination_signal();
+                crate::mcp::session::wait_until_settled(std::time::Duration::from_secs(10)).await;
                 let model_name = model.as_deref().unwrap_or(&config.default_model);
                 let (provider_name, provider_config) =
                     match config.require_provider_for_model(model_name) {
