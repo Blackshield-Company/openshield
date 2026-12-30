@@ -25,7 +25,7 @@
 //!   /pr         — Create a pull request
 //!   /review     — Request code review
 //!   /lint       — Run linter on changed files
-//!   /yolo       — Toggle yolo mode (auto-approve all)
+//!   /yolo       — Toggle yolo mode (ask only for sudo and sensitive paths)
 
 use std::collections::HashMap;
 
@@ -659,7 +659,7 @@ impl SlashRegistry {
             SlashCommand {
                 name: "yolo",
                 aliases: &["auto", "approve-all"],
-                description: "Toggle yolo mode (auto-approve all tools)",
+                description: "Toggle yolo mode (run tools without asking, except sudo and sensitive paths)",
                 usage: "/yolo",
                 category: SlashCategory::Agent,
                 requires_args: false,

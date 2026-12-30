@@ -53,6 +53,21 @@ pub(crate) use tool_parsing::{
 
 #[allow(dead_code)]
 const MAX_CONTEXT_MESSAGES: usize = 5;
+/// The keys that do something, for `help` and Ctrl+K.
+const KEYS: &str = "\
+• Ctrl+C            — Stop the running answer; twice: quit
+• Ctrl+D / Esc      — Quit
+• Ctrl+P            — Command palette
+• Ctrl+K            — This list
+• Ctrl+A            — Toggle autonomous mode
+• Ctrl+Y            — Copy last assistant response
+• Ctrl+V            — Attach an image from the clipboard
+• Ctrl+T            — Cycle theme
+• Ctrl+W            — Toggle swarm mode
+• ↑ / ↓             — Input history
+• Shift+Enter       — New line in input
+• PgUp / PgDn       — Scroll";
+
 const TICK_RATE: Duration = Duration::from_millis(16); // ~60fps for responsive input
 
 /// Centralized tool result formatting for consistent model context.
@@ -2548,71 +2563,7 @@ async fn handle_input(app: &mut App, key: KeyEvent) -> Result<bool> {
             return Ok(true);
         }
         KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            // Show current keybindings — clone to avoid borrow issues
-            let kb = app.config.keybindings.clone();
-            app.add_system_message("⌨️  Keybindings (custom overrides shown if set):".to_string());
-            app.add_system_message(format!(
-                "  Ctrl+B  — (unused) {}",
-                kb.toggle_sidebar
-                    .as_ref()
-                    .map(|s| format!("[custom: {}]", s))
-                    .unwrap_or_default()
-            ));
-            app.add_system_message(format!(
-                "  Ctrl+S  — Cycle sidebar tab {}",
-                kb.cycle_sidebar_tab
-                    .as_ref()
-                    .map(|s| format!("[custom: {}]", s))
-                    .unwrap_or_default()
-            ));
-            app.add_system_message(format!(
-                "  Ctrl+M  — Toggle multi-model {}",
-                kb.toggle_multi_model
-                    .as_ref()
-                    .map(|s| format!("[custom: {}]", s))
-                    .unwrap_or_default()
-            ));
-            app.add_system_message(format!(
-                "  Ctrl+W  — Toggle swarm {}",
-                kb.toggle_swarm
-                    .as_ref()
-                    .map(|s| format!("[custom: {}]", s))
-                    .unwrap_or_default()
-            ));
-            app.add_system_message(format!(
-                "  Ctrl+L  — Clear chat {}",
-                kb.clear_chat
-                    .as_ref()
-                    .map(|s| format!("[custom: {}]", s))
-                    .unwrap_or_default()
-            ));
-            app.add_system_message(format!(
-                "  Ctrl+Y  — Copy last response {}",
-                kb.copy_last
-                    .as_ref()
-                    .map(|s| format!("[custom: {}]", s))
-                    .unwrap_or_default()
-            ));
-            app.add_system_message(format!(
-                "  Ctrl+Shift+Y — Copy any message (select mode) {}",
-                kb.copy_last
-                    .as_ref()
-                    .map(|s| format!("[custom: {}]", s))
-                    .unwrap_or_default()
-            ));
-            app.add_system_message(format!(
-                "  Ctrl+C×2 — Quit {}",
-                kb.quit
-                    .as_ref()
-                    .map(|s| format!("[custom: {}]", s))
-                    .unwrap_or_default()
-            ));
-            app.add_system_message("".to_string());
-            app.add_system_message(
-                "Add to ~/.config/openshield/config.toml under [keybindings] to customize."
-                    .to_string(),
-            );
-            app.add_system_message("Example: toggle_sidebar = \"ctrl+f\"".to_string());
+            app.add_system_message(format!("⌨️  Keys:\n{KEYS}"));
         }
         KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             // Sidebar removed — unified feed layout. Ctrl+B is now a no-op.
@@ -2641,9 +2592,9 @@ async fn handle_input(app: &mut App, key: KeyEvent) -> Result<bool> {
             app.autonomous_mode = !app.autonomous_mode;
             app.security_engine.set_autonomous_mode(app.autonomous_mode);
             let status = if app.autonomous_mode {
-                "🚀 AUTONOMOUS MODE ON — High-risk tools auto-approved (curl, ssh, redirects). sudo/sensitive paths still blocked."
+                "🚀 Autonomous mode ON — risky tools run without asking (curl, ssh, redirects). sudo, sensitive paths and critical commands still ask."
             } else {
-                "🔒 Autonomous mode off — Standard security (Medium risk threshold)."
+                "🔒 Autonomous mode OFF — your security rules apply, and yolo mode is off."
             };
             app.add_system_message(status.to_string());
         }
@@ -2979,10 +2930,9 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
                 if args.is_empty() {
                     app.add_system_message(format!(
                         "🧱 Sandbox: {}. /sandbox off: tools work anywhere. ask: outside this \
-                         directory needs approval (asked in the desktop app and channels, refused \
-                         in this terminal). strict: outside is always refused, and so are commands \
-                         whose files cannot be told in advance. Programs that a command starts \
-                         are not confined.",
+                         directory needs your approval each time. strict: outside is always \
+                         refused, and so are commands whose files cannot be told in advance. \
+                         Programs that a command starts are not confined.",
                         config.sandbox_summary()
                     ));
                 } else if !config.choose_sandbox(args) {
@@ -3185,7 +3135,7 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
     }
 
     if input == "help" {
-        app.add_system_message(
+        app.add_system_message(format!(
             "OpenShield Commands\n\
             \n\
             Chat commands:\n\
@@ -3234,19 +3184,7 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
             • /imports          — List exported sessions\n\
             \n\
             Keybindings:\n\
-            • Ctrl+C            — Copy / Quit (double-tap)\n\
-            • Ctrl+Y            — Copy last assistant response\n\
-            • Ctrl+Shift+Y      — Copy any message (select mode)\n\
-            • Ctrl+L            — Clear chat\n\
-            • Ctrl+B            — (unused, no sidebar)\n\
-            • Ctrl+P            — Model selector\n\
-            • Ctrl+A            — Toggle autonomous mode\n\
-            • Ctrl+T            — Cycle theme\n\
-            • Ctrl+W            — Toggle swarm mode\n\
-            • Ctrl+S            — Cycle sidebar tab\n\
-            • ↑ / ↓             — Scroll / Input history\n\
-            • Shift+Enter       — New line in input\n\
-            • PgUp / PgDn       — Fast scroll\n\
+            {KEYS}\n\
             \n\
             Tool commands:\n\
             • /undo             — Undo last file edit\n\
@@ -3258,8 +3196,7 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
             • /pr [title]       — Branch, commit, push, suggest PR\n\
             • /review           — Review staged diff\n\
             • /test [path]      — Run tests for current project"
-                .to_string(),
-        );
+        ));
         return Ok(());
     }
 
@@ -6002,9 +5939,6 @@ async fn handle_slash_result(
                 }
                 "compact_context" => {
                     app.compact_context();
-                    app.add_system_message(
-                        "🗜️ Context compacted — conversation summarized.".to_string(),
-                    );
                 }
                 "vim_mode" => {
                     app.vim_mode = !app.vim_mode;
@@ -6099,7 +6033,7 @@ async fn handle_slash_result(
                     app.add_system_message(format!(
                         "⚡ YOLO mode: {}",
                         if value {
-                            "ON — tools run without asking (sudo and sensitive paths still blocked)"
+                            "ON — tools run without asking (sudo and sensitive paths still ask)"
                         } else {
                             "OFF"
                         }

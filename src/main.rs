@@ -213,10 +213,10 @@ enum Commands {
         /// Task to execute
         #[arg(default_value = "")]
         task: String,
-        /// Auto-approve all tool calls
+        /// Run tool calls without approval, except sudo and sensitive paths (those are refused)
         #[arg(short, long, default_value_t = false)]
         yolo: bool,
-        /// Full autonomy mode — bypass all approvals, auto-commit, auto-test
+        /// Like --yolo, and test and commit the result
         #[arg(long, default_value_t = false)]
         autonomous: bool,
         /// Output NDJSON for structured consumption
