@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [2.0.0] - 2026-12-30
+## [2.0.0] - 2027-01-02
 
 OpenShield 2.0.0 collects ten weeks of work since 1.2.2. It is a major version because the Rust API, the HTTP API and some commands changed. Settings, sessions and history from 1.2.2 are used as they are.
 
