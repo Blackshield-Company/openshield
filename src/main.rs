@@ -4,7 +4,6 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use std::path::PathBuf;
 #[cfg(feature = "web-api")]
 use std::sync::Arc;
 
@@ -49,6 +48,8 @@ mod security;
 mod self_correction;
 mod self_improve;
 mod session;
+#[cfg_attr(not(feature = "web-api"), allow(dead_code))]
+mod shutdown;
 mod skills;
 mod slash_commands;
 mod swarm;
@@ -211,10 +212,10 @@ enum Commands {
         /// Task to execute
         #[arg(default_value = "")]
         task: String,
-        /// Auto-approve all tool calls
+        /// Run tool calls without approval, except sudo and sensitive paths (those are refused)
         #[arg(short, long, default_value_t = false)]
         yolo: bool,
-        /// Full autonomy mode — bypass all approvals, auto-commit, auto-test
+        /// Like --yolo, and test and commit the result
         #[arg(long, default_value_t = false)]
         autonomous: bool,
         /// Output NDJSON for structured consumption
@@ -276,7 +277,7 @@ enum Commands {
         #[arg(short, long, default_value_t = 1000)]
         debounce: u64,
     },
-    /// Use a config profile
+    /// Config profiles (not available yet)
     Profile {
         #[arg(default_value = "")]
         name: String,
@@ -363,7 +364,10 @@ fn redact_config_secrets(contents: &str) -> String {
 async fn main() -> anyhow::Result<()> {
     // Logs go to stderr: stdout belongs to the command's own output (JSON
     // events in headless mode, the JSON-RPC stream of `mcp-server`).
+    // `RUST_LOG` picks what is shown; without it, errors only. The builder
+    // alone would show INFO, over the TUI's screen too.
     tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(std::io::stderr)
         .init();
     paths::migrate_legacy();
@@ -373,10 +377,10 @@ async fn main() -> anyhow::Result<()> {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         debug_log(&format!("PANIC: {}", info));
-        // Leave raw mode and the alternate screen first, so the message is
-        // readable and the shell usable afterwards.
         #[cfg(not(target_os = "android"))]
-        crate::tui::restore_terminal();
+        if !crate::tui::leave_after_panic() {
+            return;
+        }
         default_hook(info);
     }));
 
@@ -739,6 +743,7 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 let mcp_lease = crate::mcp::session::acquire(&config).await;
                 crate::mcp::session::exit_on_termination_signal();
+                crate::mcp::session::wait_until_settled(std::time::Duration::from_secs(10)).await;
                 let agent_config = agent::AgentConfig::from_app_config(&config, model.as_deref());
                 let agent = match agent::Agent::new(agent_config, &config) {
                     Ok(a) => a,
@@ -838,6 +843,7 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 let mcp_lease = crate::mcp::session::acquire(&config).await;
                 crate::mcp::session::exit_on_termination_signal();
+                crate::mcp::session::wait_until_settled(std::time::Duration::from_secs(10)).await;
                 let model_name = model.as_deref().unwrap_or(&config.default_model);
                 let (provider_name, provider_config) =
                     match config.require_provider_for_model(model_name) {
@@ -971,6 +977,8 @@ async fn main() -> anyhow::Result<()> {
                                 }
 
                                 println!("🔧 Executing: {} {}", tool_name, args);
+                                // The form the check above judged.
+                                let args = tools::normalize_tool_args(&tool_name, &args);
                                 match tools::find_tool(&tool_name) {
                                     Some(tool) => match tool.execute(&args) {
                                         Ok(result) => {
@@ -1389,6 +1397,7 @@ async fn main() -> anyhow::Result<()> {
                 cfg.default_model = m.clone();
             }
             let headless_config = crate::headless::HeadlessConfig {
+                config_dir: None,
                 task,
                 yolo,
                 autonomous,
@@ -1584,35 +1593,12 @@ async fn main() -> anyhow::Result<()> {
                 std::process::exit(1);
             }
         }
-        Some(Commands::Profile { name }) => {
-            if name.is_empty() {
-                println!("🛡 Config Profiles");
-                println!("Usage: openshield profile <name>");
-                println!();
-                println!("Profiles are stored in ~/.config/openshield/profiles/");
-                println!(
-                    "Each profile is a separate config.json with its own model, provider, and settings."
-                );
-            } else {
-                let profile_dir = crate::paths::config_dir()
-                    .map(|d| d.join("profiles"))
-                    .unwrap_or_else(|| PathBuf::from(".openshield/profiles"));
-                let profile_path = profile_dir.join(format!("{}.json", name));
-                if profile_path.exists() {
-                    println!("✅ Profile '{}' found at {}", name, profile_path.display());
-                    println!(
-                        "   To use: set OPENSHIELD_PROFILE={} or use --profile flag (coming soon)",
-                        name
-                    );
-                } else {
-                    println!("📭 Profile '{}' not found.", name);
-                    println!("   Create one by copying your config:");
-                    println!(
-                        "   cp ~/.config/openshield/config.json {}",
-                        profile_path.display()
-                    );
-                }
-            }
+        Some(Commands::Profile { .. }) => {
+            println!("🛡 Config profiles are not available yet; nothing was changed.");
+            println!();
+            println!("For a second set of settings on Linux or macOS, give OpenShield another");
+            println!("config folder:  XDG_CONFIG_HOME=/path/to/folder openshield");
+            println!("For stricter or looser security rules, use /profile in the TUI.");
         }
         Some(Commands::Export { name }) => {
             println!("🛡 Export session to markdown");
@@ -1759,15 +1745,20 @@ async fn main() -> anyhow::Result<()> {
                 started: std::time::Instant::now(),
                 mcp: crate::mcp::session::shared(),
             };
+            crate::shutdown::handle_signals();
             let channels = crate::gateway::supervisor::spawn(state.clone());
             let serve_result = crate::api::serve(state, &bind_addr).await;
-            if let Some(tx) = channels {
-                let _ = tx.send(true);
+            if let Some(channels) = channels {
+                channels.stop().await;
             }
+            crate::shutdown::finish().await;
             if let Err(e) = serve_result {
                 eprintln!("❌ API server error: {}", e);
                 std::process::exit(1);
             }
+            // Returning would drop the runtime, which waits for every
+            // blocking thread, however long its tool or request takes.
+            std::process::exit(0);
         }
         #[cfg(feature = "web-api")]
         Some(Commands::Demo { port, bind }) => {

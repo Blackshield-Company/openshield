@@ -508,12 +508,14 @@ impl CodingAgent {
             }
         }
 
+        // The form the check above judged.
+        let args = crate::tools::normalize_tool_args(&step.tool_name, &step.args);
         let result = if let Some(async_tool) = crate::tools::find_async_tool(&step.tool_name) {
-            async_tool.execute_async(&step.args).await?
+            async_tool.execute_async(&args).await?
         } else {
             let tool = find_tool(&step.tool_name)
                 .ok_or_else(|| anyhow::anyhow!("Unknown tool: {}", step.tool_name))?;
-            tool.execute(&step.args)?
+            tool.execute(&args)?
         };
         let sanitized = self
             .security_engine

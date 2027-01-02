@@ -116,12 +116,7 @@ pub async fn probe(config: &Config, timeout: Duration) -> ProbeReport {
         ));
         let mut probed = Vec::new();
         for tool in tools {
-            let exposed_name = if taken.contains(&tool.name) {
-                format!("{}__{}", server.name, tool.name)
-            } else {
-                tool.name.clone()
-            };
-            taken.insert(exposed_name.clone());
+            let exposed_name = super::pool::exposed_name(&server.name, &tool.name, &mut taken);
             let key = crate::tools::mcp_tool_key(&server.name, &tool.name);
             probed.push(ProbedTool {
                 enabled: !disabled.contains(&key) && !disabled.contains(&tool.name),

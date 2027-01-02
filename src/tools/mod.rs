@@ -170,9 +170,13 @@ pub fn filter_disabled(tools: Vec<Arc<dyn Tool>>, disabled: &[String]) -> Vec<Ar
         .into_iter()
         .filter(|t| {
             let key = t.policy_key();
-            !disabled
-                .iter()
-                .any(|d| d == t.name() || key.as_deref() == Some(d.as_str()))
+            !disabled.iter().any(|d| {
+                d == t.name()
+                    || key.as_deref() == Some(d.as_str())
+                    // An MCP tool such as `files.read` is offered as
+                    // `files_read`; its own name still turns it off.
+                    || crate::mcp::pool::model_safe_name(d) == t.name()
+            })
         })
         .collect()
 }
@@ -945,7 +949,15 @@ pub fn get_openai_tool_definitions_for(
 ) -> Vec<crate::providers::ToolDefinition> {
     get_openai_tool_definitions()
         .into_iter()
-        .filter(|definition| enabled.is_empty() || enabled.contains(&definition.function.name))
+        // The list names OpenShield's own tools. An MCP server is switched on
+        // in its own section, and its tools by `tools_disabled`.
+        .filter(|definition| {
+            enabled.is_empty()
+                || enabled.contains(&definition.function.name)
+                || MCP_TOOLS
+                    .lock()
+                    .is_ok_and(|mcp| mcp.iter().any(|t| t.name() == definition.function.name))
+        })
         .collect()
 }
 
@@ -1004,6 +1016,9 @@ pub fn find_tool(name: &str) -> Option<Arc<dyn Tool>> {
 /// When the model uses native function calling, arguments come as JSON objects like
 /// `{"query": "fn main", "path": "src"}`. This converts them to the space-separated
 /// format each tool's `execute()` method expects.
+///
+/// Running it on its own result changes nothing: the security checks and the
+/// tool may each call it, and both have to end up with the same text.
 pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
     let trimmed = args.trim();
     if !trimmed.starts_with('{') {
@@ -1030,6 +1045,11 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
         })
     };
 
+    // Models that fill in every field send "" for an option they do not want.
+    let get_opt = |key: &str| get_str(key).filter(|value| !value.trim().is_empty());
+
+    let has_space = |path: &str| path.contains(char::is_whitespace);
+
     let result = match tool_name {
         "terminal" => get_str("command"),
         "fs" => {
@@ -1037,7 +1057,7 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
                 // The text form is split on spaces again by the tool: a path
                 // with a space would be cut, and the rest written into the
                 // wrong file. Such a call stays JSON and runs from its fields.
-                if path.contains(char::is_whitespace)
+                if has_space(&path)
                     && matches!(
                         operation.as_str(),
                         "read" | "cat" | "write" | "list" | "stat"
@@ -1045,15 +1065,20 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
                 {
                     return args.to_string();
                 }
-                let offset = get_str("offset");
-                let limit = get_str("limit");
+                // Paging belongs to reads. Anywhere else it would be glued to
+                // the path or, for a write, to the end of the file.
+                let paged = matches!(operation.as_str(), "read" | "cat");
+                let offset = get_opt("offset").filter(|_| paged);
+                let limit = get_opt("limit").filter(|_| paged);
+                // `fs find <path> <name>` gets its name in this field too.
+                let operation_takes_content = matches!(operation.as_str(), "write" | "find");
                 let operation = if operation == "read" && (offset.is_some() || limit.is_some()) {
                     "cat".to_string()
                 } else {
                     operation
                 };
                 let mut result = format!("{} {}", operation, path);
-                if let Some(content) = get_str("content") {
+                if let Some(content) = get_str("content").filter(|_| operation_takes_content) {
                     result.push(' ');
                     result.push_str(&content);
                 }
@@ -1075,13 +1100,17 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
         }
         "search" => {
             if let Some(query) = get_str("query") {
+                let path = get_opt("path");
+                if path.as_deref().is_some_and(has_space) {
+                    return args.to_string();
+                }
                 let mut result = String::new();
-                if let Some(path) = get_str("path") {
+                if let Some(path) = path {
                     result.push_str("--path ");
                     result.push_str(&path);
                     result.push(' ');
                 }
-                if let Some(ext) = get_str("ext") {
+                if let Some(ext) = get_opt("ext") {
                     result.push_str("--ext ");
                     result.push_str(&ext);
                     result.push(' ');
@@ -1098,6 +1127,9 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
         }
         "grep" => {
             if let (Some(pattern), Some(path)) = (get_str("pattern"), get_str("path")) {
+                if has_space(&path) {
+                    return args.to_string();
+                }
                 Some(format!("{} {}", pattern, path))
             } else {
                 None
@@ -1107,7 +1139,10 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
             if let Some(command) = get_str("command") {
                 let mut result = String::new();
                 // Repo targeting: {"command":"status","repo":"/path/to/repo"}
-                if let Some(repo) = get_str("repo").or_else(|| get_str("path")) {
+                if let Some(repo) = get_opt("repo").or_else(|| get_opt("path")) {
+                    if has_space(&repo) {
+                        return args.to_string();
+                    }
                     result.push_str(&format!("--repo {} ", repo));
                 }
                 result.push_str(&command);
@@ -1123,7 +1158,7 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
         "test" => {
             if let Some(path) = get_str("path") {
                 let mut result = format!("run {}", path);
-                if let Some(framework) = get_str("framework") {
+                if let Some(framework) = get_opt("framework") {
                     result.push(' ');
                     result.push_str(&framework);
                 }
@@ -1144,7 +1179,9 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
                 || file.starts_with('~')
                 || get_str("old_string")
                     .or_else(|| get_str("old_lines"))
-                    .is_some_and(|old| old.contains(" ||| "));
+                    // With the space that follows it in the text form, so
+                    // that text ending in ` |||` counts as well.
+                    .is_some_and(|old| format!("{old} ").contains(" ||| "));
             if ambiguous {
                 return None;
             }
@@ -1177,10 +1214,10 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
             // Positional interface (tools/refactor.rs):
             //   refactor <operation> <file> <line> <col> [new_name]
             if let (Some(operation), Some(file)) = (get_str("operation"), get_str("file")) {
-                let line = get_str("line").unwrap_or_else(|| "0".to_string());
-                let col = get_str("column").unwrap_or_else(|| "0".to_string());
+                let line = get_opt("line").unwrap_or_else(|| "0".to_string());
+                let col = get_opt("column").unwrap_or_else(|| "0".to_string());
                 let mut result = format!("{} {} {} {}", operation, file, line, col);
-                if let Some(name) = get_str("new_name") {
+                if let Some(name) = get_opt("new_name") {
                     result.push(' ');
                     result.push_str(&name);
                 }
@@ -1200,10 +1237,10 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
             };
             let file = get_str("file")?;
             let mut result = format!("{} {}", command, file);
-            if let Some(line) = get_str("line") {
+            if let Some(line) = get_opt("line") {
                 result.push(' ');
                 result.push_str(&line);
-                if let Some(col) = get_str("column").or_else(|| get_str("col")) {
+                if let Some(col) = get_opt("column").or_else(|| get_opt("col")) {
                     result.push(' ');
                     result.push_str(&col);
                 }
@@ -1248,7 +1285,7 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
             }
             let query = get_str("query")?;
             let mut result = query;
-            if let Some(limit) = get_str("limit") {
+            if let Some(limit) = get_opt("limit") {
                 result.push_str(&format!(" --limit {}", limit));
             }
             Some(result)
@@ -1259,7 +1296,7 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
             }
             let query = get_str("query")?;
             let mut result = query;
-            if let Some(skill) = get_str("inject").or_else(|| get_str("skill")) {
+            if let Some(skill) = get_opt("inject").or_else(|| get_opt("skill")) {
                 result.push_str(&format!(" --inject {}", skill));
             }
             Some(result)
@@ -1298,11 +1335,11 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
                 "create" => {
                     // Matches CronjobTool defaults: schedule is optional,
                     // prompt is required.
-                    let schedule = get_str("schedule").unwrap_or_else(|| "0 9 * * *".to_string());
+                    let schedule = get_opt("schedule").unwrap_or_else(|| "0 9 * * *".to_string());
                     let prompt = get_str("prompt")?;
                     let mut result =
                         format!("--create --schedule {} --prompt {}", schedule, prompt);
-                    if let Some(name) = get_str("name").or_else(|| get_str("job_id")) {
+                    if let Some(name) = get_opt("name").or_else(|| get_opt("job_id")) {
                         result.push_str(&format!(" --name {}", name));
                     }
                     Some(result)
@@ -1384,10 +1421,10 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
         "x_search" => (|| {
             let query = get_str("query")?;
             let mut result = query;
-            if let Some(from) = get_str("from_date").or_else(|| get_str("from-date")) {
+            if let Some(from) = get_opt("from_date").or_else(|| get_opt("from-date")) {
                 result.push_str(&format!(" --from-date {}", from));
             }
-            if let Some(to) = get_str("to_date").or_else(|| get_str("to-date")) {
+            if let Some(to) = get_opt("to_date").or_else(|| get_opt("to-date")) {
                 result.push_str(&format!(" --to-date {}", to));
             }
             Some(result)
@@ -1398,7 +1435,7 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
                 let mut result = image_path;
                 // The tool takes the question after `--question`; joined with
                 // a space it became part of the file name.
-                if let Some(prompt) = get_str("prompt") {
+                if let Some(prompt) = get_opt("prompt") {
                     result.push_str(&format!(" --question {}", prompt));
                 }
                 Some(result)
@@ -1409,8 +1446,8 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
         "image_gen" => {
             if let Some(prompt) = get_str("prompt") {
                 let mut result = prompt;
-                if let Some(ratio) = get_str("aspect_ratio") {
-                    result.push_str(&format!(" --ratio {}", ratio));
+                if let Some(ratio) = get_opt("aspect_ratio") {
+                    result.push_str(&format!(" --aspect-ratio {}", ratio));
                 }
                 Some(result)
             } else {
@@ -1420,7 +1457,7 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
         "video" => {
             if let Some(video_path) = get_str("video_path") {
                 let mut result = video_path;
-                if let Some(prompt) = get_str("prompt") {
+                if let Some(prompt) = get_opt("prompt") {
                     result.push_str(&format!(" {}", prompt));
                 }
                 Some(result)
@@ -1431,7 +1468,7 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
         "video_gen" => {
             if let Some(prompt) = get_str("prompt") {
                 let mut result = prompt;
-                if let Some(duration) = get_str("duration") {
+                if let Some(duration) = get_opt("duration") {
                     result.push_str(&format!(" --duration {}", duration));
                 }
                 Some(result)
@@ -1442,7 +1479,7 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
         "tts" => {
             if let Some(text) = get_str("text") {
                 let mut result = text;
-                if let Some(path) = get_str("output_path") {
+                if let Some(path) = get_opt("output_path") {
                     result.push_str(&format!(" --output {}", path));
                 }
                 Some(result)
@@ -1496,7 +1533,7 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
         "yuanbao" => {
             if let Some(action) = get_str("action") {
                 let mut result = action;
-                if let Some(group) = get_str("group") {
+                if let Some(group) = get_opt("group") {
                     result.push_str(&format!(" --group {}", group));
                 }
                 if let Some(message) = get_str("message") {
@@ -1537,10 +1574,10 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
             // arg string as source (a "python <code>" prefix lands IN the file).
             let code = get_str("code")?;
             let mut result = code;
-            if let Some(timeout) = get_str("timeout") {
+            if let Some(timeout) = get_opt("timeout") {
                 result.push_str(&format!(" --timeout {}", timeout));
             }
-            if let Some(venv) = get_str("venv") {
+            if let Some(venv) = get_opt("venv") {
                 result.push_str(&format!(" --venv {}", venv));
             }
             Some(result)
@@ -1564,7 +1601,12 @@ pub fn normalize_tool_args(tool_name: &str, args: &str) -> String {
         _ => get_str("args"),
     };
 
-    result.unwrap_or_else(|| args.to_string())
+    match result {
+        // A value that is itself a JSON call: decode it here, to the end. The
+        // next caller would, into something nobody has checked.
+        Some(text) if text != args => normalize_tool_args(tool_name, &text),
+        _ => args.to_string(),
+    }
 }
 
 /// Find a tool by name and execute it with the given arguments,
@@ -1663,6 +1705,58 @@ mod normalize_tests {
     fn fs_json_cat_limit_defaults_offset_to_zero() {
         let args = r#"{"operation":"cat","path":"/tmp/demo.txt","limit":25}"#;
         assert_eq!(normalize_tool_args("fs", args), "cat /tmp/demo.txt 0 25");
+    }
+
+    #[test]
+    fn paging_fields_stay_out_of_a_written_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f.txt");
+        let call = |operation: &str, path: &std::path::Path| {
+            let args = serde_json::json!({
+                "operation": operation, "path": path, "content": "hello\n", "offset": 0, "limit": 250
+            });
+            execute_tool("fs", &args.to_string()).unwrap().unwrap()
+        };
+        call("write", &file);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "hello\n");
+        assert!(call("list", dir.path()).contains("f.txt"));
+        assert!(call("stat", &file).contains("6 bytes"));
+        assert!(call("glob", &dir.path().join("*.txt")).contains("Found 1"));
+        assert!(call("read", &file).contains("| hello"));
+    }
+
+    #[test]
+    fn empty_optional_fields_count_as_missing() {
+        for (tool, args, text) in [
+            (
+                "search",
+                r#"{"query":"x","path":"","ext":"","ignore_case":false}"#,
+                "-- x",
+            ),
+            ("git", r#"{"command":"status","repo":""}"#, "status"),
+            ("test", r#"{"path":".","framework":""}"#, "run ."),
+            (
+                "lsp",
+                r#"{"command":"symbols","file":"a.rs","line":""}"#,
+                "symbols a.rs",
+            ),
+        ] {
+            assert_eq!(normalize_tool_args(tool, args), text);
+        }
+    }
+
+    /// The checks and the tool may each turn the call into text; a call packed
+    /// inside another one must not come out one layer further for the tool.
+    #[test]
+    fn normalizing_twice_gives_the_same_text() {
+        let inner = r#"{"command":"\u0073udo id"}"#;
+        let nested = serde_json::json!({ "command": inner }).to_string();
+        assert_eq!(normalize_tool_args("terminal", &nested), "sudo id");
+        let deeper = serde_json::json!({ "command": nested }).to_string();
+        for args in [nested.as_str(), &deeper, r#"{"command":"ls"}"#] {
+            let once = normalize_tool_args("terminal", args);
+            assert_eq!(normalize_tool_args("terminal", &once), once);
+        }
     }
 
     #[test]

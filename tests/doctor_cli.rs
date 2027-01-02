@@ -114,3 +114,40 @@ fn broken_config_error_points_at_doctor() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("openshield doctor --fix"), "{stderr}");
 }
+
+/// Versions up to 1.2.2 took `~/.config/openshield/...` in config.toml
+/// literally; with another XDG_CONFIG_HOME the history is still there.
+#[test]
+fn a_database_at_the_literal_path_is_found_with_xdg_config_home_set() {
+    let home = temp_home("literal-path");
+    let xdg = home.join("xdg").join("openshield");
+    std::fs::create_dir_all(&xdg).unwrap();
+    let config = openshield::config::Config {
+        memory_db_path: "~/.config/openshield/memory.db".into(),
+        ..Default::default()
+    };
+    std::fs::write(xdg.join("config.toml"), toml::to_string(&config).unwrap()).unwrap();
+    let doctor = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_openshield"))
+            .args(args)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join("xdg"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .output()
+            .expect("run openshield");
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    // Nowhere yet: --fix makes the database the config names, not the default.
+    let fixed = doctor(&["doctor", "--fix"]);
+    assert!(xdg.join("memory.db").is_file(), "{fixed}");
+    assert!(!home.join("data/openshield/memory.db").exists());
+
+    // Only at the literal path: that one is meant.
+    let literal = home.join(".config/openshield");
+    std::fs::create_dir_all(&literal).unwrap();
+    std::fs::rename(xdg.join("memory.db"), literal.join("memory.db")).unwrap();
+    let out = doctor(&["doctor"]);
+    assert!(!out.contains("Database not found"), "{out}");
+}

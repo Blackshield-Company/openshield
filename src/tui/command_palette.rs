@@ -28,7 +28,7 @@ impl CommandPalette {
             CommandEntry {
                 name: "/clear".to_string(),
                 description: "Clear the chat history".to_string(),
-                shortcut: Some("Ctrl+L".to_string()),
+                shortcut: None,
             },
             CommandEntry {
                 name: "/export".to_string(),
@@ -118,12 +118,12 @@ impl CommandPalette {
             CommandEntry {
                 name: "/help".to_string(),
                 description: "Show help".to_string(),
-                shortcut: Some("Ctrl+H".to_string()),
+                shortcut: None,
             },
             CommandEntry {
                 name: "/quit".to_string(),
                 description: "Quit OpenShield".to_string(),
-                shortcut: Some("Ctrl+Q".to_string()),
+                shortcut: Some("Ctrl+D".to_string()),
             },
         ];
         Self {

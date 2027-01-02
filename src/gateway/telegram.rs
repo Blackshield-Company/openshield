@@ -4,21 +4,25 @@
 //! Group chats are ignored when `dm_only` is true (the default).
 
 use anyhow::{Context, Result};
+use teloxide::error_handlers::LoggingErrorHandler;
 use teloxide::net::Download;
 use teloxide::prelude::*;
 use teloxide::types::{
     InlineKeyboardButton, InlineKeyboardMarkup, MaybeInaccessibleMessage, MessageKind,
 };
+use teloxide::update_listeners::polling_default;
+use teloxide::{ApiError, RequestError};
 use tokio::sync::{mpsc, watch};
 use tracing::{error, info, warn};
 
 use crate::config::Config;
 use crate::gateway::adapter::{
     ApprovalHandle, ApprovalView, ChannelAdapter, Destination, Inbound, InboundKind, Outbound,
+    PermanentFailure, approval_messages,
 };
 use crate::gateway::parse::{
-    BuiltinCommand, ButtonDecision, encode_approval_button, parse_approval_button,
-    parse_text_command,
+    BuiltinCommand, ButtonDecision, encode_approval_button, is_for_another_bot,
+    parse_approval_button, parse_text_command,
 };
 use crate::gateway::platform::Platform;
 
@@ -30,6 +34,8 @@ pub struct TelegramAdapter {
     allowed_chats: Vec<i64>,
     require_command_prefix: bool,
     max_inbound_bytes: usize,
+    /// The bot's own user name, known once `start` has reached Telegram.
+    bot_name: std::sync::Arc<std::sync::OnceLock<String>>,
     /// Supervisor's pairing check, installed before `start`.
     user_gate: std::sync::Arc<std::sync::OnceLock<crate::gateway::adapter::UserGate>>,
 }
@@ -44,6 +50,7 @@ impl TelegramAdapter {
             allowed_chats: tg.allowed_chats.clone(),
             require_command_prefix: tg.require_command_prefix,
             max_inbound_bytes: tg.max_inbound_bytes.max(1),
+            bot_name: Default::default(),
             user_gate: std::sync::Arc::new(std::sync::OnceLock::new()),
         }
     }
@@ -68,6 +75,30 @@ impl TelegramAdapter {
         }
         true
     }
+
+    /// What a message asks for; `None` when it is not for this bot.
+    fn message_kind(&self, accepted: bool, text: &str, has_file: bool) -> Option<InboundKind> {
+        // A pairing code posted in a group is visible to everybody there. The
+        // supervisor revokes it, also in groups the bot is not used in.
+        if let Some(BuiltinCommand::Pair { code }) = parse_text_command(text) {
+            return Some(InboundKind::Pair { code });
+        }
+        let elsewhere = self
+            .bot_name
+            .get()
+            .is_some_and(|name| is_for_another_bot(text, name));
+        if !accepted
+            || elsewhere
+            || (self.require_command_prefix && !text.starts_with('/') && !has_file)
+        {
+            return None;
+        }
+        match parse_text_command(text) {
+            Some(command) => Some(InboundKind::Command(command)),
+            None if text.is_empty() && !has_file => None,
+            None => Some(InboundKind::Message { text: text.into() }),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -86,6 +117,11 @@ impl ChannelAdapter for TelegramAdapter {
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         info!("Telegram adapter starting (long polling)");
+        let me = tokio::select! {
+            me = self.bot.get_me() => me.map_err(start_error)?,
+            _ = shutdown.changed() => return Ok(()),
+        };
+        let _ = self.bot_name.set(me.username().to_string());
 
         let adapter = self.clone();
         let tx_msg = tx.clone();
@@ -114,13 +150,14 @@ impl ChannelAdapter for TelegramAdapter {
                 }
             }));
 
-        let mut dispatcher = Dispatcher::builder(self.bot.clone(), handler)
-            .enable_ctrlc_handler()
-            .build();
-
+        // `dispatch()` would panic when Telegram cannot be reached.
+        let mut dispatcher = Dispatcher::builder(self.bot.clone(), handler).build();
+        let listener = polling_default(self.bot.clone()).await;
+        let on_error = LoggingErrorHandler::with_custom_text("Telegram long poll");
         tokio::select! {
-            _ = dispatcher.dispatch() => {
-                warn!("Telegram long poll ended");
+            ended = dispatcher.try_dispatch_with_listener(listener, on_error) => {
+                ended.map_err(start_error)?;
+                anyhow::bail!("the Telegram long poll ended");
             }
             _ = shutdown.changed() => {
                 info!("Telegram adapter shutting down");
@@ -151,7 +188,10 @@ impl ChannelAdapter for TelegramAdapter {
             .parse::<i64>()
             .map(ChatId)
             .context("invalid telegram chat id")?;
-        let text = format_approval(req);
+        let (before, text) = approval_messages(req, format_approval, MAX_MESSAGE_UNITS)?;
+        for part in before {
+            send_chunks(&self.bot, chat_id, dest.thread_id.as_deref(), None, &part).await?;
+        }
         let keyboard = InlineKeyboardMarkup::new(vec![vec![
             InlineKeyboardButton::callback(
                 "Approve",
@@ -217,6 +257,16 @@ impl ChannelAdapter for TelegramAdapter {
     }
 }
 
+/// A refused token stays refused; anything else may pass.
+fn start_error(e: RequestError) -> anyhow::Error {
+    match e {
+        RequestError::Api(ApiError::InvalidToken) => {
+            PermanentFailure("Telegram refused the bot token").into()
+        }
+        e => anyhow::Error::new(e).context("connecting to Telegram"),
+    }
+}
+
 fn format_approval(req: &ApprovalView) -> String {
     if let Some(decision) = &req.decision {
         return format!("Approval {} — {decision}", req.id);
@@ -267,9 +317,11 @@ async fn send_chunks(
             && let Some(reply) = reply_to
             && let Ok(id) = reply.parse::<i32>()
         {
-            req = req.reply_parameters(teloxide::types::ReplyParameters::new(
-                teloxide::types::MessageId(id),
-            ));
+            // The question may have been deleted meanwhile.
+            req = req.reply_parameters(
+                teloxide::types::ReplyParameters::new(teloxide::types::MessageId(id))
+                    .allow_sending_without_reply(),
+            );
         }
         req.await
             .with_context(|| format!("sending Telegram message (part {} of {total})", i + 1))?;
@@ -286,23 +338,13 @@ async fn handle_message(
     if matches!(msg.kind, MessageKind::Empty {}) {
         return;
     }
-    if !adapter.chat_accepted(&msg.chat) {
-        return;
-    }
     let is_dm = msg.chat.is_private();
-    let text = msg
-        .text()
-        .or_else(|| msg.caption())
-        .unwrap_or("")
-        .to_string();
-
-    if adapter.require_command_prefix
-        && !text.starts_with('/')
-        && msg.photo().is_none()
-        && msg.document().is_none()
-    {
+    let text = msg.text().or_else(|| msg.caption()).unwrap_or("");
+    let has_file = msg.photo().is_some() || msg.document().is_some();
+    let accepted = adapter.chat_accepted(&msg.chat);
+    let Some(kind) = adapter.message_kind(accepted, text, has_file) else {
         return;
-    }
+    };
 
     let user = msg.from.clone();
     let username = user
@@ -322,17 +364,6 @@ async fn handle_message(
     let user_id = user
         .map(|u| u.id.0.to_string())
         .unwrap_or_else(|| "0".into());
-
-    let kind = if let Some(cmd) = parse_text_command(&text) {
-        match cmd {
-            BuiltinCommand::Pair { code } => InboundKind::Pair { code },
-            other => InboundKind::Command(other),
-        }
-    } else if text.is_empty() && msg.photo().is_none() && msg.document().is_none() {
-        return;
-    } else {
-        InboundKind::Message { text }
-    };
 
     let dest = Destination::chat(msg.chat.id.0.to_string()).with_ids(
         msg.thread_id.map(|t| t.0.0.to_string()),
@@ -550,5 +581,141 @@ mod gate_tests {
         adapter.set_user_gate(std::sync::Arc::new(|id: &str| id == "42"));
         assert!(adapter.user_allowed("42"));
         assert!(!adapter.user_allowed("43"));
+    }
+
+    #[test]
+    fn a_pairing_code_in_a_group_reaches_the_supervisor() {
+        let adapter = TelegramAdapter::new(Config::default());
+        let pair = Some(InboundKind::Pair { code: "abc".into() });
+        for text in ["/pair abc", "/pair@OurBot abc", "/pair@OtherBot abc"] {
+            assert_eq!(adapter.message_kind(false, text, false), pair, "{text}");
+        }
+        // Nothing else from a chat the bot is not used in.
+        for text in ["/help", "/new", "hello", ""] {
+            assert_eq!(adapter.message_kind(false, text, true), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn commands_for_other_bots_are_ignored() {
+        let adapter = TelegramAdapter::new(Config::default());
+        adapter.bot_name.set("OurBot".into()).unwrap();
+        assert_eq!(adapter.message_kind(true, "/new@OtherBot", false), None);
+        assert_eq!(
+            adapter.message_kind(true, "/new@OurBot", false),
+            Some(InboundKind::Command(BuiltinCommand::New))
+        );
+        assert_eq!(
+            adapter.message_kind(true, "hello", false),
+            Some(InboundKind::Message {
+                text: "hello".into()
+            })
+        );
+    }
+
+    /// A Bot API on loopback. Answers every request with `reply` and hands
+    /// out the bodies it got.
+    fn fake_api(
+        reply: &'static str,
+    ) -> (
+        TelegramAdapter,
+        std::sync::mpsc::Receiver<serde_json::Value>,
+    ) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) <= 2 {
+                        break;
+                    }
+                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                let _ = reader.read_exact(&mut body);
+                let _ = tx.send(serde_json::from_slice(&body).unwrap_or_default());
+                let _ = write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            }
+        });
+        let mut adapter = TelegramAdapter::new(Config::default());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        adapter.bot = Bot::with_client("1:test", client).set_api_url(url.parse().unwrap());
+        (adapter, rx)
+    }
+
+    const SENT: &str = r#"{"ok":true,"result":{"message_id":5,"date":0,"text":"x","chat":{"id":7,"type":"private","first_name":"a"}}}"#;
+
+    #[tokio::test]
+    async fn a_long_call_goes_out_in_parts_before_its_card() {
+        let (adapter, requests) = fake_api(SENT);
+        let req = ApprovalView {
+            id: "id-1".into(),
+            session: "s".into(),
+            risk: "high".into(),
+            tool: "terminal".into(),
+            args: "tee /etc/x ".repeat(600),
+            reason: "r".into(),
+            expires: None,
+            decision: None,
+        };
+        let handle = adapter
+            .send_approval(&Destination::chat("7"), &req)
+            .await
+            .unwrap();
+        assert_eq!(handle.message_id, "5");
+        let sent: Vec<_> = requests.try_iter().collect();
+        assert!(sent.len() >= 3, "{}", sent.len());
+        for (i, body) in sent.iter().enumerate() {
+            let units = body["text"].as_str().unwrap().encode_utf16().count();
+            assert!(units <= MAX_MESSAGE_UNITS);
+            let is_card = i == sent.len() - 1;
+            assert_eq!(body.get("reply_markup").is_some(), is_card, "message {i}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_goes_out_when_the_question_was_deleted() {
+        let (adapter, requests) = fake_api(SENT);
+        let msg = Outbound {
+            text: "hi".into(),
+            reply_to: Some("42".into()),
+        };
+        adapter.send(&Destination::chat("7"), msg).await.unwrap();
+        let body = requests.recv().unwrap();
+        assert_eq!(
+            body["reply_parameters"]["allow_sending_without_reply"],
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_or_refusing_api_is_an_error_not_a_panic() {
+        let start = async |adapter: TelegramAdapter| {
+            let (tx, _rx) = mpsc::channel(1);
+            let (_stop, shutdown) = watch::channel(false);
+            adapter.start(tx, shutdown).await.unwrap_err()
+        };
+        let (adapter, _requests) =
+            fake_api(r#"{"ok":false,"error_code":401,"description":"Unauthorized"}"#);
+        assert!(start(adapter).await.is::<PermanentFailure>());
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let mut adapter = TelegramAdapter::new(Config::default());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        adapter.bot = Bot::with_client("1:test", client).set_api_url(url.parse().unwrap());
+        assert!(!start(adapter).await.is::<PermanentFailure>());
     }
 }

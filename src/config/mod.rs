@@ -128,8 +128,8 @@ impl Default for EditConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutonomyConfig {
-    /// Master switch for fully autonomous operation: tool approval prompts
-    /// AUTO-APPROVE on timeout instead of being skipped.
+    /// For unattended sessions: a tool approval prompt nobody answers is
+    /// refused after `approval_timeout_secs`, so the run can go on.
     pub enabled: bool,
     /// Hard timeout for ONE tool execution (e.g. a long build). 0 = no limit.
     pub tool_timeout_secs: u64,
@@ -138,8 +138,8 @@ pub struct AutonomyConfig {
     pub stream_stall_timeout_secs: u64,
     pub headless_stream_stall_retries: u32,
     pub headless_stream_stall_timeout_secs: u64,
-    /// How long a tool approval prompt waits before timing out.
-    /// With `enabled = true`, timeout approves; otherwise it skips.
+    /// With `enabled = true`: how long a tool approval prompt in the TUI
+    /// waits before the call is refused. Otherwise it waits for an answer.
     pub approval_timeout_secs: u64,
     /// Maximum automatic "continue" nudges when the model asks to proceed
     /// mid-task, before requiring explicit user input. 0 = unlimited.
@@ -316,7 +316,7 @@ pub struct Config {
     #[serde(default = "default_code_index_enabled")]
     pub code_index_enabled: bool,
     /// Mascot sprite shown on the splash screen. Defaults to "none" (the
-    /// Black Steel shield layout); "blackshield-mercenary" is the stock
+    /// shield without a mascot); "blackshield-mercenary" is the stock
     /// knight sprite.
     /// Custom sprites: drop `*.ans`/`*.txt` files in
     /// ~/.config/openshield/sprites/ (they override stock sprites of the
@@ -383,8 +383,8 @@ fn default_code_index_enabled() -> bool {
     true
 }
 
-/// Default: no mascot sprite, so the splash shows the Black Steel shield
-/// beside the wordmark. Opt into the knight with
+/// Default: no mascot sprite, so the splash shows the shield beside the
+/// wordmark. Opt into the knight with
 /// `sprite = "blackshield-mercenary"` or `/sprite blackshield-mercenary`.
 /// A sprite set explicitly in config.toml is always kept.
 fn default_sprite() -> String {
@@ -457,6 +457,7 @@ impl Config {
         std::fs::create_dir_all(config_dir)?;
         let config_path = config_dir.join("config.toml");
         let mut config = if config_path.exists() {
+            close_to_others(&config_path);
             let content = std::fs::read_to_string(&config_path)
                 .with_context(|| format!("Failed to read {}", config_path.display()))?;
             let mut config: Config =
@@ -489,6 +490,7 @@ impl Config {
         let config_path = config_dir.join("config.toml");
 
         let mut config = if config_path.exists() {
+            close_to_others(&config_path);
             let content = std::fs::read_to_string(&config_path)
                 .with_context(|| format!("Failed to read {}", config_path.display()))?;
             let mut config: Config =
@@ -521,7 +523,7 @@ impl Config {
                 .map(str::to_string);
             let mut from_environment = false;
             if let Some(var_name) = &placeholder_var
-                && let Ok(val) = std::env::var(var_name)
+                && let Some(val) = env_value(var_name)
             {
                 provider.api_key = val;
                 from_environment = true;
@@ -559,8 +561,13 @@ impl Config {
                             continue;
                         }
                         if let Some((key, val)) = line.split_once('=') {
+                            // Files written to be sourced by a shell.
                             let key = key.trim();
+                            let key = key.strip_prefix("export ").unwrap_or(key).trim();
                             let val = val.trim().trim_matches('"').trim_matches('\'');
+                            if val.is_empty() {
+                                continue;
+                            }
                             if key.ends_with("_API_KEY") {
                                 api_keys_in_file += 1;
                                 if key == wanted_key {
@@ -677,6 +684,26 @@ impl Config {
             }
         }
         toml::to_string_pretty(&disk).context("Failed to serialize config")
+    }
+
+    /// Remote providers that have an API key, each with its first model.
+    pub fn models_with_keys(&self) -> Vec<(&str, &str)> {
+        let mut found: Vec<(&str, &str)> = self
+            .providers
+            .iter()
+            .filter(|(_, provider)| {
+                let key = provider.api_key.trim();
+                let local = ["localhost", "127.0.0.1", "[::1]", "0.0.0.0"]
+                    .iter()
+                    .any(|host| provider.base_url.contains(host));
+                !local && !key.is_empty() && !key.starts_with("${")
+            })
+            .filter_map(|(name, provider)| {
+                Some((name.as_str(), provider.models.first()?.name.as_str()))
+            })
+            .collect();
+        found.sort();
+        found
     }
 
     /// Find a provider that has the given model.
@@ -1006,10 +1033,10 @@ impl Default for Config {
                 api_key: env_or_placeholder("ANTHROPIC_API_KEY"),
                 models: vec![
                     ModelConfig {
-                        name: "claude-sonnet-4-20250514".to_string(),
-                        context_length: 200000,
-                        cost_per_1k_input: 0.003,
-                        cost_per_1k_output: 0.015,
+                        name: "claude-sonnet-5-6".to_string(),
+                        context_length: 1_000_000,
+                        cost_per_1k_input: 0.002,
+                        cost_per_1k_output: 0.01,
                         capabilities: vec![
                             "code".to_string(),
                             "chat".to_string(),
@@ -1018,10 +1045,10 @@ impl Default for Config {
                         ],
                     },
                     ModelConfig {
-                        name: "claude-opus-4-20250514".to_string(),
-                        context_length: 200000,
-                        cost_per_1k_input: 0.015,
-                        cost_per_1k_output: 0.075,
+                        name: "claude-opus-5-6".to_string(),
+                        context_length: 1_000_000,
+                        cost_per_1k_input: 0.004,
+                        cost_per_1k_output: 0.02,
                         capabilities: vec![
                             "code".to_string(),
                             "chat".to_string(),
@@ -1061,7 +1088,7 @@ impl Default for Config {
             },
         );
 
-        let default_model = if std::env::var("KIMI_API_KEY").is_ok() {
+        let default_model = if env_value("KIMI_API_KEY").is_some() {
             "k3".to_string()
         } else {
             "gpt-4o".to_string()
@@ -1164,14 +1191,22 @@ impl Default for Config {
     }
 }
 
+/// An environment variable that is set to something. An empty one counts as
+/// not set: `KEY= openshield`, or a CI secret that does not exist.
+fn env_value(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
 fn env_or_placeholder(key: &str) -> String {
     let placeholder = format!("${{{}}}", key);
-    match std::env::var(key) {
-        Ok(val) => {
+    match env_value(key) {
+        Some(val) => {
             remember_secret(&val, &placeholder);
             val
         }
-        Err(_) => placeholder,
+        None => placeholder,
     }
 }
 
@@ -1205,11 +1240,16 @@ fn original_for(value: &str) -> Option<String> {
 /// synced, and then renamed over `path`, so a concurrent reader (the serve
 /// config watcher reloads config.toml every 2 seconds) never sees an empty
 /// or half-written file. If `path` is a symlink (dotfile managers), the
-/// link is kept and its target is replaced.
+/// link is kept and its target is replaced. Where a rename is not possible (a
+/// file that is itself a container mount, a read-only directory, a link to a
+/// file that does not exist yet) the file is written in place.
 pub fn write_private(path: &std::path::Path, content: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
     let target = match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path)?,
+        Ok(meta) if meta.file_type().is_symlink() => match std::fs::canonicalize(path) {
+            Ok(target) => target,
+            Err(_) => return write_private_in_place(path, content.as_ref()),
+        },
         _ => path.to_path_buf(),
     };
     let dir = match target.parent() {
@@ -1232,8 +1272,14 @@ pub fn write_private(path: &std::path::Path, content: impl AsRef<[u8]>) -> std::
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    let mut f = match options.open(&tmp) {
+        Ok(f) => f,
+        Err(error) if !crate::utils::disk_is_full(&error) && target.exists() => {
+            return write_private_in_place(&target, content.as_ref());
+        }
+        Err(error) => return Err(error),
+    };
     let written = (|| {
-        let mut f = options.open(&tmp)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1241,19 +1287,61 @@ pub fn write_private(path: &std::path::Path, content: impl AsRef<[u8]>) -> std::
             f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
         f.write_all(content.as_ref())?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, &target)
+        f.sync_all()
     })();
+    drop(f);
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
         return written;
+    }
+    if let Err(error) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        if crate::utils::disk_is_full(&error) || !target.is_file() {
+            return Err(error);
+        }
+        return write_private_in_place(&target, content.as_ref());
     }
     #[cfg(unix)]
     if let Ok(d) = std::fs::File::open(&dir) {
         let _ = d.sync_all();
     }
     Ok(())
+}
+
+fn write_private_in_place(path: &std::path::Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    close_to_others(path);
+    file.write_all(content)?;
+    file.sync_all()
+}
+
+/// Take read access to a file with keys in it from everybody but its owner.
+/// Versions up to 1.2.2 wrote config.toml readable by all.
+fn close_to_others(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        if meta.is_file()
+            && meta.permissions().mode() & 0o077 != 0
+            && let Err(error) =
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        {
+            tracing::warn!("{} can be read by other users: {error}", path.display());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Resolve a gateway token from env var if it uses ${VAR} syntax.
@@ -1263,7 +1351,7 @@ fn resolve_gateway_token(token: &mut Option<String>) {
         && t.ends_with("}")
     {
         let var_name = &t[2..t.len() - 1];
-        if let Ok(val) = std::env::var(var_name) {
+        if let Some(val) = env_value(var_name) {
             remember_secret(&val, t);
             *token = Some(val);
         }
@@ -1706,6 +1794,117 @@ mod tests {
         assert!(!disk.contains(secret), "{disk}");
         assert!(disk.contains("api_key = \"${P_API_KEY}\""), "{disk}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_variable_counts_as_not_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let var = format!("OPENSHIELD_TEST_{}_API_KEY", std::process::id());
+        // SAFETY: unique variable name, only read by this test.
+        unsafe { std::env::set_var(&var, "") };
+        assert_eq!(env_or_placeholder(&var), format!("${{{var}}}"));
+        let secret = "sk-test-envfile-secret-0003";
+        let env_path = dir.path().join("p.env");
+        std::fs::write(
+            &env_path,
+            format!("export OTHER_API_KEY=wrong\nexport {var}=\"{secret}\"\nEMPTY_API_KEY=\n"),
+        )
+        .unwrap();
+        let mut config = Config::default();
+        config.providers.clear();
+        config.providers.insert(
+            "filed".to_string(),
+            provider_with_key(
+                &format!("${{{var}}}"),
+                Some(env_path.to_string_lossy().to_string()),
+            ),
+        );
+        config.providers.insert(
+            "bare".to_string(),
+            provider_with_key(&format!("${{{var}}}"), None),
+        );
+        config.gateway.telegram.bot_token = Some(format!("${{{var}}}"));
+        config.resolve_env_keys().unwrap();
+        assert_eq!(config.providers["filed"].api_key, secret);
+        // Still the name of the variable, so that a save does not wipe it.
+        assert_eq!(config.providers["bare"].api_key, format!("${{{var}}}"));
+        assert_eq!(
+            config.gateway.telegram.bot_token,
+            Some(format!("${{{var}}}"))
+        );
+        unsafe { std::env::remove_var(&var) };
+    }
+
+    #[test]
+    fn default_anthropic_models_are_not_retired_ones() {
+        let config = Config::default();
+        let models = &config.providers["anthropic"].models;
+        assert!(!models.is_empty());
+        for model in models {
+            for retired in ["claude-3", "claude-sonnet-4-2025", "claude-opus-4-2025"] {
+                assert!(!model.name.contains(retired), "{}", model.name);
+            }
+        }
+    }
+
+    #[test]
+    fn models_with_keys_names_only_remote_providers_that_have_one() {
+        let mut config = Config::default();
+        for provider in config.providers.values_mut() {
+            if !provider.base_url.contains("127.0.0.1") {
+                provider.api_key = "${NOT_SET_API_KEY}".to_string();
+            }
+        }
+        assert!(config.models_with_keys().is_empty());
+        config.providers.get_mut("anthropic").unwrap().api_key = "a key".to_string();
+        assert_eq!(
+            config.models_with_keys(),
+            [("anthropic", "claude-sonnet-5-6")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loading_closes_a_config_others_can_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, toml::to_string(&Config::default()).unwrap()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        Config::load_from_dir(dir.path()).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_creates_the_target_of_a_dangling_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (link, target) = (dir.path().join("config.toml"), dir.path().join("real.toml"));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_private(&link, "a = 1\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "a = 1\n");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    /// Longer names than the temporary one can have stand in for a file that
+    /// cannot be replaced by a rename (a container mount needs root).
+    #[cfg(unix)]
+    #[test]
+    fn write_private_falls_back_to_writing_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("n".repeat(250));
+        std::fs::write(&path, "old, and longer than the new text").unwrap();
+        write_private(&path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
     }
 
     #[test]

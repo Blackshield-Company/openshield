@@ -452,3 +452,21 @@ async fn exhausted_stall_retries_emit_error_complete_and_fail() {
     assert!(complete["summary"].as_str().unwrap().contains("stalled"));
     assert!(!stdout.contains("Stream timed out"), "{stdout}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_that_says_nothing_is_a_failure() {
+    let stop = serde_json::json!({
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+    });
+    let empty = || common::MockScript::Events(format!("data: {stop}\n\ndata: [DONE]\n\n"));
+    let scripts = vec![empty(), empty(), empty()];
+    let (status, stdout, _, requests) =
+        run_headless_scripted_capture(&["--yolo"], scripts, 60).await;
+    assert!(!status.success(), "{stdout}");
+    assert!(stdout.contains("empty response"), "{stdout}");
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[0], requests[1],
+        "the task is asked again as it was"
+    );
+}

@@ -322,7 +322,22 @@ pub async fn list_tools() -> Json<serde_json::Value> {
 }
 
 /// POST /api/v1/tools/:name
-pub async fn execute_tool(Path(name): Path<String>, body: Json<ToolRequest>) -> impl IntoResponse {
+///
+/// The security engine lets a call read OpenShield's own config.toml. Over
+/// HTTP reading and changing it need the master token, as on the settings
+/// routes, whatever security.toml says about sensitive paths: the
+/// file holds API keys, and an MCP server in it is a command `serve` starts.
+pub async fn execute_tool(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: Json<ToolRequest>,
+) -> impl IntoResponse {
+    if crate::security::touches_own_settings(&name, &body.args)
+        && let Err(denied) = super::auth::check_master(state.auth.as_ref(), &headers)
+    {
+        return master_denied_response(denied, StatusCode::FORBIDDEN);
+    }
     let security = match crate::security::SecurityConfig::load_effective()
         .and_then(crate::security::SecurityEngine::new)
     {
@@ -360,13 +375,14 @@ pub async fn execute_tool(Path(name): Path<String>, body: Json<ToolRequest>) -> 
         }
     }
 
+    // The form the policy judged, as in every other caller of a tool.
+    let args = crate::tools::normalize_tool_args(&name, &body.args);
     let result = if let Some(async_tool) = crate::tools::find_async_tool(&name) {
-        async_tool.execute_async(&body.args).await
+        async_tool.execute_async(&args).await
     } else if let Some(tool) = crate::tools::find_tool(&name) {
         // Sync tools may block (reqwest::blocking, child processes). Run them
         // off the async workers; dropping a blocking client on a runtime
         // worker panics.
-        let args = body.args.clone();
         match tokio::task::spawn_blocking(move || tool.execute(&args)).await {
             Ok(result) => result,
             Err(e) => Err(anyhow::anyhow!("tool task failed: {}", e)),
@@ -1051,6 +1067,7 @@ pub async fn start_agent_task(
         );
 
         let headless_config = crate::headless::HeadlessConfig {
+            config_dir: state_clone.config_dir.clone(),
             task: task_str,
             yolo,
             autonomous: false,

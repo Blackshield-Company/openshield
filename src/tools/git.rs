@@ -57,26 +57,88 @@ pub(crate) fn split_git_args(input: &str) -> std::result::Result<Vec<String>, St
     Ok(args)
 }
 
+/// The directory and the rest of a call, from its text form
+/// (`[--repo <path>] <command> [args]`) or from the JSON one that is kept when
+/// the path has a space in it.
+pub(crate) fn split_repo(args: &str) -> (Option<String>, String) {
+    if args.trim_start().starts_with('{')
+        && let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(args.trim())
+    {
+        let text = |key: &str| {
+            let value = fields.get(key).and_then(|value| value.as_str())?;
+            (!value.trim().is_empty()).then(|| value.to_string())
+        };
+        if let (Some(command), Some(repo)) = (text("command"), text("repo").or(text("path"))) {
+            let rest = match text("args") {
+                Some(args) => format!("{command} {args}"),
+                None => command,
+            };
+            return (Some(repo), rest);
+        }
+    }
+    match args.strip_prefix("--repo ") {
+        Some(rest) => {
+            let (dir, rest) = rest.split_once(' ').unwrap_or((rest, ""));
+            (Some(dir.to_string()), rest.to_string())
+        }
+        None => (None, args.to_string()),
+    }
+}
+
 /// Options of `git diff`/`git log` that turn a read-only query into a file
 /// write (`--output`), a read outside the repo (`--no-index`), or program
 /// execution (`--ext-diff`, `--textconv`, `-c`, `--exec-path`,
 /// `--upload-pack`, `--config-env`).
 fn is_unsafe_git_option(arg: &str) -> bool {
     let name = arg.split('=').next().unwrap_or(arg);
-    matches!(
-        name,
-        "--output"
-            | "-o"
-            | "--no-index"
-            | "--ext-diff"
-            | "--textconv"
-            | "--exec-path"
-            | "--upload-pack"
-            | "--receive-pack"
-            | "--exec"
-            | "--config-env"
-            | "-c"
-    ) || (name.starts_with("--output") && name.len() > "--output".len())
+    const LONG: &[&str] = &[
+        "--output",
+        "--no-index",
+        "--ext-diff",
+        "--textconv",
+        "--exec-path",
+        "--upload-pack",
+        "--receive-pack",
+        "--exec",
+        "--config-env",
+    ];
+    // git takes any unambiguous beginning of a long option: `--receive-pac`
+    // runs the same program as `--receive-pack`.
+    let shortened = name.len() > 2
+        && name.starts_with("--")
+        && name != "--text"
+        && LONG.iter().any(|option| option.starts_with(name));
+    shortened || name.starts_with("--output") || matches!(name, "-o" | "-c")
+}
+
+/// Whether a `git checkout` argument names the whole tree, whose uncommitted
+/// changes would all be thrown away: `.`, `./`, `src/..`, `:/`, `*`, or an
+/// absolute path of the directory itself or one above it.
+fn is_whole_tree(arg: &str, work_dir: &std::path::Path) -> bool {
+    use std::path::Component;
+    // `:/` and `:(top)` are the root too, and `*` also matches a `/`.
+    if arg.starts_with(':') || arg.contains('*') {
+        return true;
+    }
+    let path = std::path::Path::new(arg);
+    if path.is_absolute() {
+        let real = |path: &std::path::Path| {
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        };
+        return real(work_dir).starts_with(real(path));
+    }
+    let mut depth = 0i32;
+    for part in path.components() {
+        match part {
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => depth -= 1,
+            _ => {}
+        }
+        if depth < 0 {
+            return true;
+        }
+    }
+    depth == 0
 }
 
 impl Tool for GitTool {
@@ -93,15 +155,12 @@ impl Tool for GitTool {
         // Without it, commands run in the process cwd (legacy behavior).
         let mut work_dir =
             std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let mut args = args;
-        if let Some(rest) = args.strip_prefix("--repo ") {
-            let mut parts = rest.splitn(2, ' ');
-            let dir = parts.next().unwrap_or("");
+        let (repo, args) = split_repo(args);
+        if let Some(dir) = repo {
             if dir.is_empty() {
                 return Ok("Usage: git [--repo <path>] <command> [args]".to_string());
             }
             work_dir = std::path::PathBuf::from(dir);
-            args = parts.next().unwrap_or("");
         }
 
         // Check if the target is a git repo before running any command
@@ -173,9 +232,12 @@ impl Tool for GitTool {
                     Ok(args) => args,
                     Err(error) => return Ok(error),
                 };
-                if args.iter().any(|a| a.starts_with('-') && a != "--") || args[..] == ["."] {
+                if args
+                    .iter()
+                    .any(|a| a != "--" && (a.starts_with('-') || is_whole_tree(a, &work_dir)))
+                {
                     return Ok(
-                        "Usage: git checkout <branch> | git checkout -- <file>. Options and `.` are not accepted here."
+                        "Usage: git checkout <branch> | git checkout -- <file>. Options, wildcards and the whole tree (`.`) are not accepted here."
                             .to_string(),
                     );
                 }
@@ -379,6 +441,86 @@ mod tests {
             split_git_args("origin feature/x").unwrap(),
             ["origin", "feature/x"]
         );
+    }
+
+    #[test]
+    fn shortened_forms_of_refused_options_are_refused_too() {
+        for args in [
+            "--receive-pac=sh origin",
+            "--receive-p sh origin",
+            "--exe=sh origin",
+            "--upload-p=sh origin",
+            "--outp=/tmp/x HEAD",
+            "--textc HEAD",
+        ] {
+            assert!(split_git_args(args).is_err(), "{args} must be refused");
+        }
+        for args in [
+            "--text",
+            "--stat",
+            "--no-indent-heuristic",
+            "--no-merges -- src",
+        ] {
+            assert!(split_git_args(args).is_ok(), "{args} must be accepted");
+        }
+    }
+
+    #[test]
+    fn checkout_does_not_throw_the_whole_tree_away() {
+        let root = temp_git_repo();
+        // A space in the path: such a call reaches the tool as JSON.
+        let dir = format!("{root}/my repo");
+        fs::create_dir_all(format!("{dir}/src")).unwrap();
+        let git = |args: &str| {
+            let call = serde_json::json!({
+                "command": args.split_once(' ').unwrap().0,
+                "args": args.split_once(' ').unwrap().1,
+                "repo": dir,
+            });
+            GitTool
+                .execute(&crate::tools::normalize_tool_args("git", &call.to_string()))
+                .unwrap()
+        };
+        for file in ["a.txt", "src/b.txt"] {
+            fs::write(format!("{dir}/{file}"), "saved").unwrap();
+        }
+        git("add .");
+        git("commit first");
+        for file in ["a.txt", "src/b.txt"] {
+            fs::write(format!("{dir}/{file}"), "not saved yet").unwrap();
+        }
+        for args in [
+            ".".to_string(),
+            "-- .".to_string(),
+            "HEAD .".to_string(),
+            "HEAD -- .".to_string(),
+            "./".to_string(),
+            "-- src/..".to_string(),
+            "-- ..".to_string(),
+            ":/".to_string(),
+            "-- *".to_string(),
+            "-f HEAD".to_string(),
+            format!("-- '{dir}'"),
+        ] {
+            let out = git(&format!("checkout {args}"));
+            assert!(out.starts_with("Usage:"), "{args}: {out}");
+            assert_eq!(
+                fs::read_to_string(format!("{dir}/a.txt")).unwrap(),
+                "not saved yet",
+                "{args}"
+            );
+        }
+        // One named file or folder is still put back.
+        git("checkout -- src");
+        assert_eq!(
+            fs::read_to_string(format!("{dir}/src/b.txt")).unwrap(),
+            "saved"
+        );
+        assert_eq!(
+            fs::read_to_string(format!("{dir}/a.txt")).unwrap(),
+            "not saved yet"
+        );
+        cleanup(&root);
     }
 
     #[test]

@@ -265,59 +265,6 @@ pub(crate) fn strip_think_tags(text: &str) -> String {
     result.push_str(rest);
     result.trim().to_string()
 }
-pub(crate) fn generate_edit_diff(args: &str) -> Option<String> {
-    let parts: Vec<&str> = args.splitn(2, ' ').collect();
-    if parts.len() < 2 {
-        return None;
-    }
-
-    let cmd = parts[0];
-    let rest = parts[1];
-
-    match cmd {
-        "write" => {
-            let wparts: Vec<&str> = rest.splitn(2, ' ').collect();
-            if wparts.len() < 2 {
-                return None;
-            }
-            let path = wparts[0];
-            let content = wparts[1];
-            crate::diff::preview_write(path, content).ok()
-        }
-        "replace" => {
-            let delimiter = " ||| ";
-            let rp: Vec<&str> = rest.splitn(2, delimiter).collect();
-            if rp.len() < 2 {
-                return None;
-            }
-            let pp: Vec<&str> = rp[0].splitn(2, ' ').collect();
-            if pp.len() < 2 {
-                return None;
-            }
-            let path = pp[0];
-            let old_str = pp[1];
-            let new_str = rp[1];
-            crate::diff::preview_replace(path, old_str, new_str).ok()
-        }
-        "patch" => {
-            let delimiter = " ||| ";
-            let pp: Vec<&str> = rest.splitn(2, delimiter).collect();
-            if pp.len() < 2 {
-                return None;
-            }
-            let ppp: Vec<&str> = pp[0].splitn(2, ' ').collect();
-            if ppp.len() < 2 {
-                return None;
-            }
-            let path = ppp[0];
-            let old_lines = ppp[1];
-            let new_lines = pp[1];
-            crate::diff::preview_patch(path, old_lines, new_lines).ok()
-        }
-        _ => None,
-    }
-}
-
 /// Inline scrollback render for a code-writing tool call (edit/write/patch).
 /// The body is plain text (one diff/preview line per row, already capped);
 /// coloring is applied by the renderer so it can wrap lines first.

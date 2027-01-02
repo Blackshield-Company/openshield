@@ -136,32 +136,39 @@ fn git(args: &[&str]) -> Result<std::process::Output> {
         .with_context(|| format!("Failed to run git {}", args.join(" ")))
 }
 
+/// The newest stash entry. Whether `stash push` took anything is told by this
+/// changing, not by what git prints, which depends on the user's language.
+fn newest_stash() -> Result<Option<String>> {
+    let rev = git(&["rev-parse", "-q", "--verify", "refs/stash"])?;
+    let commit = String::from_utf8_lossy(&rev.stdout).trim().to_string();
+    Ok((rev.status.success() && !commit.is_empty()).then_some(commit))
+}
+
+/// `text` with something of its own behind it. Two stashes of the same changes
+/// within one second would otherwise be the same commit, and the second would
+/// look as if nothing had been taken out of the tree.
+fn stash_message(text: &str) -> String {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    format!("{text} [{}]", &id[..8])
+}
+
 /// Create a git stash checkpoint and leave the working tree as it was.
 /// Returns the stash commit (stable while other stashes come and go), or
 /// "clean" when there was nothing to save.
 pub fn stash_checkpoint(name: &str) -> Result<String> {
-    let msg = format!("openshield-checkpoint: {}", name);
+    let msg = stash_message(&format!("openshield-checkpoint: {name}"));
+    let before = newest_stash()?;
     let output = git(&["stash", "push", "-m", &msg, "--include-untracked"])?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    // Git returns success (0) but prints "No local changes to save" to stdout when clean.
-    if stdout.contains("No local changes") || stdout.contains("nothing to stash") {
-        return Ok("clean".to_string());
-    }
-
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!("git stash failed: {}", stderr);
     }
 
-    let rev = git(&["rev-parse", "stash@{0}"])?;
-    let commit = String::from_utf8_lossy(&rev.stdout).trim().to_string();
-    if !rev.status.success() || commit.is_empty() {
-        anyhow::bail!(
-            "checkpoint saved as a stash, but its id could not be read; \
-             run `git stash pop` to get your changes back"
-        );
-    }
+    let commit = match newest_stash()? {
+        Some(commit) if before.as_ref() != Some(&commit) => commit,
+        // Success without a new entry: there was nothing to save.
+        _ => return Ok("clean".to_string()),
+    };
 
     // `stash push` also took the changes out of the tree. A checkpoint is a
     // snapshot, so put them straight back; the stash entry stays as the copy.
@@ -182,11 +189,12 @@ pub fn stash_checkpoint(name: &str) -> Result<String> {
 /// Restore from a checkpoint. Whatever is in the tree now is stashed first
 /// ("openshield-before-restore"), never thrown away.
 pub fn restore_stash(stash_ref: &str) -> Result<String> {
+    let before = newest_stash()?;
     let aside = git(&[
         "stash",
         "push",
         "-m",
-        "openshield-before-restore",
+        &stash_message("openshield-before-restore"),
         "--include-untracked",
     ])?;
     if !aside.status.success() {
@@ -195,7 +203,7 @@ pub fn restore_stash(stash_ref: &str) -> Result<String> {
             String::from_utf8_lossy(&aside.stderr).trim()
         );
     }
-    let had_changes = !String::from_utf8_lossy(&aside.stdout).contains("No local changes");
+    let had_changes = newest_stash()? != before;
     let note = if had_changes {
         " (what was in the tree is in `git stash list` as openshield-before-restore)"
     } else {
@@ -343,8 +351,12 @@ pub fn save_checkpoint(name: &str) -> Result<Checkpoint> {
     }
 
     // Try stash first (fast, lightweight)
+    let before = newest_stash()?;
     match stash_checkpoint(name) {
         Ok(git_ref) => Ok(Checkpoint::new(name, git_ref, true)),
+        // The changes are in the stash and not in the tree: say so. A branch
+        // made now would be a checkpoint without them.
+        Err(error) if newest_stash()? != before => Err(error),
         Err(_) => {
             // Fall back to branch checkpoint
             let branch_name = branch_checkpoint(name)?;
@@ -499,6 +511,76 @@ mod tests {
         assert_eq!(git_ref, "clean");
 
         std::env::set_current_dir(original).unwrap();
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn saving_twice_within_a_second_keeps_the_changes_in_the_tree() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let dir = temp_git_repo();
+        let original = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&dir).unwrap();
+        fs::write("work.txt", "unsaved work").unwrap();
+        for _ in 0..6 {
+            let saved = stash_checkpoint("same name").unwrap();
+            assert_ne!(saved, "clean");
+            assert_eq!(fs::read_to_string("work.txt").unwrap(), "unsaved work");
+        }
+        std::env::set_current_dir(original).unwrap();
+        cleanup(&dir);
+    }
+
+    /// With a git that answers in another language, a clean tree must not
+    /// bring back the work that was already parked in the stash. Runs itself
+    /// again with that git first in PATH, which only the child may have.
+    #[cfg(unix)]
+    #[test]
+    fn a_parked_stash_stays_parked_whatever_language_git_speaks() {
+        use std::os::unix::fs::PermissionsExt;
+        const REPO: &str = "OPENSHIELD_TEST_GERMAN_GIT_REPO";
+        if let Ok(repo) = std::env::var(REPO) {
+            std::env::set_current_dir(&repo).unwrap();
+            assert_eq!(stash_checkpoint("clean").unwrap(), "clean");
+            assert!(!std::path::Path::new("parked.txt").exists());
+            let restored = restore_stash("clean").unwrap();
+            assert_eq!(restored, "Restored clean state");
+            return;
+        }
+        let dir = temp_git_repo();
+        fs::write(format!("{dir}/parked.txt"), "parked").unwrap();
+        let run = |args: &[&str]| Command::new("git").args(args).current_dir(&dir).output();
+        assert!(
+            run(&["stash", "push", "--include-untracked"])
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let bin = tempfile::tempdir().unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let wrapper = bin.path().join("git");
+        fs::write(
+            &wrapper,
+            "#!/bin/sh\nPATH=\"$REAL_PATH\" git \"$@\" > \"$0.out\"; code=$?\n\
+             sed 's/No local changes to save/Keine lokalen Aenderungen/' \"$0.out\"\nexit $code\n",
+        )
+        .unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tools::checkpoint::tests::a_parked_stash_stays_parked_whatever_language_git_speaks",
+            ])
+            .env(REPO, &dir)
+            .env("REAL_PATH", &path)
+            .env("PATH", format!("{}:{path}", bin.path().display()))
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
         cleanup(&dir);
     }
 

@@ -92,8 +92,8 @@ pub struct AppState {
     /// Embedders may opt out explicitly with
     /// [`auth::AuthState::insecure_disabled`] (loopback only, loudly logged).
     pub auth: Option<Arc<auth::AuthState>>,
-    /// Human-in-the-loop approval bridge (M3): pending High/Critical tool
-    /// calls, the `/ws/v1/chat` approval event broadcast, and the WS client
+    /// Human-in-the-loop approval bridge (M3): tool calls held by the
+    /// policy, the `/ws/v1/chat` approval event broadcast, and the WS client
     /// counter that decides whether the human gate engages.
     pub approvals: Arc<approvals::ApprovalsState>,
     /// Swarm engine handle (M5): the engine owned by this API server
@@ -479,13 +479,15 @@ pub async fn serve(state: AppState, addr: &str) -> anyhow::Result<()> {
         result = axum::serve(listener, app) => result,
         signal = crate::mcp::session::termination_signal() => {
             tracing::info!("signal {signal}: shutting down");
-            crate::capabilities::web::close_browser_session();
-            crate::process::kill_all();
             Ok(())
         }
     };
     watcher.abort();
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), state.mcp.release()).await;
+    // MCP servers get a moment to end by themselves. One that is busy with a
+    // call does not, and is killed with the other child processes.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), state.mcp.release()).await;
+    crate::capabilities::web::close_browser_session();
+    crate::process::kill_all();
     result?;
     Ok(())
 }

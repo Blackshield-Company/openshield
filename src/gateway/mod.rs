@@ -85,7 +85,8 @@ pub struct GatewayConfig {
     /// `~/.config/openshield/channels-allowlist.toml`.
     #[serde(default)]
     pub allowlist_path: String,
-    /// When true, a successful `/pair` appends the user id to the allowlist file.
+    /// When true, a successful `/pair` appends the user id to the allowlist
+    /// file. When false, a pairing lasts until `openshield serve` ends.
     #[serde(default = "default_true")]
     pub persist_paired_users: bool,
 }
@@ -101,7 +102,8 @@ pub struct DiscordConfig {
     /// Guild IDs where slash commands should be registered (empty = global).
     #[serde(default)]
     pub guild_ids: Vec<u64>,
-    /// Channel IDs the bot is allowed to respond in (empty = all).
+    /// Guild channels where `/shield` and the threads under them work
+    /// (empty = direct messages only).
     #[serde(default)]
     pub allowed_channels: Vec<u64>,
     /// Require @mention to trigger responses.
@@ -112,7 +114,7 @@ pub struct DiscordConfig {
     /// Default: "!shield" — set to empty string to disable prefix commands.
     #[serde(default = "default_prefix")]
     pub command_prefix: String,
-    /// Max message length before splitting.
+    /// Max message length before splitting (at most Discord's own 2000).
     #[serde(default = "default_max_length")]
     pub max_message_length: usize,
     /// Enable typing indicator while generating.
@@ -126,6 +128,7 @@ pub struct DiscordConfig {
     #[serde(default)]
     pub multi_model_secondary: Vec<String>,
     /// Discord user snowflakes allowed to talk. Empty + enabled = deny all except `/pair`.
+    /// Read when `openshield serve` starts.
     #[serde(default)]
     pub allowed_users: Vec<String>,
     /// `/shield` in a guild channel opens a thread that is the session.
@@ -145,13 +148,15 @@ pub struct TelegramConfig {
     pub enabled: bool,
     #[serde(default)]
     pub bot_token: Option<String>,
-    /// Allowed chat IDs (empty = all).
+    /// Group chats the bot answers in when `dm_only` is off (empty = none;
+    /// direct messages always work).
     #[serde(default)]
     pub allowed_chats: Vec<i64>,
     /// Require commands to start with / (default: false — responds to all messages).
     #[serde(default)]
     pub require_command_prefix: bool,
     /// Telegram user ids allowed to talk. Empty + enabled = deny all except `/pair`.
+    /// Read when `openshield serve` starts.
     #[serde(default)]
     pub allowed_users: Vec<String>,
     /// Ignore group and supergroup chats (MVP default).

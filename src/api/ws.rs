@@ -268,6 +268,40 @@ pub(crate) async fn run_harness_turn(
     }
 }
 
+/// [`run_harness_turn`] on a blocking thread of its own. Events arrive on
+/// the receiver of `h_tx`, which ends with the turn.
+pub(crate) fn spawn_harness_turn(
+    config: crate::config::Config,
+    model: String,
+    session_id: String,
+    message: String,
+    h_tx: mpsc::UnboundedSender<crate::harness::HarnessEvent>,
+    approvals: Arc<crate::api::approvals::ApprovalsState>,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    tokio::task::spawn_blocking(move || {
+        let _work = crate::shutdown::Work::start();
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                let _ = h_tx.send(crate::harness::HarnessEvent::Error(format!(
+                    "failed to start harness runtime: {e}"
+                )));
+                return;
+            }
+        };
+        rt.block_on(run_harness_turn(
+            config, model, session_id, message, h_tx, approvals, stop,
+        ));
+        // A tool that is still running (it timed out, or the turn was
+        // stopped) gets a moment to finish what it is writing.
+        rt.shutdown_timeout(std::time::Duration::from_secs(1));
+    });
+}
+
 /// WS message to client (agent stream — /ws/v1/agent).
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -459,40 +493,32 @@ async fn handle_chat_ws(socket: WebSocket, state: AppState, auth: super::auth::S
                         let model = model.unwrap_or_else(|| config.default_model.clone());
                         let session_id = session.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
-                        // Harness engine + rusqlite MemoryStore are non-Send: the turn
-                        // runs on a blocking thread with a local runtime, streaming
-                        // HarnessEvents back over an unbounded channel.
                         let (h_tx, mut h_rx) =
                             mpsc::unbounded_channel::<crate::harness::HarnessEvent>();
-                        let session_for_engine = session_id.clone();
-                        let approvals = state.approvals.clone();
                         // A message on `stop_tx` (the credential is no
                         // longer accepted) ends the turn. A client that only
                         // lost its connection can read the answer from the
                         // session later, so that turn runs to its end.
                         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-                        tokio::task::spawn_blocking(move || {
-                            let rt = match tokio::runtime::Builder::new_current_thread()
-                                .enable_all()
-                                .build()
-                            {
-                                Ok(rt) => rt,
-                                Err(_) => return,
-                            };
-                            rt.block_on(run_harness_turn(
-                                config,
-                                model,
-                                session_for_engine,
-                                message,
-                                h_tx,
-                                approvals,
-                                async move {
+                        spawn_harness_turn(
+                            config,
+                            model,
+                            session_id.clone(),
+                            message,
+                            h_tx,
+                            state.approvals.clone(),
+                            async move {
+                                let told = async {
                                     if stop_rx.await.is_err() {
                                         std::future::pending::<()>().await;
                                     }
-                                },
-                            ));
-                        });
+                                };
+                                tokio::select! {
+                                    _ = told => {}
+                                    _ = crate::shutdown::requested() => {}
+                                }
+                            },
+                        );
 
                         // Serialize harness events into the typed envelope (§4),
                         // interleaved with approval_req / approval_res from the
@@ -652,6 +678,7 @@ async fn handle_agent_ws(socket: WebSocket, state: AppState, auth: super::auth::
                 };
 
                 let headless_config = crate::headless::HeadlessConfig {
+                    config_dir: state.config_dir.clone(),
                     task: task.clone(),
                     yolo,
                     autonomous: false,
@@ -708,6 +735,10 @@ async fn handle_agent_ws(socket: WebSocket, state: AppState, auth: super::auth::
                         created_at: now.clone(),
                         updated_at: now,
                     });
+                    super::handlers::evict_finished_tasks(
+                        &mut tasks,
+                        super::MAX_TRACKED_AGENT_TASKS,
+                    );
                 }
 
                 // Spawn headless agent in background. A message on

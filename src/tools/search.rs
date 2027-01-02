@@ -1,6 +1,7 @@
 use super::Tool;
 use anyhow::{Context, Result};
 use regex::RegexBuilder;
+use std::borrow::Cow;
 use std::process::Command;
 
 const MAX_SEARCH_OUTPUT_BYTES: usize = 24 * 1024;
@@ -9,13 +10,36 @@ pub struct SearchTool;
 
 pub(crate) struct SearchArgs<'a> {
     pub pattern: String,
-    pub path: &'a str,
-    pub ext: Option<&'a str>,
+    pub path: Cow<'a, str>,
+    pub ext: Option<Cow<'a, str>>,
     pub ignore_case: bool,
 }
 
-/// Read the tool's text form. `Err` is the message for the model.
+/// The fields of a call that stayed JSON because its path has a space in it.
+fn json_fields(args: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+    if !args.trim_start().starts_with('{') {
+        return None;
+    }
+    serde_json::from_str(args).ok()
+}
+
+/// Read the tool's text form, or the JSON call. `Err` is the message for the
+/// model.
 pub(crate) fn parse_search_args(args: &str) -> std::result::Result<SearchArgs<'_>, String> {
+    if let Some(fields) = json_fields(args) {
+        let text = |key: &str| {
+            let value = fields.get(key).and_then(|value| value.as_str())?;
+            (!value.trim().is_empty()).then(|| value.to_string())
+        };
+        if let Some(pattern) = text("query") {
+            return Ok(SearchArgs {
+                pattern,
+                path: Cow::Owned(text("path").unwrap_or_else(|| ".".to_string())),
+                ext: text("ext").map(Cow::Owned),
+                ignore_case: fields.get("ignore_case").and_then(|v| v.as_bool()) == Some(true),
+            });
+        }
+    }
     let parts: Vec<&str> = args.split_whitespace().collect();
     if parts.is_empty() {
         return Err(
@@ -36,14 +60,14 @@ pub(crate) fn parse_search_args(args: &str) -> std::result::Result<SearchArgs<'_
                 let Some(value) = parts.get(index) else {
                     return Err("Missing file type after --ext.".to_string());
                 };
-                ext = Some(value);
+                ext = Some(*value);
             }
             "--path" => {
                 index += 1;
                 let Some(value) = parts.get(index) else {
                     return Err("Missing search path after --path.".to_string());
                 };
-                path = Some(value);
+                path = Some(*value);
             }
             "--ignore-case" | "-i" => ignore_case = true,
             "--" => {
@@ -72,10 +96,26 @@ pub(crate) fn parse_search_args(args: &str) -> std::result::Result<SearchArgs<'_
     let pattern = pattern_parts.join(" ");
     Ok(SearchArgs {
         pattern,
-        path: path.unwrap_or("."),
-        ext,
+        path: Cow::Borrowed(path.unwrap_or(".")),
+        ext: ext.map(Cow::Borrowed),
         ignore_case,
     })
+}
+
+/// Pattern and path of a `grep` call, in its text form or as JSON.
+pub(crate) fn parse_grep_args(args: &str) -> Option<(String, String)> {
+    let (pattern, path) = match json_fields(args) {
+        Some(fields) => {
+            let text = |key: &str| Some(fields.get(key)?.as_str()?.to_string());
+            (text("pattern")?, text("path")?)
+        }
+        None => {
+            let (pattern, path) = args.rsplit_once(' ')?;
+            (pattern.to_string(), path.to_string())
+        }
+    };
+    let (pattern, path) = (pattern.trim(), path.trim());
+    (!pattern.is_empty() && !path.is_empty()).then(|| (pattern.to_string(), path.to_string()))
 }
 
 impl Tool for SearchTool {
@@ -97,6 +137,7 @@ impl Tool for SearchTool {
             Ok(parsed) => parsed,
             Err(message) => return Ok(message),
         };
+        let path = path.as_ref();
         if !std::path::Path::new(path).exists() {
             anyhow::bail!(
                 "Search path does not exist: {}. Use an existing path relative to the current directory, or omit path for '.'.",
@@ -116,7 +157,7 @@ impl Tool for SearchTool {
             cmd.arg("--ignore-case");
         }
         if let Some(e) = ext {
-            cmd.arg("--type").arg(e);
+            cmd.arg("--type").arg(e.as_ref());
         }
         // `--regexp` and `--` keep a pattern or path that starts with '-' from
         // being read as a ripgrep flag (`--pre=<cmd>` would run a program).
@@ -151,6 +192,9 @@ fn format_search_result(
     match status {
         Some(0) => {}
         Some(1) => return Ok(format!("No matches found for '{pattern}' in {path}")),
+        // ripgrep also exits with 2 when it could not read some of the files.
+        // What it found in the others still counts; stderr is added below.
+        Some(2) if !stdout.is_empty() => {}
         Some(code) => anyhow::bail!("Search failed with exit code {code}: {}", stderr.trim()),
         None => anyhow::bail!("Search process terminated without an exit code"),
     }
@@ -185,7 +229,8 @@ fn format_search_result(
 impl SearchTool {
     fn fallback_to_grep(&self, pattern: &str, path: &str) -> Result<String> {
         let grep = GrepTool;
-        let result = grep.execute(&format!("{} {}", pattern, path))?;
+        let result =
+            grep.execute(&serde_json::json!({ "pattern": pattern, "path": path }).to_string())?;
         Ok(format!(
             "[Note: ripgrep (rg) not found, using internal grep fallback]\n{}",
             result
@@ -205,14 +250,10 @@ impl Tool for GrepTool {
     }
 
     fn execute(&self, args: &str) -> Result<String> {
-        let Some((pattern, path)) = args.rsplit_once(' ') else {
+        let Some((pattern, path)) = parse_grep_args(args) else {
             return Ok("Usage: grep <pattern> <path>".to_string());
         };
-        let pattern = pattern.trim();
-        let path = path.trim();
-        if pattern.is_empty() || path.is_empty() {
-            return Ok("Usage: grep <pattern> <path>".to_string());
-        }
+        let (pattern, path) = (pattern.as_str(), path.as_str());
         if !std::path::Path::new(path).exists() {
             anyhow::bail!("Search path does not exist: {}", path);
         }
@@ -294,6 +335,39 @@ mod tests {
         let error = format_search_result("needle", "missing", Some(2), "", "bad path");
         assert!(error.is_err());
         assert!(error.unwrap_err().to_string().contains("bad path"));
+    }
+
+    #[test]
+    fn an_unreadable_file_does_not_hide_the_matches() {
+        let found = format_search_result(
+            "n",
+            ".",
+            Some(2),
+            "a.txt:1:n\n",
+            "rg: ./db: Permission denied (os error 13)",
+        )
+        .unwrap();
+        assert!(found.contains("a.txt:1:n"), "{found}");
+        assert!(found.contains("Permission denied"), "{found}");
+    }
+
+    #[test]
+    fn a_folder_with_a_space_in_its_name_is_searched() {
+        let dir = temp_dir();
+        let folder = format!("{dir}/My Project");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(format!("{folder}/a.rs"), "needle here\n").unwrap();
+        for (tool, key) in [("search", "query"), ("grep", "pattern")] {
+            let call = serde_json::json!({ key: "needle here", "path": folder }).to_string();
+            let args = crate::tools::normalize_tool_args(tool, &call);
+            let out = match tool {
+                "search" => SearchTool.execute(&args),
+                _ => GrepTool.execute(&args),
+            }
+            .unwrap();
+            assert!(out.contains("a.rs:1:needle here"), "{tool}: {out}");
+        }
+        cleanup(&dir);
     }
 
     #[test]

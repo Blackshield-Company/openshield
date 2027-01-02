@@ -25,7 +25,7 @@
 //!   /pr         — Create a pull request
 //!   /review     — Request code review
 //!   /lint       — Run linter on changed files
-//!   /yolo       — Toggle yolo mode (auto-approve all)
+//!   /yolo       — Toggle yolo mode (ask only for sudo and sensitive paths)
 
 use std::collections::HashMap;
 
@@ -299,6 +299,8 @@ impl SlashRegistry {
                             setting: "ctx_clear".to_string(),
                             value: true,
                         }
+                    } else if trimmed == "unpin" {
+                        SlashResult::Error("Usage: /unpin <path>".to_string())
                     } else if let Some(rest) = trimmed.strip_prefix("unpin ") {
                         SlashResult::Prompt(format!("__ctx_unpin__ {}", rest))
                     } else {
@@ -657,7 +659,7 @@ impl SlashRegistry {
             SlashCommand {
                 name: "yolo",
                 aliases: &["auto", "approve-all"],
-                description: "Toggle yolo mode (auto-approve all tools)",
+                description: "Toggle yolo mode (run tools without asking, except sudo and sensitive paths)",
                 usage: "/yolo",
                 category: SlashCategory::Agent,
                 requires_args: false,
@@ -808,9 +810,10 @@ impl SlashRegistry {
                 handler: |args| {
                     let level = args.trim().to_lowercase();
                     match level.as_str() {
-                        "low" | "medium" | "high" | "xhigh" => {
-                            SlashResult::SwitchMode(format!("effort:{}", level))
-                        }
+                        "low" | "medium" | "high" | "xhigh" => SlashResult::Toggle {
+                            setting: format!("effort:{}", level),
+                            value: true,
+                        },
                         _ => {
                             SlashResult::Error("Usage: /effort <low|medium|high|xhigh>".to_string())
                         }
@@ -851,10 +854,7 @@ impl SlashRegistry {
                 usage: "/archive",
                 category: SlashCategory::Session,
                 requires_args: false,
-                handler: |_args| SlashResult::Toggle {
-                    setting: "archive_session".to_string(),
-                    value: true,
-                },
+                handler: |_args| SlashResult::Handled,
             },
             SlashCommand {
                 name: "unarchive",
@@ -867,10 +867,7 @@ impl SlashRegistry {
                     if args.is_empty() {
                         SlashResult::Error("Usage: /unarchive <session-id>".to_string())
                     } else {
-                        SlashResult::Toggle {
-                            setting: format!("unarchive_session:{}", args),
-                            value: true,
-                        }
+                        SlashResult::Handled
                     }
                 },
             },
@@ -961,11 +958,13 @@ impl SlashRegistry {
         let cmd = self.commands.get(*cmd_name)?;
         // `/safe` and `/fullsend` are the two settings of `/mode`: the alias
         // itself says which one is meant.
-        let args = if cmd.name == "mode" && args.is_empty() && *cmd_name != "mode" {
-            cmd_name
-        } else {
-            args
-        };
+        // `/unpin <path>` is `/ctx unpin <path>` in the same way.
+        if cmd.name == "mode" && args.is_empty() && *cmd_name != "mode" {
+            return Some((cmd.handler)(cmd_name));
+        }
+        if cmd.name == "ctx" && *cmd_name == "unpin" {
+            return Some((cmd.handler)(&format!("unpin {args}")));
+        }
         Some((cmd.handler)(args))
     }
 
@@ -1163,5 +1162,33 @@ mod tests {
         assert!(
             matches!(result, Some(SlashResult::Toggle { setting, .. }) if setting == "yolo_flip")
         );
+    }
+
+    #[test]
+    fn commands_reach_the_handler_that_does_the_work() {
+        let registry = SlashRegistry::new();
+        // The interface sets the level from an `effort:` toggle, and archives
+        // where it handles commands itself.
+        assert!(matches!(
+            registry.execute("/effort low"),
+            Some(SlashResult::Toggle { setting, .. }) if setting == "effort:low"
+        ));
+        for command in ["/archive", "/unarchive some-id"] {
+            assert!(
+                matches!(registry.execute(command), Some(SlashResult::Handled)),
+                "{command}"
+            );
+        }
+        for command in ["/unpin src/a.rs", "/ctx unpin src/a.rs"] {
+            assert!(
+                matches!(registry.execute(command),
+                    Some(SlashResult::Prompt(p)) if p == "__ctx_unpin__ src/a.rs"),
+                "{command}"
+            );
+        }
+        assert!(matches!(
+            registry.execute("/unpin"),
+            Some(SlashResult::Error(_))
+        ));
     }
 }

@@ -659,8 +659,28 @@ pub fn write_pack(path: &Path, pack: &SharePack) -> Result<()> {
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
     let json = serde_json::to_string_pretty(pack).context("failed to serialize share pack")?;
-    std::fs::write(path, json).with_context(|| format!("failed to write {}", path.display()))?;
-    Ok(())
+    write_owner_only(path, json.as_bytes())
+        .with_context(|| format!("failed to write {}", path.display()))
+}
+
+/// A pack holds a whole conversation: owner-only, like memory.db.
+fn write_owner_only(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // `mode` counts for new files only.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)
 }
 
 /// Scan a pack for leftover secret material. Returns the number of hits.

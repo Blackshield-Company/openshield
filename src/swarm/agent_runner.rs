@@ -105,13 +105,16 @@ impl AgentRunner {
         )
         .unwrap_or_else(|e| {
             tracing::warn!(
-                "Failed to initialize security engine for swarm agent: {}. Using default.",
+                "Failed to initialize security engine for swarm agent: {}. \
+                 Its tool calls are refused.",
                 e
             );
-            crate::security::SecurityEngine::new(crate::security::SecurityConfig::default())
-                .unwrap_or_else(|_| {
-                    panic!("Failed to create default security engine for swarm agent");
-                })
+            // Not the defaults: they allow more than the user's rules may.
+            let mut rules = crate::security::SecurityConfig::ask_for_everything();
+            rules.choose_sandbox("off");
+            crate::security::SecurityEngine::new(rules).unwrap_or_else(|_| {
+                panic!("Failed to create default security engine for swarm agent");
+            })
         });
 
         Self {
@@ -492,37 +495,46 @@ const MAX_REVIEWED_BYTES: usize = 24_000;
 /// Read a reviewer's answer: `(approved, what it said after the verdict)`.
 ///
 /// Models decorate the verdict ("**APPROVED**: …", "Verdict: REJECTED"), so
-/// the first of the two words in the text decides. "NOT APPROVED" and
-/// "DISAPPROVED" are rejections, and an answer with neither word is one too:
-/// work is not accepted on an answer that never says so.
+/// the first line that starts with one of the two words decides, after
+/// markup and a "Verdict:" label. The words elsewhere say nothing: "cannot
+/// be approved" is not an approval. An answer without a verdict line is a
+/// rejection: work is not accepted on an answer that never says so.
 pub(crate) fn parse_verdict(answer: &str) -> (bool, String) {
-    let upper = answer.to_uppercase();
-    let approved_at = upper
-        .match_indices("APPROVED")
-        .map(|(at, _)| at)
-        .find(|at| {
-            let before = &upper[..*at];
-            // "DISAPPROVED", "UNAPPROVED".
-            let glued = before.chars().next_back().is_some_and(char::is_alphabetic);
-            let negated = before.trim_end().ends_with("NOT") || before.trim_end().ends_with("N'T");
-            !glued && !negated
-        });
-    let rejected_at = upper.find("REJECTED");
-    let (approved, verdict_end) = match (approved_at, rejected_at) {
-        (Some(a), Some(r)) if a < r => (true, a + "APPROVED".len()),
-        (Some(a), None) => (true, a + "APPROVED".len()),
-        (_, Some(r)) => (false, r + "REJECTED".len()),
-        (None, None) => (false, 0),
+    let trim = |text: &str| -> String {
+        text.trim_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ':' | '*' | '-' | '_' | '.' | '#' | '>' | '`')
+        })
+        .to_string()
     };
-    // Uppercasing can change byte lengths in a few scripts; fall back to
-    // the whole answer when the position does not fit the original.
-    let rest = answer
-        .get(verdict_end..)
-        .unwrap_or(answer)
-        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ':' | '*' | '-' | '_' | '.'))
-        .trim();
-    let feedback = if rest.is_empty() { answer.trim() } else { rest };
-    (approved, feedback.to_string())
+    let starts = |text: &str, word: &str| {
+        text.get(..word.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(word))
+            && !text[word.len()..].starts_with(char::is_alphabetic)
+    };
+    let mut rest = answer;
+    while !rest.is_empty() {
+        let (line, after) = rest.split_once('\n').unwrap_or((rest, ""));
+        let mut line = trim(line);
+        for label in ["final verdict", "verdict", "decision"] {
+            if starts(&line, label) {
+                line = trim(&line[label.len()..]);
+                break;
+            }
+        }
+        for (word, approved) in [("APPROVED", true), ("REJECTED", false)] {
+            if starts(&line, word) {
+                let said = trim(&format!("{}\n{after}", trim(&line[word.len()..])));
+                let said = if said.is_empty() {
+                    answer.trim().to_string()
+                } else {
+                    said
+                };
+                return (approved, said);
+            }
+        }
+        rest = after;
+    }
+    (false, answer.trim().to_string())
 }
 
 /// Build a provider for a swarm agent from global config.
@@ -586,6 +598,16 @@ mod verdict_tests {
                 "DISAPPROVED: wrong approach",
             ),
             ("It isn't approved yet.", false, "It isn't approved yet."),
+            (
+                "This work cannot be approved: it deletes data",
+                false,
+                "This work cannot be approved: it deletes data",
+            ),
+            (
+                "Not yet approved: missing tests",
+                false,
+                "Not yet approved: missing tests",
+            ),
             (
                 "Looks fine to me overall.",
                 false,

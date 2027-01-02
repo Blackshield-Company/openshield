@@ -321,14 +321,18 @@ async fn check_providers() -> CheckResult {
     }
 }
 
-async fn check_memory_db() -> CheckResult {
-    // The database the config points at, which need not be the default one.
-    let db_path = match crate::config::Config::load_or_default() {
+/// The database the config points at, which need not be the default one.
+fn memory_db_path() -> std::path::PathBuf {
+    match crate::config::Config::load_or_default() {
         Ok(config) => config.memory_db_path,
         Err(_) => crate::paths::data_dir()
             .unwrap_or_else(|| std::path::PathBuf::from(".").join("openshield"))
             .join("memory.db"),
-    };
+    }
+}
+
+async fn check_memory_db() -> CheckResult {
+    let db_path = memory_db_path();
 
     if !db_path.exists() {
         return CheckResult::warning(
@@ -608,10 +612,10 @@ async fn try_fix(component: &str) -> Result<String> {
             write_default_config(&config_path)
         }
         "Memory DB" => {
-            let data_dir = crate::paths::data_dir()
-                .unwrap_or_else(|| std::path::PathBuf::from(".").join("openshield"));
-            std::fs::create_dir_all(&data_dir)?;
-            let db_path = data_dir.join("memory.db");
+            let db_path = memory_db_path();
+            if let Some(parent) = db_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
             crate::memory::MemoryStore::new(&db_path)
                 .context("Failed to initialize memory database")?;
             Ok(format!(

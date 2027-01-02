@@ -51,7 +51,7 @@ pub enum HeatrunCli {
         /// Per-run wall-clock limit in seconds.
         #[arg(long, default_value_t = 900)]
         timeout: u64,
-        /// Max agent turns passed to the harness.
+        /// Max model requests for openshield. Opencode gets no such limit.
         #[arg(long, default_value_t = 60)]
         max_turns: u64,
         /// Output directory (default: ./heatrun-out).

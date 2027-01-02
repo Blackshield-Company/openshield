@@ -787,31 +787,16 @@ Use `/help` for the full slash command list.
                         return Ok(());
                     }
 
-                    if let Some(tool) = find_tool(tool_name) {
-                        let _ = reply_tx.send(format!("🔧 Executing `{} {}`...", tool_name, args));
-                        match tool.execute(args) {
-                            Ok(result) => {
-                                let display = if result.len() > 1800 {
-                                    format!(
-                                        "{}\n\n... (truncated)",
-                                        crate::utils::truncate_str(&result, 1800)
-                                    )
-                                } else {
-                                    result
-                                };
-                                let _ =
-                                    reply_tx.send(format!("✅ **Result:**\n```\n{}\n```", display));
-                            }
-                            Err(e) => {
-                                let _ = reply_tx.send(format!("❌ Tool error: {}", e));
-                            }
-                        }
+                    let result = run_checked_tool(tool_name, args);
+                    let display = if result.len() > 1800 {
+                        format!(
+                            "{}\n\n... (truncated)",
+                            crate::utils::truncate_str(&result, 1800)
+                        )
                     } else {
-                        let _ = reply_tx.send(format!(
-                            "❌ Unknown tool: `{}`. Use `/tools` to list available tools.",
-                            tool_name
-                        ));
-                    }
+                        result
+                    };
+                    let _ = reply_tx.send(format!("**Result:**\n```\n{}\n```", display));
                 }
 
                 // ─── Memory ───
@@ -1243,41 +1228,38 @@ Use `/help` for the full slash command list.
 
         let tool_name = parts[0].trim();
         let args = parts.get(1).unwrap_or(&"").trim();
+        Some(run_checked_tool(tool_name, args))
+    }
+}
 
-        // Security gate — apply security checks before executing any tool
-        let security = match crate::security::SecurityEngine::new(
-            crate::security::SecurityConfig::load_or_default_logged(),
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                return Some(format!(
-                    "🔒 Security engine failed for tool '{}': {}",
-                    tool_name, e
-                ));
-            }
-        };
-
-        match security.check_tool_call(tool_name, args) {
-            crate::security::SecurityDecision::Allow => {}
-            crate::security::SecurityDecision::RequireApproval { reason, .. } => {
-                return Some(format!(
-                    "🔒 Tool '{}' requires approval: {}",
-                    tool_name, reason
-                ));
-            }
-            crate::security::SecurityDecision::Deny { reason } => {
-                return Some(format!("🚫 Tool '{}' blocked: {}", tool_name, reason));
-            }
+/// Run a tool if the security rules allow it as it is. Nobody can answer an
+/// approval request here, so a call that needs one is not run.
+fn run_checked_tool(tool_name: &str, args: &str) -> String {
+    let security = match crate::security::SecurityEngine::new(
+        crate::security::SecurityConfig::load_or_default_logged(),
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            return format!("🔒 Security engine failed for tool '{}': {}", tool_name, e);
         }
+    };
 
-        if let Some(tool) = find_tool(tool_name) {
-            match tool.execute(args) {
-                Ok(result) => Some(result),
-                Err(e) => Some(format!("Tool error: {}", e)),
-            }
-        } else {
-            Some(format!("Unknown tool: {}", tool_name))
+    match security.check_tool_call(tool_name, args) {
+        crate::security::SecurityDecision::Allow => {}
+        crate::security::SecurityDecision::RequireApproval { reason, .. } => {
+            return format!("🔒 Tool '{}' requires approval: {}", tool_name, reason);
         }
+        crate::security::SecurityDecision::Deny { reason } => {
+            return format!("🚫 Tool '{}' blocked: {}", tool_name, reason);
+        }
+    }
+
+    match find_tool(tool_name) {
+        // The form the check above judged.
+        Some(tool) => tool
+            .execute(&crate::tools::normalize_tool_args(tool_name, args))
+            .unwrap_or_else(|e| format!("Tool error: {}", e)),
+        None => format!("Unknown tool: {}", tool_name),
     }
 }
 
@@ -1455,5 +1437,13 @@ mod tests {
 
         send_keyword(&mut router, "!MuLtI").await;
         assert!(router.channel_states.get_or_create(42).multi_model_enabled);
+    }
+
+    #[test]
+    fn a_tool_that_needs_approval_is_not_run() {
+        let said = run_checked_tool("terminal", "sudo true");
+        assert!(said.starts_with(['🔒', '🚫']), "{said}");
+        let said = run_checked_tool("fs", r#"{"operation":"stat","path":"Cargo.toml"}"#);
+        assert!(said.contains("bytes"), "{said}");
     }
 }

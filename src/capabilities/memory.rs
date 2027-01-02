@@ -1,7 +1,7 @@
 //! Memory capabilities — persistent memory, session search, context engine.
 
 use anyhow::{Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::tools::Tool;
 
@@ -20,14 +20,8 @@ impl Tool for MemoryTool {
         let trimmed = args.trim();
         if trimmed.starts_with("--add ") {
             let content = trimmed.strip_prefix("--add ").unwrap_or("").trim();
-            let target = if content.contains("--target ") {
-                let parts: Vec<&str> = content.split("--target").collect();
-                let target = parts.get(1).map(|s| s.trim()).unwrap_or("memory");
-                (parts.first().unwrap_or(&"").trim(), target)
-            } else {
-                (content, "memory")
-            };
-            save_memory(target.0, target.1)
+            let (content, target) = split_target(content);
+            save_memory(&memory_dir()?, content, target)
         } else if trimmed.starts_with("--search ") {
             let query = trimmed.strip_prefix("--search ").unwrap_or("").trim();
             search_memories(query)
@@ -51,12 +45,32 @@ fn memory_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn save_memory(content: &str, target: &str) -> Result<String> {
-    let dir = memory_dir()?;
+/// The text to save and what it is about. Only a `--target` at the very end,
+/// with one plain word after it, is the option; the word becomes part of a
+/// file name.
+fn split_target(content: &str) -> (&str, &str) {
+    match content.rsplit_once("--target ") {
+        Some((text, target))
+            if !target.trim().is_empty()
+                && target
+                    .trim()
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) =>
+        {
+            (text.trim(), target.trim())
+        }
+        _ => (content, "memory"),
+    }
+}
+
+fn save_memory(dir: &Path, content: &str, target: &str) -> Result<String> {
+    // Several can be saved within one second.
+    let id = uuid::Uuid::new_v4().simple().to_string();
     let filename = format!(
-        "{}_{}.md",
+        "{}_{}_{}.md",
         target,
-        chrono::Utc::now().format("%Y%m%d_%H%M%S")
+        chrono::Utc::now().format("%Y%m%d_%H%M%S"),
+        &id[..8]
     );
     let path = dir.join(&filename);
 
@@ -209,5 +223,36 @@ impl Tool for ContextEngineTool {
 
         result.push_str("\nNote: Context engine manages token budgets, skill injection, and memory retrieval for optimal model context.");
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memories_saved_in_the_same_second_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        for text in ["one", "two", "three"] {
+            save_memory(dir.path(), text, "user").unwrap();
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn only_a_final_target_option_is_one() {
+        assert_eq!(
+            split_target("likes tea --target user"),
+            ("likes tea", "user")
+        );
+        assert_eq!(split_target("likes tea"), ("likes tea", "memory"));
+        let about = "builds use --target wasm32 with cargo";
+        assert_eq!(
+            split_target(&format!("{about} --target user")),
+            (about, "user")
+        );
+        assert_eq!(split_target(about), (about, "memory"));
+        let outside = "x --target ../../elsewhere";
+        assert_eq!(split_target(outside), (outside, "memory"));
     }
 }

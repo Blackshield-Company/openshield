@@ -292,6 +292,11 @@ fn signal_tree(pid: u32, signal: Signal) {
 fn signal_tree(pid: u32, _signal: Signal) {
     let _ = Command::new("taskkill")
         .args(["/F", "/T", "/PID", &pid.to_string()])
+        // It reports every process it ends, which would land on the screen of
+        // the TUI and in the output of a JSON run.
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status();
 }
 

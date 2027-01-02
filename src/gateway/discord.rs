@@ -8,9 +8,9 @@ use std::sync::{Arc, OnceLock};
 use anyhow::{Context, Result};
 use serenity::all::{
     ButtonStyle, ChannelId, ChannelType, CommandInteraction, ComponentInteraction, CreateActionRow,
-    CreateButton, CreateCommand, CreateCommandOption, CreateInteractionResponse,
-    CreateInteractionResponseFollowup, CreateInteractionResponseMessage, CreateMessage,
-    CreateThread, EditMessage, GatewayIntents, Interaction, Ready,
+    CreateAllowedMentions, CreateButton, CreateCommand, CreateCommandOption,
+    CreateInteractionResponse, CreateInteractionResponseFollowup, CreateInteractionResponseMessage,
+    CreateMessage, CreateThread, EditMessage, GatewayIntents, Interaction, Ready,
 };
 use serenity::async_trait;
 use serenity::client::{Context as SerenityContext, EventHandler};
@@ -24,12 +24,16 @@ use tracing::{error, info, warn};
 use crate::config::Config;
 use crate::gateway::adapter::{
     ApprovalHandle, ApprovalView, ChannelAdapter, Destination, Inbound, InboundKind, Outbound,
+    PermanentFailure, approval_messages,
 };
 use crate::gateway::parse::{
     BuiltinCommand, ButtonDecision, encode_approval_button, parse_approval_button,
     parse_text_command,
 };
 use crate::gateway::platform::Platform;
+
+/// Discord's limit for one message.
+const MAX_MESSAGE_UNITS: usize = 2000;
 
 /// Shared HTTP client, set when the Gateway is ready.
 type HttpSlot = Arc<OnceLock<Arc<Http>>>;
@@ -59,7 +63,7 @@ impl DiscordAdapter {
             guild_ids: dc.guild_ids.clone(),
             allowed_channels: dc.allowed_channels.clone(),
             thread_per_session: dc.thread_per_session,
-            max_message_length: dc.max_message_length.max(1),
+            max_message_length: dc.max_message_length.clamp(1, MAX_MESSAGE_UNITS),
             typing_indicator: dc.typing_indicator,
             max_inbound_bytes: dc.max_inbound_bytes.max(1),
             http: Arc::new(OnceLock::new()),
@@ -142,7 +146,8 @@ impl ChannelAdapter for DiscordAdapter {
         info!("Discord adapter starting (Gateway websocket)");
         tokio::select! {
             result = client.start() => {
-                result.context("Discord client error")?;
+                result.map_err(start_error)?;
+                anyhow::bail!("the Discord connection ended");
             }
             _ = shutdown.changed() => {
                 info!("Discord adapter shutting down");
@@ -162,7 +167,7 @@ impl ChannelAdapter for DiscordAdapter {
             .context("invalid discord channel id")?;
         for chunk in super::adapter::split_message(&msg.text, self.max_message_length) {
             channel_id
-                .say(&http, &chunk)
+                .send_message(&http, quiet_message(chunk))
                 .await
                 .context("sending Discord message")?;
         }
@@ -182,6 +187,13 @@ impl ChannelAdapter for DiscordAdapter {
             .and_then(|s| s.parse::<u64>().ok())
             .map(ChannelId::new)
             .context("invalid discord channel id")?;
+        let (before, card) = approval_messages(req, format_approval, MAX_MESSAGE_UNITS)?;
+        for part in before {
+            channel_id
+                .send_message(&http, quiet_message(part))
+                .await
+                .context("sending the call to approve")?;
+        }
         let row = CreateActionRow::Buttons(vec![
             CreateButton::new(encode_approval_button(ButtonDecision::Approve, &req.id))
                 .label("Approve")
@@ -197,12 +209,7 @@ impl ChannelAdapter for DiscordAdapter {
             .style(ButtonStyle::Secondary),
         ]);
         let sent = channel_id
-            .send_message(
-                &http,
-                CreateMessage::new()
-                    .content(format_approval(req))
-                    .components(vec![row]),
-            )
+            .send_message(&http, quiet_message(card).components(vec![row]))
             .await
             .context("sending Discord approval card")?;
         Ok(ApprovalHandle {
@@ -254,6 +261,33 @@ impl ChannelAdapter for DiscordAdapter {
     }
 }
 
+/// A message that pings nobody: "@everyone" in the text of a model or a tool
+/// is only text.
+fn quiet_message(text: String) -> CreateMessage {
+    CreateMessage::new()
+        .content(text)
+        .allowed_mentions(CreateAllowedMentions::new())
+}
+
+/// Failures that repeat until the operator changes something. Discord takes
+/// a token away that keeps on connecting in vain.
+fn start_error(e: serenity::Error) -> anyhow::Error {
+    use serenity::gateway::GatewayError;
+    let permanent = match &e {
+        serenity::Error::Http(http) if http.status_code().is_some_and(|s| s.as_u16() == 401) => {
+            "Discord refused the bot token"
+        }
+        serenity::Error::Gateway(
+            GatewayError::InvalidAuthentication | GatewayError::NoAuthentication,
+        ) => "Discord refused the bot token",
+        serenity::Error::Gateway(GatewayError::DisallowedGatewayIntents) => {
+            "Discord refused the connection: turn on the Message Content intent for the bot"
+        }
+        _ => return anyhow::Error::new(e).context("Discord client error"),
+    };
+    PermanentFailure(permanent).into()
+}
+
 fn format_approval(req: &ApprovalView) -> String {
     if let Some(decision) = &req.decision {
         return format!("Approval {} — {decision}", req.id);
@@ -299,6 +333,27 @@ impl EventHandler for Handler {
         }
         let is_dm = msg.guild_id.is_none();
         let channel_id = msg.channel_id.get();
+        let command = parse_text_command(&msg.content);
+        // A pairing code posted in a guild is visible to everybody there. The
+        // supervisor revokes it, also in channels the bot is not used in.
+        if let Some(BuiltinCommand::Pair { code }) = &command
+            && !is_dm
+        {
+            let inbound = Inbound {
+                platform: Platform::Discord,
+                kind: InboundKind::Pair { code: code.clone() },
+                user_id: msg.author.id.get().to_string(),
+                username: msg.author.name.clone(),
+                dest: session_dest(channel_id, None, Some(msg.id.get().to_string())),
+                attachments: Vec::new(),
+                raw_message_id: Some(msg.id.get().to_string()),
+                is_dm,
+            };
+            if let Err(e) = self.event_tx.send(inbound).await {
+                error!("Failed to enqueue Discord message: {e}");
+            }
+            return;
+        }
         // Guild messages are only read in allowed channels and in threads
         // under them; the supervisor still enforces the user allowlist.
         // Nothing allowed → no REST lookup for every guild message.
@@ -322,18 +377,18 @@ impl EventHandler for Handler {
         if !is_dm && !in_thread {
             return;
         }
-        if self.adapter.typing_indicator {
+        if self.adapter.typing_indicator
+            && self.adapter.user_allowed(&msg.author.id.get().to_string())
+        {
             let _ = msg.channel_id.broadcast_typing(&ctx.http).await;
         }
 
-        let text = msg.content.clone();
-        let kind = if let Some(cmd) = parse_text_command(&text) {
-            match cmd {
-                BuiltinCommand::Pair { code } => InboundKind::Pair { code },
-                other => InboundKind::Command(other),
-            }
-        } else {
-            InboundKind::Message { text }
+        let kind = match command {
+            Some(BuiltinCommand::Pair { code }) => InboundKind::Pair { code },
+            Some(other) => InboundKind::Command(other),
+            None => InboundKind::Message {
+                text: msg.content.clone(),
+            },
         };
 
         let dest = session_dest(
@@ -432,6 +487,33 @@ async fn handle_slash(
     let is_dm = command.guild_id.is_none();
     let parent_id = command.channel_id.get();
 
+    // /pair works in direct messages only. The options of a command used in a
+    // guild can be seen there, so the supervisor revokes the code.
+    if name == "pair" && !is_dm {
+        let inbound = Inbound {
+            platform: Platform::Discord,
+            kind: InboundKind::Pair { code: arg("code") },
+            user_id: command.user.id.get().to_string(),
+            username: command.user.name.clone(),
+            dest: session_dest(parent_id, None, None),
+            attachments: vec![],
+            raw_message_id: None,
+            is_dm,
+        };
+        if let Err(e) = tx.send(inbound).await {
+            error!("Failed to enqueue Discord slash command: {e}");
+        }
+        let _ = command
+            .create_followup(
+                &ctx.http,
+                CreateInteractionResponseFollowup::new()
+                    .content("Pairing is only allowed in a direct message.")
+                    .ephemeral(true),
+            )
+            .await;
+        return;
+    }
+
     // Same channel rule as messages: slash commands in guild channels that
     // are not allowed (or threads outside them) are refused before a thread
     // is opened or anything is queued.
@@ -468,29 +550,20 @@ async fn handle_slash(
         return;
     }
 
-    // /pair is DM only — the supervisor also enforces this, but reject early.
-    if name == "pair" && !is_dm {
-        let _ = command
-            .create_followup(
-                &ctx.http,
-                CreateInteractionResponseFollowup::new()
-                    .content("Pairing is only allowed in a direct message.")
-                    .ephemeral(true),
-            )
-            .await;
-        return;
-    }
-
     // /shield in a guild channel opens a thread that becomes the session.
     // Used inside a session thread, a command is about that thread: it
     // must reach the session the thread's messages use (`/new` and
     // `/status` once looked at another one), and `/shield` there continues
     // the thread instead of trying to open a thread inside a thread.
+    let mut working = "Working…".to_string();
     let dest = if in_thread {
         session_dest(parent_id, Some(parent_id), None)
     } else if name == "shield" && !is_dm && adapter.thread_per_session {
         match open_session_thread(ctx, command).await {
-            Ok(thread) => session_dest(parent_id, Some(thread), None),
+            Ok(thread) => {
+                working = format!("Working in <#{thread}>…");
+                session_dest(parent_id, Some(thread), None)
+            }
             Err(e) => {
                 let _ = command
                     .create_followup(
@@ -549,7 +622,7 @@ async fn handle_slash(
     let _ = command
         .create_followup(
             &ctx.http,
-            CreateInteractionResponseFollowup::new().content("Working…"),
+            CreateInteractionResponseFollowup::new().content(working),
         )
         .await;
 }
@@ -581,18 +654,27 @@ async fn open_session_thread(ctx: &SerenityContext, command: &CommandInteraction
         command.user.name.chars().take(16).collect::<String>()
     );
     let builder = CreateThread::new(name).kind(ChannelType::PrivateThread);
-    match command.channel_id.create_thread(&ctx.http, builder).await {
-        Ok(thread) => Ok(thread.id.get()),
-        Err(_) => {
-            let public = CreateThread::new("openshield").kind(ChannelType::PublicThread);
-            let thread = command
-                .channel_id
-                .create_thread(&ctx.http, public)
-                .await
-                .context("creating public session thread")?;
-            Ok(thread.id.get())
+    if let Ok(thread) = command.channel_id.create_thread(&ctx.http, builder).await {
+        // Only its members see a private thread, and the bot opened this one.
+        match thread
+            .id
+            .add_thread_member(&ctx.http, command.user.id)
+            .await
+        {
+            Ok(()) => return Ok(thread.id.get()),
+            Err(e) => {
+                warn!("could not add the user to a private thread: {e}");
+                let _ = thread.id.delete(&ctx.http).await;
+            }
         }
     }
+    let public = CreateThread::new("openshield").kind(ChannelType::PublicThread);
+    let thread = command
+        .channel_id
+        .create_thread(&ctx.http, public)
+        .await
+        .context("creating public session thread")?;
+    Ok(thread.id.get())
 }
 
 async fn register_slash_commands(ctx: &SerenityContext, adapter: &DiscordAdapter) -> Result<()> {
@@ -728,6 +810,26 @@ mod tests {
         assert!(a.channel_allowed(5, true, None), "DMs are allowed");
         let none = adapter(vec![]);
         assert!(!none.channel_allowed(77, false, Some(10)));
+    }
+
+    #[test]
+    fn messages_fit_and_ping_nobody() {
+        let mut config = Config::default();
+        config.gateway.discord.max_message_length = 6000;
+        assert_eq!(DiscordAdapter::new(config).max_message_length, 2000);
+
+        let sent = serde_json::to_value(quiet_message("@everyone hi".into())).unwrap();
+        assert_eq!(sent["content"], "@everyone hi");
+        assert_eq!(sent["allowed_mentions"]["parse"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn only_a_refusal_is_permanent() {
+        use serenity::gateway::GatewayError;
+        let refused = serenity::Error::Gateway(GatewayError::DisallowedGatewayIntents);
+        assert!(start_error(refused).is::<PermanentFailure>());
+        let lost = serenity::Error::Gateway(GatewayError::ReconnectFailure);
+        assert!(!start_error(lost).is::<PermanentFailure>());
     }
 
     #[test]

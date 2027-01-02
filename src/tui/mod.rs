@@ -40,19 +40,34 @@ mod syntax_highlight;
 mod thinking;
 mod tool_parsing;
 
-pub(crate) use chat::{detect_high_confidence_suggestion, handle_user_tool_invocation};
+pub(crate) use chat::handle_user_tool_invocation;
 pub(crate) use render::draw_ui;
 pub(crate) use stream::{
     AgentStreamState, SecondaryResponse, StreamEvent, ToolResultEntry, apply_stream_event,
 };
 pub(crate) use thinking::emergency_truncate_messages;
 pub(crate) use tool_parsing::{
-    InlineToolRender, build_inline_tool_render, extract_args_from_json, generate_edit_diff,
-    is_edit_tool, parse_embedded_tools, strip_think_tags, strip_tool_lines,
+    InlineToolRender, build_inline_tool_render, extract_args_from_json, is_edit_tool,
+    parse_embedded_tools, strip_think_tags, strip_tool_lines,
 };
 
 #[allow(dead_code)]
 const MAX_CONTEXT_MESSAGES: usize = 5;
+/// The keys that do something, for `help` and Ctrl+K.
+const KEYS: &str = "\
+• Ctrl+C            — Stop the running answer; twice: quit
+• Ctrl+D / Esc      — Quit
+• Ctrl+P            — Command palette
+• Ctrl+K            — This list
+• Ctrl+A            — Toggle autonomous mode
+• Ctrl+Y            — Copy last assistant response
+• Ctrl+V            — Attach an image from the clipboard
+• Ctrl+T            — Cycle theme
+• Ctrl+W            — Toggle swarm mode
+• ↑ / ↓             — Input history
+• Shift+Enter       — New line in input
+• PgUp / PgDn       — Scroll";
+
 const TICK_RATE: Duration = Duration::from_millis(16); // ~60fps for responsive input
 
 /// Centralized tool result formatting for consistent model context.
@@ -115,7 +130,7 @@ pub(crate) struct App {
     ctrl_c_count: u8,
     /// Last Ctrl+C timestamp for debounce.
     last_ctrl_c: Option<Instant>,
-    /// Current mode: normal, agent, or tool_approval.
+    /// Current mode: splash, normal, agent, copy select or freeze.
     mode: AppMode,
     /// Session ID.
     session_id: String,
@@ -129,8 +144,6 @@ pub(crate) struct App {
     is_streaming: bool,
     /// Partial content during streaming.
     streaming_content: String,
-    /// Tool suggestion pending approval.
-    pending_suggestion: Option<ToolSuggestion>,
     /// Tool calls the harness holds until the user answers.
     approvals: approval::Approvals,
     /// Batch of tool suggestions for multi-file edit approval.
@@ -172,6 +185,9 @@ pub(crate) struct App {
     /// Selected response index in the comparison overlay.
     comparison_selected: usize,
     pub profile_registry: crate::security::ProfileRegistry,
+    /// security.toml could not be read, so the user's rules are not in effect
+    /// and every call is asked about.
+    rules_missing: bool,
     /// Security engine for guardrails.
     security_engine: crate::security::SecurityEngine,
     /// Autonomous mode — temporarily elevate risk tolerance for full-send coding.
@@ -189,8 +205,6 @@ pub(crate) struct App {
     mcp_config_watch: Option<crate::mcp::view::ConfigWatch>,
     /// Last time the MCP pool was polled for the feed.
     mcp_last_poll: Instant,
-    /// Timestamp when tool approval popup was shown (for auto-close timeout).
-    tool_approval_shown_at: Option<Instant>,
     /// Evolution engine for self-adaptive behavior.
     evolution: Option<crate::evolution::EvolutionEngine>,
     /// Sidebar tab: 0=Tools, 1=Skills.
@@ -250,10 +264,6 @@ pub(crate) struct App {
     history_draft: Option<String>,
     /// File path for persisting input history.
     history_file: std::path::PathBuf,
-    /// Diff preview content for inline diff before applying edits.
-    pending_diff: Option<String>,
-    /// Scroll position for diff preview.
-    diff_scroll: usize,
     /// File tree entries for the Files sidebar tab.
     file_tree: Vec<String>,
     /// Selected file index in the file tree.
@@ -303,8 +313,6 @@ enum AppMode {
     Splash,
     Normal,
     Agent,
-    ToolApproval,
-    DiffPreview,
     CopySelect, // Select a message to copy to clipboard
     Freeze,     // Pause rendering so terminal native selection works
 }
@@ -377,6 +385,11 @@ impl SessionPerformance {
 
 impl App {
     fn new(config: Config) -> Result<Self> {
+        Self::with_rules(config, crate::security::SecurityConfig::load_effective())
+    }
+
+    /// `rules` is what came of loading security.toml.
+    fn with_rules(config: Config, rules: Result<crate::security::SecurityConfig>) -> Result<Self> {
         let (provider_name, provider_config) = config
             .find_provider_for_model(&config.default_model)
             .unwrap_or_else(|| {
@@ -519,9 +532,14 @@ impl App {
             reasoning_content: None,
         };
 
-        let security_engine = crate::security::SecurityEngine::new(
-            crate::security::SecurityConfig::load_or_default_logged(),
-        )?;
+        let (rules, rules_error) = match rules {
+            Ok(rules) => (rules, None),
+            Err(e) => (
+                crate::security::SecurityConfig::ask_for_everything(),
+                Some(e),
+            ),
+        };
+        let security_engine = crate::security::SecurityEngine::new(rules)?;
 
         // Resolve the mascot sprite from config. "none" disables it;
         // unknown names warn in the chat and fall back to the stock sprite.
@@ -555,7 +573,6 @@ impl App {
             model_config,
             is_streaming: false,
             streaming_content: String::new(),
-            pending_suggestion: None,
             approvals: approval::Approvals::default(),
             pending_batch: None,
             batch_selected: 0,
@@ -583,6 +600,7 @@ impl App {
             show_comparison: false,
             comparison_selected: 0,
             profile_registry: crate::security::ProfileRegistry::new(),
+            rules_missing: rules_error.is_some(),
             security_engine,
             autonomous_mode: false,
             mcp_pool: crate::mcp::session::shared(),
@@ -591,7 +609,6 @@ impl App {
             mcp_splash_notes: std::collections::VecDeque::new(),
             mcp_config_watch: None,
             mcp_last_poll: Instant::now(),
-            tool_approval_shown_at: None,
             evolution: crate::evolution::EvolutionEngine::new(&config).ok(),
             sidebar_tab: 0,
             sidebar_scroll: 0,
@@ -674,8 +691,6 @@ impl App {
             history_index: None,
             history_draft: None,
             history_file,
-            pending_diff: None,
-            diff_scroll: 0,
             file_tree: Vec::new(),
             file_tree_selected: 0,
             command_palette: command_palette::CommandPalette::new(),
@@ -702,6 +717,12 @@ impl App {
             reduced_motion_env,
         };
 
+        if let Some(e) = rules_error {
+            app.add_system_message(format!(
+                "⚠️ security.toml could not be loaded, so your rules are not in effect: {e:#}\n\
+                 Until it is fixed and OpenShield is started again, every tool call asks first."
+            ));
+        }
         // Surface unknown-sprite config warnings as a chat system message.
         if let Some(warning) = sprite_warning {
             app.add_system_message(warning);
@@ -720,7 +741,6 @@ impl App {
         }
         if name.eq_ignore_ascii_case("none") {
             self.sprite = None;
-            self.config.sprite = "none".to_string();
             self.add_system_message(
                 "🦞 Sprite disabled — splash screen is banner-only.".to_string(),
             );
@@ -729,7 +749,6 @@ impl App {
                 Some(sprite) => {
                     self.add_system_message(format!("🦞 Sprite: {}", sprite.name));
                     self.sprite = Some(sprite);
-                    self.config.sprite = name.to_string();
                 }
                 None => {
                     self.add_system_message(format!(
@@ -740,7 +759,8 @@ impl App {
                 }
             }
         }
-        if let Err(e) = self.config.save() {
+        let name = if self.sprite.is_some() { name } else { "none" };
+        if let Err(e) = self.save_setting(|config| config.sprite = name.to_string()) {
             self.add_system_message(format!("⚠️ Sprite changed but config save failed: {}", e));
         }
     }
@@ -764,14 +784,13 @@ impl App {
             MotionCommand::Still => true,
             MotionCommand::Toggle => !self.reduced_motion,
         };
-        self.config.reduced_motion = want_still;
         self.reduced_motion = want_still || self.reduced_motion_env;
         let mut msg = self.motion_status();
         if !want_still && self.reduced_motion_env {
             msg.push_str(" NO_MOTION or REDUCE_MOTION is set, so the sprite stays still.");
         }
         self.add_system_message(msg);
-        if let Err(e) = self.config.save() {
+        if let Err(e) = self.save_setting(|config| config.reduced_motion = want_still) {
             self.add_system_message(format!("⚠️ Motion changed but config save failed: {}", e));
         }
     }
@@ -782,6 +801,40 @@ impl App {
         } else {
             "🛡 Motion: on (animated sprite).".to_string()
         }
+    }
+
+    /// Change one setting here and in config.toml. The rest of this session's
+    /// config may be older than the file (the desktop app and `/mcp` edits
+    /// write it too), so only the one setting is written.
+    fn save_setting(&mut self, change: impl Fn(&mut Config)) -> Result<()> {
+        change(&mut self.config);
+        let mut file = Config::load_or_default()?;
+        change(&mut file);
+        file.save()
+    }
+
+    /// Switch autonomous mode. Off means off: yolo mode goes with it.
+    fn set_autonomous(&mut self, on: bool) {
+        self.autonomous_mode = on;
+        if !on {
+            self.yolo_mode = false;
+        }
+        self.apply_modes();
+    }
+
+    /// Switch yolo mode. False when it stays off because the user's own rules
+    /// could not be read: it would skip the questions that stand in for them.
+    fn set_yolo(&mut self, on: bool) -> bool {
+        self.yolo_mode = on && !self.rules_missing;
+        self.apply_modes();
+        self.yolo_mode == on
+    }
+
+    /// Tell the security engine about the modes, after a change of either.
+    fn apply_modes(&self) {
+        self.security_engine.set_yolo_mode(self.yolo_mode);
+        self.security_engine
+            .set_autonomous_mode(self.autonomous_mode || self.yolo_mode);
     }
 
     /// List available sprites and mark the active one.
@@ -918,7 +971,11 @@ impl App {
             return Vec::new();
         };
         let mut lines = vec![(format!("🔌 {badge}"), all_up)];
-        lines.extend(self.mcp_splash_notes.iter().map(|n| (n.clone(), all_up)));
+        // The text of a notice comes from the server or its error output.
+        lines.extend(self.mcp_splash_notes.iter().map(|note| {
+            let note = components::chat::printable(note).replace('\n', " ");
+            (note, all_up)
+        }));
         lines
     }
 
@@ -1243,6 +1300,7 @@ impl App {
         };
 
         self.clear_conversation();
+        self.approvals.forget_always();
         self.session_id = session_id.to_string();
         for m in window {
             self.messages.push(ChatMessage {
@@ -1729,6 +1787,46 @@ impl App {
         ask_phrases.iter().any(|p| lower.contains(p))
     }
 
+    /// Whether the agent is working on an answer.
+    fn turn_is_running(&self) -> bool {
+        self.is_streaming || self.stream_rx.is_some()
+    }
+
+    /// Put what there is of an answer that will not be finished into the feed,
+    /// where the user has already read it.
+    pub(crate) fn keep_partial_answer(&mut self) {
+        let text = std::mem::take(&mut self.streaming_content);
+        let text = components::chat::live_answer(&text);
+        // The stream's own note on how it ended is told by the error.
+        let text = match text.rsplit_once('\n').unwrap_or(("", &text)) {
+            (before, last)
+                if last.starts_with("[Stream interrupted:") || last.starts_with("[API error:") =>
+            {
+                before
+            }
+            _ => &text,
+        };
+        if !text.trim().is_empty() {
+            self.add_assistant_message(text.to_string(), None, None);
+        }
+    }
+
+    /// End the running turn: a held call is refused, the command it runs is
+    /// killed, and no further model request or tool call is made.
+    fn stop_turn(&mut self) {
+        self.is_streaming = false;
+        self.stream_start_time = None;
+        self.keep_partial_answer();
+        self.reasoning_content.clear();
+        self.is_reasoning = false;
+        self.approvals.clear();
+        self.stream_rx = None;
+        // Dropping the task ends the engine too, see `stream_model_response_task`.
+        if let Some(handle) = self.stream_task.take() {
+            handle.abort();
+        }
+    }
+
     fn auto_continue(&mut self) {
         // Configurable via [autonomy] max_auto_continues in config.toml.
         // 0 = unlimited: keep going until the model emits TASK_COMPLETE
@@ -1806,10 +1904,32 @@ pub async fn run(config: Config) -> Result<()> {
     }
     let mut last_tick = Instant::now();
 
+    // A closed window or a kill quits like the user does, so that no command
+    // is left running behind it.
+    tokio::spawn(async {
+        let signal = crate::mcp::session::termination_signal().await;
+        SIGNAL.store(signal, std::sync::atomic::Ordering::SeqCst);
+        // The event loop does not look while a command of its own blocks it.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        crate::process::kill_all();
+        restore_terminal();
+        std::process::exit(128 + signal);
+    });
+
     let result = run_app(&mut app, &mut last_tick).await;
+
+    // The process waits for the turn's thread, so quitting must end it.
+    app.stop_turn();
 
     // Cleanup MCP connections
     app.shutdown_mcp().await;
+
+    let signal = SIGNAL.load(std::sync::atomic::Ordering::SeqCst);
+    if signal != 0 {
+        crate::process::kill_all();
+        restore_terminal();
+        std::process::exit(128 + signal);
+    }
 
     // Disable mouse capture before restoring terminal
     if app.mouse_enabled {
@@ -1824,6 +1944,9 @@ pub async fn run(config: Config) -> Result<()> {
     execute!(out, Show, LeaveAlternateScreen)?;
     result
 }
+
+/// The signal that asked the TUI to quit, 0 for none.
+static SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// True while the TUI owns the terminal.
 static TUI_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1843,6 +1966,19 @@ pub fn restore_terminal() {
         LeaveAlternateScreen
     );
     let _ = disable_raw_mode();
+}
+
+/// For the panic hook: whether the message may be printed.
+///
+/// A panic on the thread that draws ends the TUI. Leave raw mode and the
+/// alternate screen first, so the message is readable and the shell usable.
+/// A panic elsewhere (a turn, a tool) is reported in the feed and the TUI goes
+/// on, so its terminal must stay as it is and nothing may print over it.
+pub fn leave_after_panic() -> bool {
+    if std::thread::current().name() == Some("main") {
+        restore_terminal();
+    }
+    !TUI_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 struct TerminalGuard;
@@ -1905,7 +2041,19 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
         if app.approvals.drop_abandoned() {
             crate::tui::render::request_redraw();
         }
-        if let Some(waited) = app.approvals.shown_for() {
+        let now = Instant::now();
+        // Not while keys wait to be read: one of them may show that the last
+        // was part of a word.
+        if !crossterm::event::poll(Duration::ZERO)?
+            && let Some(note) = app.approvals.settle(now)
+        {
+            app.add_system_message(note);
+            crate::tui::render::request_redraw();
+        }
+        if app.approvals.needs_redraw(now) {
+            crate::tui::render::request_redraw();
+        }
+        if let Some(waited) = app.approvals.waited() {
             // The turn waits for the user, so it has not stalled.
             app.stream_start_time = Some(Instant::now());
             // Unattended: refuse after a while so the run can go on.
@@ -1919,25 +2067,16 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
         }
 
         // Stall watchdog: if a stream has been inactive for over
-        // [autonomy] stream_stall_timeout_secs, unwedge the UI no matter where
+        // [autonomy] stream_stall_timeout_secs, end the turn no matter where
         // the background task is stuck (hung HTTP request, stuck tool, dead
-        // channel). 0 = disabled (fully autonomous). The orphaned task's sends
-        // will fail silently once we drop the receiver.
+        // channel). 0 = disabled (fully autonomous).
         let stall_timeout = app.config.autonomy.stream_stall_timeout_secs;
         if stall_timeout > 0
             && app.is_streaming
             && let Some(started) = app.stream_start_time
             && started.elapsed() > Duration::from_secs(stall_timeout)
         {
-            app.is_streaming = false;
-            app.stream_start_time = None;
-            app.is_reasoning = false;
-            app.reasoning_content.clear();
-            app.stream_rx = None;
-            // Abort the background task to prevent memory leak from orphaned task
-            if let Some(handle) = app.stream_task.take() {
-                handle.abort();
-            }
+            app.stop_turn();
             app.add_system_message(format!(
                 "⚠️ Response stalled for {} minutes — stream reset so you can keep chatting. \
                  Type 'continue' to retry the last turn. \
@@ -1957,6 +2096,7 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
                 // enter every key twice.
                 Event::Key(key) if key.kind == crossterm::event::KeyEventKind::Release => {}
                 Event::Paste(text) => {
+                    app.approvals.note_paste(Instant::now());
                     // Like typing, a paste goes to the input line, not behind
                     // the splash.
                     if app.mode == AppMode::Splash {
@@ -1965,8 +2105,6 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
                     if !app.command_palette.visible
                         && !app.bookmark_manager.visible
                         && app.approvals.current().is_none()
-                        && app.mode != AppMode::ToolApproval
-                        && app.mode != AppMode::DiffPreview
                     {
                         let text = text.replace("\r\n", "\n").replace('\r', "\n");
                         let at = app.input.floor_char_boundary(app.cursor_position);
@@ -1976,29 +2114,29 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
                     crate::tui::render::request_redraw();
                 }
                 Event::Resize(..) => crate::tui::render::request_redraw(),
+                // The approval box comes first, and it must hear of every key.
+                Event::Key(key) if app.approvals.press(&key, Instant::now()) => {
+                    crate::tui::render::request_redraw();
+                }
                 Event::Key(key) => {
                     // Vim mode intercepts keys for the input area
                     if app.vim_mode
-                        && app.approvals.current().is_none()
+                        && app.mode == AppMode::Normal
                         && !app.command_palette.visible
                         && !app.bookmark_manager.visible
-                        && app.mode != AppMode::ToolApproval
-                        && app.mode != AppMode::DiffPreview
                     {
-                        let (should_quit, handled) = vim_input::handle_vim_key(
+                        let (handled, submit) = vim_input::handle_vim_key(
                             key,
                             &mut app.vim_state,
                             &mut app.input,
                             &mut app.cursor_position,
                         );
-                        if should_quit {
-                            break;
-                        }
-                        if handled {
-                            crate::tui::render::request_redraw();
+                        crate::tui::render::request_redraw();
+                        if handled && !submit {
                             continue;
                         }
-                        // If vim didn't handle it (e.g. Ctrl+C), fall through
+                        // Enter is handled below, and so is what vim
+                        // did not take (e.g. Ctrl+C).
                     }
                     if handle_input(app, key).await? {
                         break;
@@ -2257,36 +2395,7 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
                 }
             }
         }
-        if app.mode == AppMode::ToolApproval
-            && app.config.autonomy.approval_timeout_secs > 0
-            && let Some(shown_at) = app.tool_approval_shown_at
-            && shown_at.elapsed() >= Duration::from_secs(app.config.autonomy.approval_timeout_secs)
-        {
-            if app.config.autonomy.enabled {
-                // Fully autonomous: approval prompts approve themselves.
-                approve_pending_tool(app, "auto-approved (autonomy)");
-            } else {
-                let tool_name = app
-                    .pending_suggestion
-                    .as_ref()
-                    .map(|s| s.tool_name.clone())
-                    .unwrap_or_default();
-                app.pending_suggestion = None;
-                app.mode = AppMode::Normal;
-                app.tool_approval_shown_at = None;
-                app.add_system_message(format!(
-                    "⏭ Tool approval timed out after {}s{}.",
-                    app.config.autonomy.approval_timeout_secs,
-                    if tool_name.is_empty() {
-                        "".to_string()
-                    } else {
-                        format!(" for {}", tool_name)
-                    }
-                ));
-            }
-        }
-
-        if app.should_exit {
+        if app.should_exit || SIGNAL.load(std::sync::atomic::Ordering::SeqCst) != 0 {
             break;
         }
     }
@@ -2294,56 +2403,13 @@ async fn run_app(app: &mut App, last_tick: &mut Instant) -> Result<()> {
     Ok(())
 }
 
-/// Approve the pending tool suggestion and spawn its execution task.
-/// Shared by the manual 'y' keypress and the autonomy auto-approve path.
-/// `label` is the verb shown in the confirmation message ("Approved" or
-/// "auto-approved (autonomy)").
-fn approve_pending_tool(app: &mut App, label: &str) {
-    if let Some(suggestion) = app.pending_suggestion.take() {
-        app.mode = AppMode::Normal;
-        app.tool_approval_shown_at = None;
-        app.add_system_message(format!(
-            "✅ {}: {} {}",
-            label, suggestion.tool_name, suggestion.args
-        ));
-
-        // Spawn background task so follow-up responses are processed
-        // through the same event pipeline (handles chained tool calls)
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        app.stream_rx = Some(rx);
-
-        let provider = app.provider.clone();
-        let model = app.model.clone();
-        let model_messages = (*app.model_messages).clone();
-        let security_engine = app.security_engine.clone();
-        let stall_timeout = app.config.autonomy.stream_stall_timeout_secs;
-
-        let handle = tokio::spawn(async move {
-            let _ = execute_approved_tool_task(
-                tx,
-                provider,
-                model,
-                model_messages,
-                security_engine,
-                suggestion,
-                stall_timeout,
-            )
-            .await;
-        });
-        app.stream_task = Some(handle);
-    } else {
-        app.mode = AppMode::Normal;
-        app.tool_approval_shown_at = None;
-    }
-}
-
 impl App {
     /// Mascot animation state for the current agent activity.
     pub(crate) fn sprite_state(&self) -> crate::tui::sprites::SpriteState {
         crate::tui::sprites::agent_sprite_state(
             self.is_streaming,
-            !self.streaming_content.is_empty(),
-            matches!(self.mode, AppMode::ToolApproval | AppMode::Agent),
+            !self.streaming_content.trim().is_empty(),
+            self.approvals.current().is_some() || self.mode == AppMode::Agent,
         )
     }
 }
@@ -2367,18 +2433,6 @@ async fn handle_input(app: &mut App, key: KeyEvent) -> Result<bool> {
         if !splash_key_types_text(&key) {
             return Ok(false); // Don't exit
         }
-    }
-
-    // A held tool call: only an answer counts. Ctrl+C still does its job.
-    let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
-    if app.approvals.current().is_some() && !ctrl_c {
-        if let Some(answer) = app.approvals.answer_for(&key)
-            && let Some(note) = app.approvals.answer(answer)
-        {
-            app.add_system_message(note);
-        }
-        crate::tui::render::request_redraw();
-        return Ok(false);
     }
 
     // Command palette mode: handle palette navigation
@@ -2488,87 +2542,6 @@ async fn handle_input(app: &mut App, key: KeyEvent) -> Result<bool> {
         }
     }
 
-    // ToolApproval mode: handle y/n immediately, no other input accepted
-    if app.mode == AppMode::ToolApproval {
-        match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                approve_pending_tool(app, "Approved");
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                let tool_name = app
-                    .pending_suggestion
-                    .as_ref()
-                    .map(|s| s.tool_name.clone())
-                    .unwrap_or_default();
-                app.pending_suggestion = None;
-                app.mode = AppMode::Normal;
-                app.add_system_message(format!(
-                    "⏭ Skipped tool suggestion{}.",
-                    if tool_name.is_empty() {
-                        "".to_string()
-                    } else {
-                        format!(" for {}", tool_name)
-                    }
-                ));
-            }
-            _ => {
-                // Ignore all other keys in approval mode
-                app.add_system_message("Press 'y' to approve or 'n' to skip.".to_string());
-            }
-        }
-        crate::tui::render::request_redraw();
-        return Ok(false);
-    }
-
-    // DiffPreview mode: show diff, handle y/n/scroll
-    if app.mode == AppMode::DiffPreview {
-        match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                // Approve the edit — switch to ToolApproval to execute
-                app.mode = AppMode::ToolApproval;
-                app.pending_diff = None;
-                app.diff_scroll = 0;
-                app.add_system_message(
-                    "Diff approved. Press 'y' again to execute or 'n' to cancel.".to_string(),
-                );
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                let tool_name = app
-                    .pending_suggestion
-                    .as_ref()
-                    .map(|s| s.tool_name.clone())
-                    .unwrap_or_default();
-                app.pending_suggestion = None;
-                app.pending_diff = None;
-                app.diff_scroll = 0;
-                app.mode = AppMode::Normal;
-                app.add_system_message(format!(
-                    "⏭ Skipped edit suggestion{}.",
-                    if tool_name.is_empty() {
-                        "".to_string()
-                    } else {
-                        format!(" for {}", tool_name)
-                    }
-                ));
-            }
-            KeyCode::Up => {
-                app.diff_scroll = app.diff_scroll.saturating_sub(1);
-            }
-            KeyCode::Down => {
-                app.diff_scroll += 1;
-            }
-            KeyCode::PageUp => {
-                app.diff_scroll = app.diff_scroll.saturating_sub(5);
-            }
-            KeyCode::PageDown => {
-                app.diff_scroll += 5;
-            }
-            _ => {}
-        }
-        crate::tui::render::request_redraw();
-        return Ok(false);
-    }
-
     // CopySelect mode: navigate messages and copy to clipboard
     if app.mode == AppMode::CopySelect {
         match key.code {
@@ -2644,6 +2617,9 @@ async fn handle_input(app: &mut App, key: KeyEvent) -> Result<bool> {
 
                 if app.ctrl_c_count >= 2 {
                     return Ok(true);
+                } else if app.turn_is_running() {
+                    app.stop_turn();
+                    app.add_system_message("⏹ Stopped. Press Ctrl+C again to quit.".to_string());
                 } else if !app.input.is_empty() {
                     app.input.clear();
                     app.cursor_position = 0;
@@ -2659,71 +2635,7 @@ async fn handle_input(app: &mut App, key: KeyEvent) -> Result<bool> {
             return Ok(true);
         }
         KeyCode::Char('k') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            // Show current keybindings — clone to avoid borrow issues
-            let kb = app.config.keybindings.clone();
-            app.add_system_message("⌨️  Keybindings (custom overrides shown if set):".to_string());
-            app.add_system_message(format!(
-                "  Ctrl+B  — (unused) {}",
-                kb.toggle_sidebar
-                    .as_ref()
-                    .map(|s| format!("[custom: {}]", s))
-                    .unwrap_or_default()
-            ));
-            app.add_system_message(format!(
-                "  Ctrl+S  — Cycle sidebar tab {}",
-                kb.cycle_sidebar_tab
-                    .as_ref()
-                    .map(|s| format!("[custom: {}]", s))
-                    .unwrap_or_default()
-            ));
-            app.add_system_message(format!(
-                "  Ctrl+M  — Toggle multi-model {}",
-                kb.toggle_multi_model
-                    .as_ref()
-                    .map(|s| format!("[custom: {}]", s))
-                    .unwrap_or_default()
-            ));
-            app.add_system_message(format!(
-                "  Ctrl+W  — Toggle swarm {}",
-                kb.toggle_swarm
-                    .as_ref()
-                    .map(|s| format!("[custom: {}]", s))
-                    .unwrap_or_default()
-            ));
-            app.add_system_message(format!(
-                "  Ctrl+L  — Clear chat {}",
-                kb.clear_chat
-                    .as_ref()
-                    .map(|s| format!("[custom: {}]", s))
-                    .unwrap_or_default()
-            ));
-            app.add_system_message(format!(
-                "  Ctrl+Y  — Copy last response {}",
-                kb.copy_last
-                    .as_ref()
-                    .map(|s| format!("[custom: {}]", s))
-                    .unwrap_or_default()
-            ));
-            app.add_system_message(format!(
-                "  Ctrl+Shift+Y — Copy any message (select mode) {}",
-                kb.copy_last
-                    .as_ref()
-                    .map(|s| format!("[custom: {}]", s))
-                    .unwrap_or_default()
-            ));
-            app.add_system_message(format!(
-                "  Ctrl+C×2 — Quit {}",
-                kb.quit
-                    .as_ref()
-                    .map(|s| format!("[custom: {}]", s))
-                    .unwrap_or_default()
-            ));
-            app.add_system_message("".to_string());
-            app.add_system_message(
-                "Add to ~/.config/openshield/config.toml under [keybindings] to customize."
-                    .to_string(),
-            );
-            app.add_system_message("Example: toggle_sidebar = \"ctrl+f\"".to_string());
+            app.add_system_message(format!("⌨️  Keys:\n{KEYS}"));
         }
         KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             // Sidebar removed — unified feed layout. Ctrl+B is now a no-op.
@@ -2749,12 +2661,11 @@ async fn handle_input(app: &mut App, key: KeyEvent) -> Result<bool> {
             app.bookmark_manager.toggle();
         }
         KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.autonomous_mode = !app.autonomous_mode;
-            app.security_engine.set_autonomous_mode(app.autonomous_mode);
+            app.set_autonomous(!app.autonomous_mode);
             let status = if app.autonomous_mode {
-                "🚀 AUTONOMOUS MODE ON — High-risk tools auto-approved (curl, ssh, redirects). sudo/sensitive paths still blocked."
+                "🚀 Autonomous mode ON — risky tools run without asking (curl, ssh, redirects). sudo, sensitive paths and critical commands still ask."
             } else {
-                "🔒 Autonomous mode off — Standard security (Medium risk threshold)."
+                "🔒 Autonomous mode OFF — your security rules apply, and yolo mode is off."
             };
             app.add_system_message(status.to_string());
         }
@@ -2999,9 +2910,11 @@ async fn handle_input(app: &mut App, key: KeyEvent) -> Result<bool> {
         KeyCode::Esc => {
             if app.show_comparison {
                 app.show_comparison = false;
-            } else {
+            } else if app.approvals.current().is_none() {
                 return Ok(true);
             }
+            // A call that waits in a window too small to show it: Esc says no
+            // to a call elsewhere, so it must not quit here.
         }
         _ => {}
     }
@@ -3090,10 +3003,9 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
                 if args.is_empty() {
                     app.add_system_message(format!(
                         "🧱 Sandbox: {}. /sandbox off: tools work anywhere. ask: outside this \
-                         directory needs approval (asked in the desktop app and channels, refused \
-                         in this terminal). strict: outside is always refused, and so are commands \
-                         whose files cannot be told in advance. Programs that a command starts \
-                         are not confined.",
+                         directory needs your approval each time. strict: outside is always \
+                         refused, and so are commands whose files cannot be told in advance. \
+                         Programs that a command starts are not confined.",
                         config.sandbox_summary()
                     ));
                 } else if !config.choose_sandbox(args) {
@@ -3101,9 +3013,8 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
                 } else {
                     match crate::security::SecurityEngine::new(config.clone()) {
                         Ok(engine) => {
-                            engine.set_yolo_mode(app.yolo_mode);
-                            engine.set_autonomous_mode(app.autonomous_mode || app.yolo_mode);
                             app.security_engine = engine;
+                            app.apply_modes();
                             // Save the choice into the file's own settings:
                             // the running config may carry a /profile that
                             // was only meant for this session.
@@ -3296,7 +3207,7 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
     }
 
     if input == "help" {
-        app.add_system_message(
+        app.add_system_message(format!(
             "OpenShield Commands\n\
             \n\
             Chat commands:\n\
@@ -3345,19 +3256,7 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
             • /imports          — List exported sessions\n\
             \n\
             Keybindings:\n\
-            • Ctrl+C            — Copy / Quit (double-tap)\n\
-            • Ctrl+Y            — Copy last assistant response\n\
-            • Ctrl+Shift+Y      — Copy any message (select mode)\n\
-            • Ctrl+L            — Clear chat\n\
-            • Ctrl+B            — (unused, no sidebar)\n\
-            • Ctrl+P            — Model selector\n\
-            • Ctrl+A            — Toggle autonomous mode\n\
-            • Ctrl+T            — Cycle theme\n\
-            • Ctrl+W            — Toggle swarm mode\n\
-            • Ctrl+S            — Cycle sidebar tab\n\
-            • ↑ / ↓             — Scroll / Input history\n\
-            • Shift+Enter       — New line in input\n\
-            • PgUp / PgDn       — Fast scroll\n\
+            {KEYS}\n\
             \n\
             Tool commands:\n\
             • /undo             — Undo last file edit\n\
@@ -3369,8 +3268,7 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
             • /pr [title]       — Branch, commit, push, suggest PR\n\
             • /review           — Review staged diff\n\
             • /test [path]      — Run tests for current project"
-                .to_string(),
-        );
+        ));
         return Ok(());
     }
 
@@ -3438,6 +3336,7 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
             tracing::warn!("Failed to persist new session {}: {}", session_id, e);
         }
         app.clear_conversation();
+        app.approvals.forget_always();
         app.session_id = session_id.clone();
         app.add_system_message(format!("🆕 New session #{}", &session_id[..8]));
         return Ok(());
@@ -4333,20 +4232,6 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
         return Ok(());
     }
 
-    if input == "/yolo" {
-        app.yolo_mode = !app.yolo_mode;
-        app.security_engine.set_yolo_mode(app.yolo_mode);
-        app.security_engine
-            .set_autonomous_mode(app.yolo_mode || app.autonomous_mode);
-        let status = if app.yolo_mode { "ON ✅" } else { "OFF ❌" };
-        app.add_system_message(format!(
-            "🤘 YOLO mode is {} — tool calls will {}be auto-approved.",
-            status,
-            if app.yolo_mode { "" } else { "NOT " }
-        ));
-        return Ok(());
-    }
-
     if input == "/checkpoint" || input.starts_with("/checkpoint ") {
         let name = input.strip_prefix("/checkpoint").unwrap_or("").trim();
         let name = if name.is_empty() {
@@ -4491,19 +4376,9 @@ async fn process_user_input(app: &mut App, input: String) -> Result<()> {
                 || *word == "hold on"
                 || *word == "hold up"
                 || *word == "pause")
-                && (app.is_streaming || app.stream_rx.is_some())
+                && app.turn_is_running()
             {
-                app.is_streaming = false;
-                app.stream_start_time = None;
-                app.streaming_content.clear();
-                app.reasoning_content.clear();
-                app.is_reasoning = false;
-                app.approvals.clear();
-                app.stream_rx = None; // drop receiver → background task's tx.send() will fail
-                // Abort the background task to prevent memory leak from orphaned task
-                if let Some(handle) = app.stream_task.take() {
-                    handle.abort();
-                }
+                app.stop_turn();
             }
             app.add_system_message(response.to_string());
             return Ok(());
@@ -5395,12 +5270,18 @@ async fn stream_model_response_task(
     let tx_for_blocking = tx.clone();
     let history_for_blocking = history;
 
+    // The engine runs on a blocking thread, which aborting this task (stop,
+    // stall reset, quit) does not reach. It watches this channel: the sender
+    // going away with this task ends the turn.
+    let (_running, mut stopped) = tokio::sync::watch::channel(());
+    let process_owner = crate::process::new_owner();
+
     let handle = tokio::task::spawn_blocking(move || -> Result<()> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .context("failed to build local runtime for harness streaming")?;
-        rt.block_on(async {
+        let turn = async {
             let harness_config = crate::harness::HarnessConfig {
                 primary_model: model_for_blocking,
                 max_tool_loops: 10,
@@ -5408,7 +5289,7 @@ async fn stream_model_response_task(
                 memory_context_limit: 5,
                 skills_enabled: true,
                 secondary_models: Vec::new(),
-                process_owner: None,
+                process_owner: Some(process_owner),
                 headless_mode: false,
                 stream_stall_timeout: None,
                 stream_retry_base_delay: None,
@@ -5437,12 +5318,15 @@ async fn stream_model_response_task(
                 .run_until(async {
                     let forwarder = tokio::task::spawn_local(async move {
                         let mut final_content = String::new();
+                        // What the model said since its last tool call.
+                        let mut round = String::new();
                         let mut final_metrics: Option<crate::providers::StreamMetrics> = None;
                         while let Some(event) = h_rx.recv().await {
                             match event {
                                 crate::harness::HarnessEvent::Start => {}
                                 crate::harness::HarnessEvent::Chunk(c) => {
                                     final_content.push_str(&c);
+                                    round.push_str(&c);
                                     let _ = tx2.send(StreamEvent::Chunk(c));
                                 }
                                 crate::harness::HarnessEvent::ReasoningChunk(c) => {
@@ -5456,6 +5340,12 @@ async fn stream_model_response_task(
                                     success,
                                     ..
                                 } => {
+                                    // Text of a later round that ended in this
+                                    // call; the answer below replaces it too.
+                                    let said = std::mem::take(&mut round);
+                                    if !said.trim().is_empty() {
+                                        let _ = tx2.send(StreamEvent::InterimAssistant(said));
+                                    }
                                     let _ = tx2.send(StreamEvent::ToolResult {
                                         name,
                                         args,
@@ -5476,6 +5366,7 @@ async fn stream_model_response_task(
                                         let _ = tx2
                                             .send(StreamEvent::InterimAssistant(content.clone()));
                                     }
+                                    round.clear();
                                     final_content = content;
                                     final_metrics = Some(metrics);
                                 }
@@ -5516,6 +5407,17 @@ async fn stream_model_response_task(
                     run_result.map(|_| ())
                 })
                 .await
+        };
+        let finished = rt.block_on(async {
+            tokio::select! {
+                biased;
+                _ = stopped.changed() => None,
+                result = turn => Some(result),
+            }
+        });
+        finished.unwrap_or_else(|| {
+            kill_tool(rt, process_owner);
+            Ok(())
         })
     });
 
@@ -5534,6 +5436,25 @@ async fn stream_model_response_task(
             Err(anyhow::anyhow!("Harness task panicked: {}", e))
         }
     }
+}
+
+/// End the tool a stopped turn was running. It is on a thread of its own and
+/// may start one program after another, so kill them until it is done. One
+/// that is busy without a program (a web request) is left to its own timeout.
+fn kill_tool(rt: tokio::runtime::Runtime, owner: crate::process::ProcessOwner) {
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let killer = std::thread::spawn({
+        let done = done.clone();
+        move || {
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                crate::process::kill_owner(owner);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    });
+    rt.shutdown_timeout(Duration::from_secs(2));
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = killer.join();
 }
 
 #[allow(dead_code)]
@@ -5990,9 +5911,19 @@ async fn handle_slash_result(
                     let provider = app.provider.clone();
                     let model = app.model.clone();
                     let task = args.clone();
+                    let security = match crate::security::SecurityConfig::load_effective()
+                        .and_then(crate::security::SecurityEngine::new)
+                    {
+                        Ok(security) => security,
+                        Err(e) => {
+                            app.add_system_message(format!("❌ Headless task not started: {e:#}"));
+                            return Ok(true);
+                        }
+                    };
 
                     tokio::spawn(async move {
                         let config = crate::headless::HeadlessConfig {
+                            config_dir: None,
                             task: task.to_string(),
                             yolo: true,
                             autonomous: false,
@@ -6004,15 +5935,6 @@ async fn handle_slash_result(
                             stream_stall_retries: None,
                             stream_stall_timeout: None,
                             stream_retry_base_delay: None,
-                        };
-                        let security = match crate::security::SecurityConfig::load_effective()
-                            .and_then(crate::security::SecurityEngine::new)
-                        {
-                            Ok(s) => s,
-                            Err(e) => {
-                                tracing::error!("[headless] Security init failed: {}", e);
-                                return;
-                            }
                         };
                         match crate::headless::run_headless(config, provider, model, security, None)
                             .await
@@ -6086,12 +6008,10 @@ async fn handle_slash_result(
                 }
                 "compact_context" => {
                     app.compact_context();
-                    app.add_system_message(
-                        "🗜️ Context compacted — conversation summarized.".to_string(),
-                    );
                 }
                 "vim_mode" => {
                     app.vim_mode = !app.vim_mode;
+                    app.vim_state = vim_input::VimState::new();
                     app.add_system_message(format!(
                         "⌨️ Vim mode: {}",
                         if app.vim_mode { "ON" } else { "OFF" }
@@ -6137,11 +6057,18 @@ async fn handle_slash_result(
                     ));
                 }
                 "autonomous" => {
-                    app.autonomous_mode = value;
-                    app.security_engine.set_autonomous_mode(value);
+                    app.set_autonomous(value);
+                    if !value {
+                        // "Safe" also takes back what was allowed for good.
+                        app.approvals.forget_always();
+                    }
                     app.add_system_message(format!(
                         "🤖 Autonomous mode: {}",
-                        if value { "ON" } else { "OFF" }
+                        if value {
+                            "ON"
+                        } else {
+                            "OFF, and yolo mode too"
+                        }
                     ));
                 }
                 "auto_context" => {
@@ -6173,16 +6100,18 @@ async fn handle_slash_result(
                     }
                 },
                 "yolo" => {
-                    app.yolo_mode = value;
-                    // The security engine decides what runs unprompted; the
-                    // flag alone changed only the status line.
-                    app.security_engine.set_yolo_mode(value);
-                    app.security_engine
-                        .set_autonomous_mode(value || app.autonomous_mode);
+                    if !app.set_yolo(value) {
+                        app.add_system_message(
+                            "⚠️ YOLO mode stays off: security.toml could not be loaded, so your \
+                             own rules are unknown. Fix it and start OpenShield again."
+                                .to_string(),
+                        );
+                        return Ok(true);
+                    }
                     app.add_system_message(format!(
                         "⚡ YOLO mode: {}",
                         if value {
-                            "ON — tools run without asking (sudo and sensitive paths still blocked)"
+                            "ON — tools run without asking (sudo and sensitive paths still ask)"
                         } else {
                             "OFF"
                         }
@@ -6250,14 +6179,25 @@ async fn handle_slash_result(
                     app.add_system_message(format!("Error: {}", e));
                 }
             } else if let Some(profile_name) = mode_str.strip_prefix("profile:") {
-                if let Err(e) = app.profile_registry.switch(profile_name) {
+                if app.rules_missing && matches!(profile_name, "coding" | "yolo") {
+                    // As with yolo mode: these answer the questions that
+                    // stand in for the user's own rules.
+                    app.add_system_message(format!(
+                        "⚠️ Profile '{profile_name}' not applied: security.toml could not be \
+                         loaded, so your own rules are unknown. Fix it and start OpenShield again."
+                    ));
+                } else if let Err(e) = app.profile_registry.switch(profile_name) {
                     app.add_system_message(format!("❌ {}", e));
                 } else {
+                    // A profile is a new set of rules: nothing allowed before
+                    // reaches into it, nor into the rest of a running turn.
+                    app.yolo_mode = false;
+                    app.apply_modes();
+                    app.approvals.forget_always();
                     // Apply profile to security engine config
                     let new_config = app
                         .profile_registry
                         .apply_to_config(&app.security_engine.config);
-                    let was_autonomous = app.autonomous_mode;
                     app.security_engine = crate::security::SecurityEngine::new(new_config)
                         .unwrap_or_else(|e| {
                             app.add_system_message(format!(
@@ -6266,7 +6206,7 @@ async fn handle_slash_result(
                             ));
                             app.security_engine.clone()
                         });
-                    app.security_engine.set_autonomous_mode(was_autonomous);
+                    app.apply_modes();
                     app.add_system_message(format!("🔒 {}", app.profile_registry.active_summary()));
                 }
             } else {
@@ -6638,234 +6578,6 @@ async fn execute_tool_suggestion(app: &mut App, suggestion: &ToolSuggestion) -> 
     Ok(())
 }
 
-/// Background task: execute an approved tool suggestion and stream events back.
-/// This mirrors stream_model_response_task so follow-ups with tool suggestions
-/// are handled through the same pipeline (enabling chained tool calls).
-async fn execute_approved_tool_task(
-    tx: tokio::sync::mpsc::UnboundedSender<StreamEvent>,
-    provider: Provider,
-    model: String,
-    model_messages: Vec<Message>,
-    security_engine: crate::security::SecurityEngine,
-    suggestion: ToolSuggestion,
-    stall_timeout_secs: u64,
-) -> Result<()> {
-    let _ = tx.send(StreamEvent::Start);
-    let executor = AsyncToolExecutor::new();
-    match executor
-        .execute_with_timeout_simple(suggestion.tool_name.clone(), suggestion.args.clone(), 30000)
-        .await
-    {
-        Ok(result) => {
-            let sanitized = security_engine.sanitize_output(&suggestion.tool_name, &result);
-            let _ = tx.send(StreamEvent::ToolResult {
-                name: suggestion.tool_name.clone(),
-                args: suggestion.args.clone(),
-                result: sanitized.clone(),
-                success: true,
-            });
-
-            // Follow-up request with tool result
-            // CRITICAL FIX: Keep the assistant's response in context so the model knows
-            // it already made the plan. Don't remove it — the model needs to see its own
-            // tool calls + the results to synthesize properly. Removing it causes the model
-            // to regenerate the same plan from scratch.
-            let mut follow_messages = model_messages.clone();
-            // Add the assistant message that initiated the tool call
-            follow_messages.push(Message {
-                role: "assistant".to_string(),
-                content: format!("TOOL:{} {}", suggestion.tool_name, suggestion.args),
-                images: None,
-                tool_call_id: None,
-                tool_calls: None,
-                reasoning_content: None,
-            });
-            // Add the tool result as a user message
-            follow_messages.push(Message {
-                role: "user".to_string(),
-                content: format!("Tool result: {}", sanitized),
-                images: None,
-                tool_call_id: None,
-                tool_calls: None,
-                reasoning_content: None,
-            });
-
-            // Autonomous loop for approved tool follow-up
-            let mut turn = 0;
-            const MAX_TURNS: usize = 20;
-
-            while turn < MAX_TURNS {
-                turn += 1;
-
-                follow_messages.push(Message {
-                    role: "user".to_string(),
-                                                    content: "Tool results are above. Analyze the results and determine the SINGLE NEXT tool needed to make progress. You MUST output a TOOL: line. Do NOT summarize. Do NOT explain. Do NOT ask questions. Just execute the next tool. If the task is TRULY complete (verified by tool results), say TASK_COMPLETE.".to_string(),
-                    images: None,
-                    tool_call_id: None,
-                    tool_calls: None,
-                    reasoning_content: None,
-                });
-
-                let mut follow_up = ChatRequest::new(model.clone(), follow_messages.clone(), true);
-                follow_up.max_tokens = Some(512);
-                // Truncate to prevent RAM explosion before follow-up
-                if follow_messages.len() > 20 {
-                    let system_msg = follow_messages.first().cloned();
-                    let tail = follow_messages
-                        .iter()
-                        .rev()
-                        .take(10)
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    follow_messages.clear();
-                    if let Some(sys) = system_msg {
-                        follow_messages.push(sys);
-                    }
-                    for msg in tail.into_iter().rev() {
-                        follow_messages.push(msg);
-                    }
-                    follow_messages.push(Message {
-                        role: "system".to_string(),
-                        content: "[Context truncated due to length. Only recent messages shown.]"
-                            .to_string(),
-                        images: None,
-                        tool_call_id: None,
-                        tool_calls: None,
-                        reasoning_content: None,
-                    });
-                }
-                follow_up.max_tokens = Some(512);
-
-                // Idle timeout on the follow-up request — 0 = wait forever
-                let follow_response = if stall_timeout_secs == 0 {
-                    Ok(provider.chat_stream(follow_up).await)
-                } else {
-                    tokio::time::timeout(
-                        Duration::from_secs(stall_timeout_secs),
-                        provider.chat_stream(follow_up),
-                    )
-                    .await
-                };
-                match follow_response {
-                    Ok(Ok((chunks, metrics))) => {
-                        let follow_content: String = chunks.join("");
-
-                        if follow_content.contains("TASK_COMPLETE") {
-                            let _ = tx.send(StreamEvent::ResponseComplete {
-                                content: follow_content.clone(),
-                                metrics,
-                            });
-                            break;
-                        }
-
-                        let new_tools = parse_embedded_tools(&follow_content);
-                        if new_tools.is_empty() {
-                            let _ = tx.send(StreamEvent::ResponseComplete {
-                                content: follow_content.clone(),
-                                metrics,
-                            });
-                            break;
-                        }
-
-                        let _ = tx.send(StreamEvent::ResponseComplete {
-                            content: follow_content.clone(),
-                            metrics,
-                        });
-
-                        follow_messages.push(Message {
-                            role: "assistant".to_string(),
-                            content: follow_content.clone(),
-                            images: None,
-                            tool_call_id: None,
-                            tool_calls: None,
-                            reasoning_content: None,
-                        });
-
-                        for (tool_name, args) in &new_tools {
-                            follow_messages.push(Message {
-                                role: "assistant".to_string(),
-                                content: format!("TOOL:{} {}", tool_name, args),
-                                images: None,
-                                tool_call_id: None,
-                                tool_calls: None,
-                                reasoning_content: None,
-                            });
-
-                            match executor
-                                .execute_with_timeout_simple(tool_name.clone(), args.clone(), 30000)
-                                .await
-                            {
-                                Ok(result) => {
-                                    let sanitized =
-                                        security_engine.sanitize_output(tool_name, &result);
-                                    let _ = tx.send(StreamEvent::ToolResult {
-                                        name: tool_name.clone(),
-                                        args: args.clone(),
-                                        result: sanitized.clone(),
-                                        success: true,
-                                    });
-                                    follow_messages.push(Message {
-                                        role: "user".to_string(),
-                                        content: format!("Tool result: {}", sanitized),
-                                        images: None,
-                                        tool_call_id: None,
-                                        tool_calls: None,
-                                        reasoning_content: None,
-                                    });
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(StreamEvent::ToolResult {
-                                        name: tool_name.clone(),
-                                        args: args.clone(),
-                                        result: e.to_string(),
-                                        success: false,
-                                    });
-                                    follow_messages.push(Message {
-                                        role: "user".to_string(),
-                                        content: format!("Tool error: {}", e),
-                                        images: None,
-                                        tool_call_id: None,
-                                        tool_calls: None,
-                                        reasoning_content: None,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        let _ = tx.send(StreamEvent::Error(format!("Follow-up failed: {}", e)));
-                        break;
-                    }
-                    Err(_) => {
-                        let _ = tx.send(StreamEvent::Error(format!(
-                            "Follow-up stalled — no response for {}s",
-                            stall_timeout_secs
-                        )));
-                        break;
-                    }
-                }
-            }
-
-            if turn >= MAX_TURNS {
-                let _ = tx.send(StreamEvent::Error(
-                    "Max tool execution turns reached. Task may be incomplete.".to_string(),
-                ));
-            }
-        }
-        Err(e) => {
-            let _ = tx.send(StreamEvent::ToolResult {
-                name: suggestion.tool_name,
-                args: suggestion.args,
-                result: e.to_string(),
-                success: false,
-            });
-        }
-    }
-
-    let _ = tx.send(StreamEvent::Done);
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // UI Drawing
 // ---------------------------------------------------------------------------
@@ -7176,5 +6888,579 @@ mod splash_input_tests {
             KeyCode::Esc,
             KeyModifiers::NONE
         )));
+    }
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+
+    /// An app on its own database. Unit tests have a home of their own, see
+    /// `paths::configured_dir`.
+    pub(crate) fn test_app() -> App {
+        app_with_rules(Ok(crate::security::SecurityConfig::default()))
+    }
+
+    fn app_with_rules(rules: Result<crate::security::SecurityConfig>) -> App {
+        let dir = crate::paths::data_dir().expect("test home");
+        std::fs::create_dir_all(&dir).expect("test home");
+        let config = Config {
+            memory_db_path: dir.join(format!("{}.db", Uuid::new_v4())),
+            code_index_enabled: false,
+            sprite: "none".to_string(),
+            ..Config::default()
+        };
+        let mut app = App::with_rules(config, rules).expect("app");
+        app.mode = AppMode::Normal;
+        app
+    }
+
+    async fn command(app: &mut App, input: &str) {
+        process_user_input(app, input.to_string())
+            .await
+            .expect(input);
+    }
+
+    fn feed(app: &App) -> String {
+        app.messages
+            .iter()
+            .map(|m| m.content.clone() + "\n")
+            .collect()
+    }
+
+    /// How a call is decided: "run", "ask" or "refuse".
+    fn decision(app: &App, tool: &str, args: &str) -> &'static str {
+        use crate::security::SecurityDecision;
+        match app.security_engine.check_tool_call(tool, args) {
+            SecurityDecision::Allow => "run",
+            SecurityDecision::RequireApproval { .. } => "ask",
+            SecurityDecision::Deny { .. } => "refuse",
+        }
+    }
+
+    fn metrics() -> StreamMetrics {
+        StreamMetrics {
+            first_token_latency_ms: 1,
+            total_latency_ms: 1,
+            tokens_generated: 1,
+            cached: false,
+        }
+    }
+
+    #[test]
+    fn a_tool_named_in_the_answer_text_is_never_run() {
+        let mut app = test_app();
+        app.security_engine.config.tool_permissions.clear();
+        app.security_engine.config.auto_approve_risk_level = crate::security::RiskLevel::None;
+        for text in [
+            "```tool:terminal\ntouch marker > x\n```",
+            "Let me terminal curl example.com",
+            "TOOL:terminal touch marker > x",
+        ] {
+            apply_stream_event(
+                &mut app,
+                StreamEvent::ResponseComplete {
+                    content: text.to_string(),
+                    metrics: metrics(),
+                },
+            );
+            assert!(app.stream_task.is_none() && app.stream_rx.is_none());
+            assert_eq!(app.mode, AppMode::Normal, "{text}");
+        }
+    }
+
+    /// A model on loopback that asks for `tool` in every answer. Counts the
+    /// requests it gets.
+    fn model_that_never_stops(
+        name: &str,
+        args: serde_json::Value,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/v1", listener.local_addr().expect("addr"));
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let call = serde_json::json!({"choices": [{"index": 0, "finish_reason": null,
+            "delta": {"tool_calls": [{"index": 0, "id": "c1", "type": "function",
+                "function": {"name": name, "arguments": args.to_string()}}]}}]});
+        let end = serde_json::json!({"choices": [{"index": 0, "delta": {},
+            "finish_reason": "tool_calls"}]});
+        let body = format!("data: {call}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+        let count = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                let mut seen = Vec::new();
+                let mut buffer = [0u8; 65536];
+                while let Ok(n) = stream.read(&mut buffer)
+                    && n > 0
+                {
+                    seen.extend_from_slice(&buffer[..n]);
+                }
+                if seen.starts_with(b"POST") {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (url, requests)
+    }
+
+    async fn until(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..600 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("waited 30 s for {what}");
+    }
+
+    /// Start a turn against a model that asks for `args` on every request.
+    async fn app_with_turn(
+        name: &str,
+        args: serde_json::Value,
+    ) -> (App, Arc<std::sync::atomic::AtomicUsize>) {
+        let (url, requests) = model_that_never_stops(name, args);
+        let mut app = test_app();
+        app.evolution = None;
+        for provider in app.config.providers.values_mut() {
+            provider.base_url = url.clone();
+            provider.api_key = "k".to_string();
+            provider.env_file = None;
+        }
+        app.config.auto_route = false;
+        process_user_input(&mut app, "go on and on".to_string())
+            .await
+            .expect("turn started");
+        assert!(app.turn_is_running());
+        (app, requests)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_ends_the_turn_and_its_further_tool_calls() {
+        let args = serde_json::json!({"operation": "list", "path": "."});
+        let (mut app, requests) = app_with_turn("fs", args).await;
+        let count = || requests.load(std::sync::atomic::Ordering::SeqCst);
+        until("the second request", || count() >= 2).await;
+        process_user_input(&mut app, "stop".to_string())
+            .await
+            .expect("stop");
+        assert!(!app.turn_is_running());
+        // One request may be on its way.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let after = count();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(count(), after, "the agent went on after stop");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_kills_the_command_that_is_running() {
+        let dir = crate::paths::data_dir()
+            .expect("test home")
+            .join("stopped-command");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let (started, late) = (dir.join("started"), dir.join("late"));
+        let command = format!(
+            "touch {}; sleep 2; touch {}",
+            started.display(),
+            late.display()
+        );
+        let args = serde_json::json!({ "command": command });
+        let (mut app, _) = app_with_turn("terminal", args).await;
+        until("the command", || started.exists()).await;
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let quit = handle_input(&mut app, ctrl_c).await.expect("ctrl+c");
+        assert!(!quit, "the first Ctrl+C only stops the turn");
+        assert!(!app.turn_is_running());
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!late.exists(), "the command ran on after Ctrl+C");
+    }
+
+    #[tokio::test]
+    async fn rules_that_cannot_be_read_mean_asking_for_everything() {
+        let mut app = app_with_rules(Err(anyhow::anyhow!("expected `=` at line 3")));
+        assert!(feed(&app).contains("security.toml could not be loaded"));
+        assert!(feed(&app).contains("expected `=` at line 3"));
+        for (tool, args) in [
+            ("terminal", "ls"),
+            ("fs", "read a.txt"),
+            ("edit", "write a b"),
+            ("code_execution", "print(1)"),
+        ] {
+            assert_eq!(decision(&app, tool, args), "ask", "{tool}");
+        }
+        // Yolo would skip exactly these questions.
+        for switch in ["/yolo", "/yolo on"] {
+            command(&mut app, switch).await;
+            assert!(!app.yolo_mode);
+            assert_eq!(decision(&app, "terminal", "ls"), "ask");
+        }
+        assert!(feed(&app).contains("YOLO mode stays off"));
+        // Nor may a profile that allows more than asking.
+        for profile in ["coding", "yolo"] {
+            command(&mut app, &format!("/profile {profile}")).await;
+            assert_eq!(decision(&app, "terminal", "ls"), "ask", "{profile}");
+        }
+        command(&mut app, "/profile readonly").await;
+        assert_ne!(decision(&app, "terminal", "ls"), "run");
+
+        let app = test_app();
+        assert_eq!(decision(&app, "terminal", "ls"), "run");
+        assert!(!feed(&app).contains("security.toml"));
+    }
+
+    #[tokio::test]
+    async fn yolo_mode_ends_with_safe_and_with_a_profile() {
+        const CALL: &str = "rm -rf build";
+        for end in [
+            &["/safe"][..],
+            &["/mode safe"],
+            &["/yolo off"],
+            &["/profile safe"],
+            &["/profile safe", "/sandbox off"],
+        ] {
+            let mut app = test_app();
+            assert_eq!(decision(&app, "terminal", CALL), "ask");
+            command(&mut app, "/yolo").await;
+            assert_eq!(decision(&app, "terminal", CALL), "run");
+            command(&mut app, "/sandbox off").await;
+            assert_eq!(decision(&app, "terminal", CALL), "run", "still yolo");
+            for input in end {
+                command(&mut app, input).await;
+            }
+            assert!(!app.yolo_mode, "{end:?}");
+            assert_eq!(decision(&app, "terminal", CALL), "ask", "{end:?}");
+        }
+        // The key for the same switch.
+        let mut app = test_app();
+        command(&mut app, "/yolo").await;
+        let ctrl_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        handle_input(&mut app, ctrl_a).await.expect("on");
+        handle_input(&mut app, ctrl_a).await.expect("off");
+        assert_eq!(decision(&app, "terminal", CALL), "ask");
+    }
+
+    #[tokio::test]
+    async fn always_does_not_outlive_the_session_or_its_rules() {
+        use crate::security::RiskLevel;
+        let question = || {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            let request = crate::harness::ApprovalRequest {
+                tool_name: "terminal".to_string(),
+                args: "curl example.com".to_string(),
+                risk: RiskLevel::High,
+                reason: "risk".to_string(),
+            };
+            (approval::Question { request, reply }, answer)
+        };
+        for end in ["/new", "/resume", "/profile safe", "/safe"] {
+            let mut app = test_app();
+            app.add_user_message("something to resume".to_string());
+            let old = app.session_id.clone();
+            command(&mut app, "/new").await;
+            let (first, _keep) = question();
+            app.approvals.ask(first);
+            app.approvals.answer(approval::Answer::Always);
+            match end {
+                "/resume" => command(&mut app, &format!("/resume {old}")).await,
+                end => command(&mut app, end).await,
+            }
+            let (later, mut answer) = question();
+            app.approvals.ask(later);
+            assert!(answer.try_recv().is_err(), "ran unasked after {end}");
+        }
+    }
+
+    #[tokio::test]
+    async fn esc_does_not_quit_while_a_call_waits_unseen() {
+        let mut app = test_app();
+        let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let (reply, _answer) = tokio::sync::oneshot::channel();
+        let request = crate::harness::ApprovalRequest {
+            tool_name: "terminal".to_string(),
+            args: "sudo true".to_string(),
+            risk: crate::security::RiskLevel::High,
+            reason: "risk".to_string(),
+        };
+        app.approvals.ask(approval::Question { request, reply });
+        assert!(app.approvals.draw(2, 1, Instant::now()).is_none());
+        assert!(!app.approvals.press(&esc, Instant::now()));
+        assert!(!handle_input(&mut app, esc).await.expect("esc"));
+        assert!(app.approvals.current().is_some());
+        app.approvals.clear();
+        assert!(handle_input(&mut app, esc).await.expect("esc"));
+    }
+
+    #[tokio::test]
+    async fn commands_do_what_they_say() {
+        let mut app = test_app();
+        command(&mut app, "/effort low").await;
+        assert_eq!(app.config.effort_level, "low");
+        assert!(app.model_messages[0].content.contains("EFFORT: LOW"));
+
+        app.add_user_message("hello".to_string());
+        let id = app.session_id.clone();
+        let archived = |app: &App| {
+            let all = app.memory.get_archived_sessions(10).expect("list");
+            all.iter().any(|s| s.id == id)
+        };
+        command(&mut app, "/archive").await;
+        assert!(archived(&app));
+        command(&mut app, &format!("/unarchive {id}")).await;
+        assert!(!archived(&app));
+
+        // Too short to compact: one line that says so, and no claim after it.
+        let mut app = test_app();
+        command(&mut app, "/compact").await;
+        assert_eq!(app.messages.len(), 1, "{}", feed(&app));
+
+        command(&mut app, "/sandbox").await;
+        assert!(!feed(&app).contains("refused in this terminal"));
+        command(&mut app, "help").await;
+        for gone in ["Ctrl+L", "Ctrl+B", "Ctrl+M", "Model selector"] {
+            assert!(!feed(&app).contains(gone), "{gone}");
+        }
+    }
+
+    #[test]
+    fn a_saved_setting_leaves_the_rest_of_the_file_alone() {
+        let mut app = test_app();
+        // Meanwhile another program chose a persona.
+        let mut file = Config::load_or_default().expect("config");
+        file.agent_persona = Some("picked-elsewhere".to_string());
+        file.save().expect("save");
+        app.set_motion("off");
+        let file = Config::load_or_default().expect("config");
+        assert_eq!(file.agent_persona.as_deref(), Some("picked-elsewhere"));
+        assert!(file.reduced_motion && app.config.reduced_motion);
+    }
+
+    #[test]
+    fn a_live_answer_keeps_its_spaces_and_line_breaks() {
+        let mut app = test_app();
+        apply_stream_event(&mut app, StreamEvent::Start);
+        for chunk in [
+            "The",
+            " quick",
+            " fox",
+            "\n\n",
+            "- one",
+            "\n- ",
+            "two\n",
+            "TOOL",
+            ":fs list\n",
+            "<thi",
+            "nk>hidden",
+            "</think>",
+            "end",
+            "<think>open",
+        ] {
+            apply_stream_event(&mut app, StreamEvent::Chunk(chunk.to_string()));
+        }
+        for chunk in ["first", " thought\n", "second"] {
+            apply_stream_event(&mut app, StreamEvent::ReasoningChunk(chunk.to_string()));
+        }
+        let lines: Vec<String> = components::chat::feed_lines(&app, 80)
+            .iter()
+            .map(|line| mouse::strip_ansi(line).trim_end().to_string())
+            .collect();
+        let all = lines.join("\n");
+        assert!(
+            all.contains("The quick fox\n\n- one\n- two\nend\n"),
+            "{all}"
+        );
+        assert!(all.contains("first thought\nsecond"), "{all}");
+        for hidden in ["TOOL:", "hidden", "open"] {
+            assert!(!all.contains(hidden), "{hidden}: {all}");
+        }
+    }
+
+    #[test]
+    fn a_reply_that_breaks_off_keeps_the_part_that_was_shown() {
+        let mut app = test_app();
+        let chunk = |app: &mut App, text: &str| {
+            apply_stream_event(app, StreamEvent::Chunk(text.to_string()));
+        };
+        let error = |app: &mut App| {
+            apply_stream_event(app, StreamEvent::Error("cut off".to_string()));
+        };
+        apply_stream_event(&mut app, StreamEvent::Start);
+        chunk(&mut app, "Half an\nanswer");
+        chunk(&mut app, "\n[Stream interrupted: reset]");
+        error(&mut app);
+        let last_two = |app: &App| -> Vec<String> {
+            let from = app.messages.len() - 2;
+            app.messages[from..]
+                .iter()
+                .map(|m| m.content.clone())
+                .collect()
+        };
+        assert_eq!(last_two(&app), ["Half an\nanswer", "cut off"]);
+
+        apply_stream_event(&mut app, StreamEvent::Start);
+        chunk(&mut app, "Up to here");
+        app.stop_turn();
+        assert_eq!(last_two(&app), ["cut off", "Up to here"]);
+
+        // Neither the bare note nor a finished answer comes once more.
+        apply_stream_event(&mut app, StreamEvent::Start);
+        chunk(&mut app, "[API error: overloaded]");
+        error(&mut app);
+        assert_eq!(last_two(&app), ["Up to here", "cut off"]);
+        chunk(&mut app, "Whole");
+        apply_stream_event(
+            &mut app,
+            StreamEvent::ResponseComplete {
+                content: "Whole".to_string(),
+                metrics: metrics(),
+            },
+        );
+        app.stop_turn();
+        assert_eq!(last_two(&app), ["cut off", "Whole"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_the_model_says_between_tool_calls_stays_in_the_feed() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/v1", listener.local_addr().expect("addr"));
+        std::thread::spawn(move || {
+            let mut rounds = ["first look", "second look", "the end"].iter();
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+                let mut seen = Vec::new();
+                let mut buffer = [0u8; 65536];
+                while let Ok(n) = stream.read(&mut buffer)
+                    && n > 0
+                {
+                    seen.extend_from_slice(&buffer[..n]);
+                }
+                if !seen.starts_with(b"POST") {
+                    continue;
+                }
+                let text = rounds.next().copied().unwrap_or("too many");
+                let mut delta = serde_json::json!({ "content": text });
+                if text.ends_with("look") {
+                    delta["tool_calls"] = serde_json::json!([{"index": 0, "id": text,
+                        "function": {"name": "fs", "arguments":
+                            "{\"operation\":\"list\",\"path\":\".\"}"}}]);
+                }
+                let event = serde_json::json!({"choices": [{"index": 0, "delta": delta}]});
+                let body = format!("data: {event}\n\ndata: [DONE]\n\n");
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let mut app = test_app();
+        app.evolution = None;
+        for provider in app.config.providers.values_mut() {
+            provider.base_url = url.clone();
+            provider.api_key = "k".to_string();
+            provider.env_file = None;
+        }
+        app.config.auto_route = false;
+        process_user_input(&mut app, "look twice".to_string())
+            .await
+            .expect("turn started");
+        let mut events = app.stream_rx.take().expect("events");
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_secs(30), events.recv()).await
+        {
+            let done = matches!(event, StreamEvent::Done);
+            apply_stream_event(&mut app, event);
+            if done {
+                break;
+            }
+        }
+        let said: Vec<&str> = app
+            .messages
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(said, ["first look", "second look", "the end"]);
+    }
+
+    #[test]
+    fn nothing_the_terminal_would_obey_is_drawn() {
+        const HOSTILE: &str = "a\u{1b}]0;title\u{7}b\u{1b}[2J\u{9b}2J\tc\u{202e}d";
+        let mut app = test_app();
+        let args = serde_json::json!({"operation": "write",
+            "file": format!("{HOSTILE}\nx"), "new_string": HOSTILE});
+        apply_stream_event(
+            &mut app,
+            StreamEvent::ToolResult {
+                name: "edit".to_string(),
+                args: args.to_string(),
+                result: HOSTILE.to_string(),
+                success: true,
+            },
+        );
+        app.add_assistant_message(HOSTILE.to_string(), None, None);
+        apply_stream_event(
+            &mut app,
+            StreamEvent::MultiModelResponse {
+                name: HOSTILE.to_string(),
+                content: HOSTILE.to_string(),
+                metrics: metrics(),
+            },
+        );
+        app.is_streaming = true;
+        app.streaming_content = HOSTILE.to_string();
+        app.is_reasoning = true;
+        app.reasoning_content = HOSTILE.to_string();
+        app.input = format!("{HOSTILE}\r{HOSTILE}");
+        app.mcp_splash_notes.push_back(format!("{HOSTILE}\n"));
+
+        let ours = regex::Regex::new("\u{1b}\\[[0-9;]*m").expect("pattern");
+        let clean = |text: &str| {
+            let text = ours.replace_all(text, "").into_owned();
+            !text.chars().any(|c| c.is_control() || c == '\u{202e}')
+        };
+        let (feed, _) = mouse::build_rendered_lines(&app, 60);
+        assert!(feed.iter().filter(|line| line.contains("␛]0;")).count() >= 7);
+        for line in &feed {
+            assert!(clean(line), "{line:?}");
+        }
+        for line in components::chat::wrap_input_text(&app.input, 20) {
+            assert!(clean(&line), "{line:?}");
+        }
+        assert!(!app.mcp_splash_notes.is_empty());
+        for (line, _) in app.mcp_splash_lines() {
+            assert!(clean(&line), "{line:?}");
+        }
+        // What was pasted is sent as it was.
+        assert!(app.input.contains('\t'));
+    }
+
+    #[test]
+    fn a_panic_beside_the_interface_leaves_its_terminal_alone() {
+        use std::sync::atomic::Ordering;
+        TUI_ACTIVE.store(true, Ordering::SeqCst);
+        let printed = std::thread::Builder::new()
+            .name("tokio-runtime-worker".to_string())
+            .spawn(leave_after_panic)
+            .expect("thread")
+            .join()
+            .expect("join");
+        let still_active = TUI_ACTIVE.swap(false, Ordering::SeqCst);
+        assert!(still_active, "the terminal was taken from a running TUI");
+        assert!(!printed);
+        assert!(
+            leave_after_panic(),
+            "without the TUI every panic is printed"
+        );
     }
 }

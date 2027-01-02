@@ -26,6 +26,7 @@ fn fast_pool() -> McpPool {
     McpPool::new(PoolOptions {
         connect_timeout: Duration::from_secs(10),
         request_timeout: Duration::from_secs(10),
+        call_timeout: Duration::from_secs(10),
         health_interval: Duration::from_millis(100),
         initial_backoff: Duration::from_millis(50),
         max_backoff: Duration::from_millis(200),

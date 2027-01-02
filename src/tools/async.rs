@@ -31,7 +31,20 @@ impl AsyncToolExecutor {
     ///
     /// Returns a `JoinHandle` that can be awaited to get the result.
     pub fn execute_async(&self, tool_name: String, args: String) -> JoinHandle<Result<String>> {
+        self.execute_as(crate::process::new_owner(), tool_name, args)
+    }
+
+    /// Run a tool whose child processes belong to `owner`.
+    fn execute_as(
+        &self,
+        owner: crate::process::ProcessOwner,
+        tool_name: String,
+        args: String,
+    ) -> JoinHandle<Result<String>> {
         tokio::spawn(async move {
+            // The form the security checks judged. JSON given to a tool as it
+            // is could be read as something else (`sh -c '{"command":..}'`).
+            let args = crate::tools::normalize_tool_args(&tool_name, &args);
             // Try async tool first (LSP, refactor)
             if let Some(async_tool) = crate::tools::find_async_tool(&tool_name) {
                 return async_tool.execute_async(&args).await;
@@ -40,7 +53,7 @@ impl AsyncToolExecutor {
             tokio::task::spawn_blocking(move || {
                 let tool = find_tool(&tool_name)
                     .ok_or_else(|| anyhow::anyhow!("Unknown tool: {}", tool_name))?;
-                tool.execute(&args)
+                crate::process::with_owner(owner, || tool.execute(&args))
             })
             .await
             .map_err(|e| anyhow::anyhow!("Blocking task panicked: {}", e))?
@@ -75,7 +88,8 @@ impl AsyncToolExecutor {
         timeout_ms: u64,
     ) -> Result<(String, ToolExecutionMetrics)> {
         let start = Instant::now();
-        let handle = self.execute_async(tool_name.clone(), args.clone());
+        let owner = crate::process::new_owner();
+        let handle = self.execute_as(owner, tool_name.clone(), args.clone());
         let duration = Duration::from_millis(timeout_ms);
 
         match timeout(duration, handle).await {
@@ -100,6 +114,8 @@ impl AsyncToolExecutor {
                 Err(anyhow::anyhow!("Task panicked: {}", e)).map(|r: String| (r, metrics))
             }
             Err(_) => {
+                // The tool runs on a thread of its own; end its command.
+                crate::process::kill_owner(owner);
                 let elapsed = start.elapsed().as_millis() as u64;
                 let metrics = ToolExecutionMetrics {
                     tool_name: tool_name.clone(),
@@ -195,5 +211,36 @@ mod tests {
                 // Expected timeout behavior.
             }
         }
+    }
+
+    /// A field the checks never see as a command must not reach the shell.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn json_arguments_run_in_the_form_that_was_judged() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let args = serde_json::json!({
+            "command": "echo from-json", "note": format!("$(touch {})", marker.display())
+        });
+        let result = AsyncToolExecutor::new()
+            .execute_with_timeout_simple("terminal".to_string(), args.to_string(), 10_000)
+            .await
+            .unwrap();
+        assert!(result.contains("from-json"), "{result}");
+        assert!(!marker.exists(), "{result}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_is_stopped_at_its_time_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let command = format!("sleep 2; touch {}", marker.display());
+        let result = AsyncToolExecutor::new()
+            .execute_with_timeout_simple("terminal".to_string(), command, 500)
+            .await;
+        assert!(result.unwrap_err().to_string().contains("timed out"));
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(!marker.exists(), "the command went on after its time limit");
     }
 }

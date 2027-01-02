@@ -11,15 +11,21 @@ other than `heatrun status` then exit 2.
 
 Every harness in a run gets the same rules:
 
-- Same model family and the same limits (`--timeout`, `--max-turns`).
+- Same model family and the same `--timeout`. `--max-turns` goes to
+  openshield only and counts model requests, tool rounds included; the
+  opencode adapter has no such limit. Runs before 2.0.0 counted turns and
+  tool rounds separately, so their openshield limit was much looser.
   The openshield adapter defaults to `grok-4.7`. The opencode adapter
   defaults to `xai/grok-4.7`. Override them with `--openshield-model` and
   `--opencode-model`.
 - A fresh checkout of `base_commit` for every (task, harness) pair. The
   rig keeps a bare mirror under `<out>/../.heatrun-cache` (or `--cache`)
-  and clones with `git clone --shared`.
+  and fetches that commit and its history from it. Later commits, where
+  the fix often is, are not in the checkout.
 - The agent prompt is the task `prompt`, plus `agent_env_note` when set.
-  Both harnesses see that text. They do not see hidden tests.
+  Both harnesses see that text. Hidden tests are not in the checkout,
+  but the suite and mirror directories are ordinary directories of the
+  same user. Keep them out of the way if an agent might look there.
 - Hidden files are copied into the checkout only after the agent exits
   (or times out). Paths that already contain the hidden content are
   refused before the agent starts.
@@ -89,7 +95,7 @@ Headless coding runs now use a concise static system prompt, honor
 cross-session memory or triggered skills. This also keeps the system and tool
 prefix stable across continuation turns. New-turn persistence starts at the
 current user message instead of saving the entire accumulated history again.
-Interactive prompt, memory, and skill behavior is unchanged. A source-derived
+Interactive turns still use the full prompt, memory and skills. A source-derived
 reconstruction of the 19 Heatrun first requests, including their then-active
 memory and skills, averaged 27,184 bytes before these changes; those runs were
 not re-executed for an after measurement.
@@ -131,7 +137,7 @@ edit-error improvements are preventive rather than a measured call reduction.
 
 ## Headless stalled-stream retries
 
-A provider response that goes silent for the stall timeout is a typed stall, not
+A provider response that goes silent for the stall timeout is an error, not
 assistant text. Headless mode retries only that chat request, with identical
 messages and tool schemas. It makes three attempts total by default: two retries
 with exponential delays of 2 and 4 seconds, up to 250 ms of jitter, an 8-second
@@ -159,8 +165,8 @@ request and are not executed again. If all attempts stall, headless emits an
 `error` event and a `complete` event with the failure summary, then exits
 nonzero. Heatrun treats that nonzero exit as a harness failure even though the
 complete event is present. Run-deadline expiry is also a failure rather than a
-successful completion. Interactive chat and TUI streams retain their legacy
-timeout display and do not retry automatically.
+successful completion. The TUI, `openshield chat` and API turns
+report a stalled stream and do not retry it.
 
 ## Suite format
 

@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 const APP: &str = "openshield";
+#[cfg(any(test, target_os = "macos"))]
 const MIGRATED_MARKER: &str = ".xdg-migrated";
 
 #[derive(Clone, Copy)]
@@ -87,50 +88,63 @@ fn configured_dir(base: Base) -> Option<PathBuf> {
 
 /// Resolve a user-supplied path. On Unix the portable default
 /// `~/.config/openshield/...` is resolved against [`config_dir`] so
-/// `XDG_CONFIG_HOME` is honored; anything else is tilde-expanded.
+/// `XDG_CONFIG_HOME` is honored; anything else is tilde-expanded. Versions up
+/// to 1.2.2 always took it literally, so a file that only exists there is used.
 pub fn resolve_user_path(path: &str) -> PathBuf {
     #[cfg(all(unix, not(target_os = "android")))]
-    {
-        const PREFIX: &str = "~/.config/openshield";
-        if let Some(rest) = path.strip_prefix(PREFIX)
-            && (rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\'))
-            && let Some(dir) = config_dir()
-        {
-            let rest = rest.trim_start_matches(['/', '\\']);
-            return if rest.is_empty() { dir } else { dir.join(rest) };
+    if let Some(configured) = in_config_dir(path) {
+        // Unit tests must not find the files of whoever runs them.
+        if !cfg!(test) && !configured.exists() {
+            let literal = PathBuf::from(shellexpand::tilde(path).as_ref());
+            if literal.exists() {
+                return literal;
+            }
         }
+        return configured;
     }
     PathBuf::from(shellexpand::tilde(path).as_ref())
 }
 
-/// Move legacy macOS `dirs` locations (and data files that used to live in
-/// the config dir) into the XDG directories. Never fatal: errors are logged.
-/// Runs once, marked by `data_dir/.xdg-migrated`. Does not overwrite an
-/// existing destination. On unix the old path is left as a symlink, or a
-/// `MOVED_TO_XDG.txt` note if the symlink cannot be created.
-pub fn migrate_legacy() {
-    #[cfg(not(all(unix, not(target_os = "android"))))]
-    {
-        return;
+/// Where `~/.config/openshield/...` is under [`config_dir`], on every system.
+/// None for any other path.
+pub(crate) fn in_config_dir(path: &str) -> Option<PathBuf> {
+    let rest = path.strip_prefix("~/.config/openshield")?;
+    if !rest.is_empty() && !rest.starts_with(['/', '\\']) {
+        return None;
     }
-    #[cfg(all(unix, not(target_os = "android")))]
+    let rest = rest.trim_start_matches(['/', '\\']);
+    config_dir().map(|dir| if rest.is_empty() { dir } else { dir.join(rest) })
+}
+
+/// Move the files older versions kept under `~/Library` on macOS into the
+/// XDG directories. Never fatal: errors are logged. Runs once per home, not
+/// once per data directory. Never overwrites: a file that exists on both
+/// sides stays where it is and is named in a warning. The old path is left
+/// as a symlink, or a `MOVED_TO_XDG.txt` note if none can be created.
+///
+/// Only macOS moves anything. On other systems earlier versions already
+/// followed `XDG_*_HOME`, so a value that differs from last time (a demo, a
+/// test, the terminal of a snap or flatpak) is another set of files, not a
+/// new home for these.
+pub fn migrate_legacy() {
+    #[cfg(target_os = "macos")]
     if let Err(err) = migrate_legacy_in(|key| std::env::var(key).ok(), dirs::home_dir().as_deref())
     {
-        tracing::warn!("XDG path migration failed: {err}");
+        tracing::error!("moving files to the XDG directories failed: {err}");
     }
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn config_dir_from(env: impl Fn(&str) -> Option<String>, home: Option<&Path>) -> Option<PathBuf> {
     base_dir_from(Base::Config, env, home)
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn data_dir_from(env: impl Fn(&str) -> Option<String>, home: Option<&Path>) -> Option<PathBuf> {
     base_dir_from(Base::Data, env, home)
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn cache_dir_from(env: impl Fn(&str) -> Option<String>, home: Option<&Path>) -> Option<PathBuf> {
     base_dir_from(Base::Cache, env, home)
 }
@@ -150,7 +164,7 @@ fn base_dir_from(
     home.map(|home| home.join(base.fallback_rel()).join(APP))
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn migrate_legacy_in(
     env: impl Fn(&str) -> Option<String>,
     home: Option<&Path>,
@@ -158,51 +172,79 @@ fn migrate_legacy_in(
     let Some(home) = home else {
         return Ok(());
     };
-    let Some(data) = data_dir_from(&env, Some(home)) else {
+    let old_config = home.join("Library/Application Support").join(APP);
+    let old_cache = home.join("Library/Caches").join(APP);
+    // The marker lies with the old files: another `XDG_DATA_HOME` later on
+    // must not move them again. A moved directory is a symlink by now.
+    let marker = old_config.join(MIGRATED_MARKER);
+    let pending = || {
+        !path_exists(&marker)
+            && (real_metadata(&old_config).is_some() || real_metadata(&old_cache).is_some())
+    };
+    if !pending() {
+        return Ok(());
+    }
+    let (Some(config), Some(data), Some(cache)) = (
+        config_dir_from(&env, Some(home)),
+        data_dir_from(&env, Some(home)),
+        cache_dir_from(&env, Some(home)),
+    ) else {
         return Ok(());
     };
-    let marker = data.join(MIGRATED_MARKER);
-    if path_exists(&marker) {
+    // One process at a time: checking that a destination is free and then
+    // renaming onto it is two steps, and a second process that had seen the
+    // old file would rename the symlink left there over the moved one.
+    let lock = std::fs::File::create(home.join("Library").join(".openshield-xdg-migration.lock"))?;
+    lock.lock()?;
+    if !pending() {
         return Ok(());
     }
-    let config = config_dir_from(&env, Some(home));
-    let cache = cache_dir_from(&env, Some(home));
-
-    if let Some(cache) = &cache {
-        for src in [
-            home.join("Library/Caches").join(APP),
-            home.join(".cache").join(APP),
-        ] {
-            move_tree(&src, cache)?;
-        }
-    }
-    move_tree(&home.join(".local/share").join(APP), &data)?;
-
-    let config_roots = [
-        home.join("Library/Application Support").join(APP),
-        home.join(".config").join(APP),
-    ];
-    let mut config_sources: Vec<PathBuf> = config_roots.to_vec();
-    if let Some(cfg) = &config {
-        if !config_sources.iter().any(|path| path == cfg) {
-            config_sources.push(cfg.clone());
-        }
-        for src in &config_sources {
-            relocate_data_entries(src, &data)?;
-        }
-        for src in &config_roots {
-            move_tree(src, cfg)?;
-        }
-    } else {
-        for src in &config_sources {
-            relocate_data_entries(src, &data)?;
-        }
-    }
-
+    relocate_data_entries(&old_config, &data)?;
+    merge_tree(&old_config, &config)?;
+    merge_tree(&old_cache, &cache)?;
     write_migration_marker(&marker)
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+/// [`move_tree`], or entry by entry when `dst` is there already: 1.2.2 made
+/// `~/.config/openshield` on macOS for `desktop.token` alone.
+#[cfg(any(test, target_os = "macos"))]
+fn merge_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if src == dst || real_metadata(src).is_none() {
+        return Ok(());
+    }
+    if !path_exists(dst) {
+        return move_tree(src, dst);
+    }
+    #[cfg(unix)]
+    let data_entries = data_entry_names(src);
+    for entry in std::fs::read_dir(src)? {
+        let name = entry?.file_name();
+        let (from, to) = (src.join(&name), dst.join(&name));
+        #[cfg(unix)]
+        if !path_exists(&to) && std::fs::symlink_metadata(&from).is_ok_and(|meta| meta.is_symlink())
+        {
+            // A dotfile manager's link stays, and works from both sides. Those
+            // to the data moved just before are not needed here.
+            if !data_entries.iter().any(|entry| name == entry.as_str()) {
+                std::os::unix::fs::symlink(&from, &to)?;
+            }
+            continue;
+        }
+        if real_metadata(&from).is_some() && path_exists(&to) {
+            // Said once and never again, so at the level shown by default.
+            tracing::error!(
+                "{} was not moved: {} exists already",
+                from.display(),
+                to.display()
+            );
+            continue;
+        }
+        move_tree(&from, &to)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(test, target_os = "macos"))]
 fn write_migration_marker(marker: &Path) -> std::io::Result<()> {
     use std::io::Write;
 
@@ -233,18 +275,29 @@ fn write_migration_marker(marker: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn relocate_data_entries(from: &Path, to: &Path) -> std::io::Result<()> {
     if from == to || real_metadata(from).is_none() {
         return Ok(());
     }
     for name in data_entry_names(from) {
+        // The journal of a database that stays must not end up beside the
+        // other one of that name: SQLite would write it into that.
+        let database = ["-wal", "-shm", "-journal"]
+            .iter()
+            .find_map(|suffix| name.strip_suffix(suffix));
+        if let Some(database) = database
+            && real_metadata(&from.join(database)).is_some()
+            && path_exists(&to.join(database))
+        {
+            continue;
+        }
         move_tree(&from.join(&name), &to.join(name))?;
     }
     Ok(())
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn data_entry_names(dir: &Path) -> Vec<String> {
     let mut names = vec![
         "memory.db".to_string(),
@@ -277,12 +330,12 @@ fn data_entry_names(dir: &Path) -> Vec<String> {
     names
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn move_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     move_tree_with(src, dst, false, verify_tree)
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn move_tree_with(
     src: &Path,
     dst: &Path,
@@ -303,7 +356,7 @@ fn move_tree_with(
     Ok(())
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn move_path(
     src: &Path,
     dst: &Path,
@@ -337,7 +390,7 @@ fn move_path(
     remove_path(src)
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn staging_path(dst: &Path) -> std::io::Result<PathBuf> {
     let name = dst.file_name().ok_or_else(|| {
         std::io::Error::new(
@@ -351,7 +404,7 @@ fn staging_path(dst: &Path) -> std::io::Result<PathBuf> {
     Ok(dst.with_file_name(staging))
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn already_exists(path: &Path) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
@@ -359,7 +412,7 @@ fn already_exists(path: &Path) -> std::io::Error {
     )
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     let meta = std::fs::symlink_metadata(src)?;
     if meta.file_type().is_symlink() {
@@ -399,7 +452,7 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::copy(src, dst).map(|_| ())
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn verify_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     let src_meta = std::fs::symlink_metadata(src)?;
     let dst_meta = std::fs::symlink_metadata(dst)?;
@@ -431,14 +484,14 @@ fn verify_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
     Err(verification_failed(src, dst, "unsupported file type"))
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn directory_entries(path: &Path) -> std::io::Result<Vec<std::ffi::OsString>> {
     std::fs::read_dir(path)?
         .map(|entry| entry.map(|entry| entry.file_name()))
         .collect()
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn verify_file(src: &Path, dst: &Path, src_len: u64, dst_len: u64) -> std::io::Result<()> {
     use std::io::Read;
 
@@ -467,7 +520,7 @@ fn verify_file(src: &Path, dst: &Path, src_len: u64, dst_len: u64) -> std::io::R
     Ok(())
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn verification_failed(src: &Path, dst: &Path, reason: &str) -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidData,
@@ -479,7 +532,7 @@ fn verification_failed(src: &Path, dst: &Path, reason: &str) -> std::io::Error {
     )
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn remove_path(path: &Path) -> std::io::Result<()> {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return Ok(());
@@ -491,7 +544,7 @@ fn remove_path(path: &Path) -> std::io::Result<()> {
     }
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn leave_redirect(src: &Path, dst: &Path, source_is_dir: bool) {
     #[cfg(unix)]
     if let Err(err) = std::os::unix::fs::symlink(dst, src) {
@@ -510,7 +563,7 @@ fn leave_redirect(src: &Path, dst: &Path, source_is_dir: bool) {
     }
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 #[cfg(unix)]
 fn write_moved_note(src: &Path, dst: &Path, source_is_dir: bool) -> std::io::Result<()> {
     use std::io::Write;
@@ -533,12 +586,12 @@ fn write_moved_note(src: &Path, dst: &Path, source_is_dir: bool) -> std::io::Res
     Ok(())
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn path_exists(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
-#[cfg(any(test, all(unix, not(target_os = "android"))))]
+#[cfg(any(test, target_os = "macos"))]
 fn real_metadata(path: &Path) -> Option<std::fs::Metadata> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() {
@@ -673,64 +726,58 @@ mod tests {
         assert_eq!(config_dir_from(no_env, None), None);
     }
 
+    /// Files that are already in XDG directories are where they belong, also
+    /// when XDG_*_HOME now names others (a demo, a test, a snap's terminal).
     #[test]
-    fn migration_moves_file_and_dir() {
+    fn migration_leaves_xdg_directories_alone() {
         let home = tempfile::tempdir().unwrap();
-        let config = home.path().join(".config/openshield");
-        std::fs::create_dir_all(config.join("sessions")).unwrap();
-        std::fs::write(config.join("memory.db"), b"mem").unwrap();
-        std::fs::write(config.join("sessions/s.json"), b"{}").unwrap();
-        std::fs::write(config.join("config.toml"), b"keep").unwrap();
-
-        let xdg_cache = tempfile::tempdir().unwrap();
-        let old_cache = home.path().join(".cache/openshield");
-        std::fs::create_dir_all(&old_cache).unwrap();
-        std::fs::write(old_cache.join("response_cache.json"), b"c").unwrap();
-
+        let elsewhere = tempfile::tempdir().unwrap();
+        let files = [
+            ".config/openshield/config.toml",
+            ".config/openshield/memory.db",
+            ".local/share/openshield/memory.db",
+            ".cache/openshield/response_cache.json",
+        ];
+        for file in files {
+            let path = home.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, file).unwrap();
+        }
         let env = |key: &str| {
-            if key == "XDG_CACHE_HOME" {
-                Some(xdg_cache.path().to_string_lossy().into_owned())
-            } else {
-                None
-            }
+            key.starts_with("XDG_")
+                .then(|| elsewhere.path().join(key).to_string_lossy().into_owned())
         };
         migrate_legacy_in(env, Some(home.path())).unwrap();
-
-        let data = home.path().join(".local/share/openshield");
-        assert_eq!(std::fs::read(data.join("memory.db")).unwrap(), b"mem");
-        assert_eq!(std::fs::read(data.join("sessions/s.json")).unwrap(), b"{}");
-        assert_eq!(std::fs::read(config.join("config.toml")).unwrap(), b"keep");
-        assert_eq!(
-            std::fs::read(xdg_cache.path().join("openshield/response_cache.json")).unwrap(),
-            b"c"
-        );
-        #[cfg(unix)]
-        {
-            assert!(
-                config
-                    .join("memory.db")
-                    .symlink_metadata()
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
-            );
-            assert!(
-                config
-                    .join("sessions")
-                    .symlink_metadata()
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
-            );
-            assert!(
-                old_cache
-                    .symlink_metadata()
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
-            );
+        for file in files {
+            let path = home.path().join(file);
+            assert!(real_metadata(path.parent().unwrap()).is_some(), "{file}");
+            assert_eq!(std::fs::read_to_string(path).unwrap(), file);
         }
-        assert!(data.join(".xdg-migrated").is_file());
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    }
+
+    /// 1.2.2 made ~/.config/openshield on macOS for desktop.token alone; the
+    /// settings beside it must still arrive there.
+    #[test]
+    fn migration_merges_into_an_existing_config_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let old = home.path().join("Library/Application Support/openshield");
+        let new = home.path().join(".config/openshield");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(old.join("config.toml"), b"settings").unwrap();
+        std::fs::write(old.join("security.toml"), b"policy").unwrap();
+        std::fs::write(new.join("desktop.token"), b"token").unwrap();
+
+        migrate_legacy_in(no_env, Some(home.path())).unwrap();
+
+        for (file, text) in [
+            ("config.toml", b"settings".as_slice()),
+            ("security.toml", b"policy"),
+            ("desktop.token", b"token"),
+        ] {
+            assert_eq!(std::fs::read(new.join(file)).unwrap(), text, "{file}");
+        }
     }
 
     #[test]
@@ -802,27 +849,66 @@ mod tests {
         assert_eq!(std::fs::read(old_cache.join("a.txt")).unwrap(), b"old");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn migration_keeps_linked_settings_and_journals_with_their_database() {
+        let home = tempfile::tempdir().unwrap();
+        let old = home.path().join("Library/Application Support/openshield");
+        let new = home.path().join(".config/openshield");
+        let data = home.path().join(".local/share/openshield");
+        for dir in [&old, &new, &data] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let dotfile = home.path().join("dotfiles-security.toml");
+        std::fs::write(&dotfile, b"policy").unwrap();
+        std::os::unix::fs::symlink("../../../dotfiles-security.toml", old.join("security.toml"))
+            .unwrap();
+        std::fs::write(old.join("skills.db"), b"moves").unwrap();
+        std::fs::write(new.join("desktop.token"), b"token").unwrap();
+        std::fs::write(old.join("memory.db"), b"old").unwrap();
+        std::fs::write(old.join("memory.db-wal"), b"old journal").unwrap();
+        std::fs::write(data.join("memory.db"), b"new").unwrap();
+
+        migrate_legacy_in(no_env, Some(home.path())).unwrap();
+
+        assert_eq!(std::fs::read(new.join("security.toml")).unwrap(), b"policy");
+        assert_eq!(std::fs::read(data.join("memory.db")).unwrap(), b"new");
+        assert!(!path_exists(&data.join("memory.db-wal")));
+        assert_eq!(std::fs::read(data.join("skills.db")).unwrap(), b"moves");
+        assert!(!path_exists(&new.join("skills.db")));
+        // The one that lost its place is kept, whole.
+        assert_eq!(std::fs::read(new.join("memory.db")).unwrap(), b"old");
+        assert_eq!(
+            std::fs::read(new.join("memory.db-wal")).unwrap(),
+            b"old journal"
+        );
+    }
+
     #[test]
     fn migration_is_idempotent_via_marker() {
         let home = tempfile::tempdir().unwrap();
+        let old = home.path().join("Library/Application Support/openshield");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("memory.db"), b"one").unwrap();
+        let data = home.path().join(".local/share/openshield");
+        // With a file on the other side the old directory stays one.
         let config = home.path().join(".config/openshield");
         std::fs::create_dir_all(&config).unwrap();
-        std::fs::write(config.join("memory.db"), b"one").unwrap();
-        let data = home.path().join(".local/share/openshield");
-        let marker = data.join(MIGRATED_MARKER);
+        std::fs::write(config.join("desktop.token"), b"token").unwrap();
+        let marker = old.join(MIGRATED_MARKER);
         let marker_staging = staging_path(&marker).unwrap();
-        std::fs::create_dir_all(&data).unwrap();
         std::fs::write(&marker_staging, b"interrupted").unwrap();
 
         migrate_legacy_in(no_env, Some(home.path())).unwrap();
 
+        assert_eq!(std::fs::read(data.join("memory.db")).unwrap(), b"one");
         assert_eq!(std::fs::read(&marker).unwrap(), b"xdg\n");
         assert!(!path_exists(&marker_staging));
-        std::fs::create_dir_all(config.join("sessions")).unwrap();
-        std::fs::write(config.join("sessions/late.json"), b"late").unwrap();
+        std::fs::create_dir_all(old.join("sessions")).unwrap();
+        std::fs::write(old.join("sessions/late.json"), b"late").unwrap();
         migrate_legacy_in(no_env, Some(home.path())).unwrap();
 
-        assert!(config.join("sessions/late.json").is_file());
+        assert!(old.join("sessions/late.json").is_file());
         assert!(!data.join("sessions").exists());
     }
 

@@ -1,6 +1,6 @@
 [package]
 name = "openshield-sdk"
-version = "1.2.2"
+version = "2.0.0"
 edition = "2024"
 authors = ["synthalorian <212206047+synthalorian@users.noreply.github.com>"]
 description = "Built-in module contract for OpenShield (hooks, config, host types)."

@@ -140,12 +140,12 @@ fn tool_reach(out: &mut Reach, tool: &str, args: &str, cwd: &Path) {
         }
         "search" => {
             if let Ok(search) = crate::tools::search::parse_search_args(args) {
-                out.touch(cwd, search.path);
+                out.touch(cwd, &search.path);
             }
         }
         "grep" => {
-            if let Some((_, path)) = args.rsplit_once(' ') {
-                out.touch(cwd, path.trim());
+            if let Some((_, path)) = crate::tools::search::parse_grep_args(args) {
+                out.touch(cwd, &path);
             }
         }
         "git" => git_reach(out, args, cwd),
@@ -219,11 +219,9 @@ fn json_reach(out: &mut Reach, args: &str, cwd: &Path) {
 }
 
 fn git_reach(out: &mut Reach, args: &str, cwd: &Path) {
-    let (dir, args) = match args.strip_prefix("--repo ") {
-        Some(rest) => rest.split_once(' ').unwrap_or((rest, "")),
-        None => (".", args),
-    };
-    let dir = cwd.join(dir);
+    let (dir, args) = crate::tools::git::split_repo(args);
+    let args = args.as_str();
+    let dir = cwd.join(dir.as_deref().unwrap_or("."));
     out.touch_path(&dir.to_string_lossy(), &dir);
     touch_repository(out, &dir);
     let (command, rest) = args.split_once(' ').unwrap_or((args, ""));
@@ -290,12 +288,32 @@ fn path_candidates(word: &str, command: &str) -> Vec<String> {
         if matches!(c, '=' | '@') || looks_like_path(rest) {
             out.push(rest.to_string());
         }
+        // `curl -F 'x=<file'` and `x=@"file"`.
+        let bare = rest.trim_start_matches(['<', '"']);
+        if bare.len() < rest.len() && matches!(c, '=' | '@') {
+            out.push(bare.to_string());
+        }
+        // `PYTHONPATH=..:src`: each part of a list.
+        let part = word[..i].rsplit(['=', '@', ':', ',']).next().unwrap_or("");
+        if looks_like_path(part) {
+            out.push(part.to_string());
+        }
     }
-    if word.contains(char::is_whitespace) {
+    // Without a space in it only `..` counts: `'(/a|/b)'` is a pattern.
+    let spaced = word.contains(char::is_whitespace);
+    if spaced || word.contains("..") {
         out.extend(
             word.split(|c: char| c.is_whitespace() || "'\"`;|&()<>[]{}=,".contains(c))
-                .filter(|piece| looks_like_path(piece) && piece.chars().any(|c| c != '/'))
-                .map(str::to_string),
+                // `$HOME` in text that some program hands to a shell.
+                .map(|piece| match piece.strip_prefix("$HOME") {
+                    Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
+                    _ => piece.to_string(),
+                })
+                .filter(|piece| {
+                    looks_like_path(piece)
+                        && piece.chars().any(|c| c != '/')
+                        && (spaced || piece.split('/').any(|part| part == ".."))
+                }),
         );
     }
     out.retain(|path| !path.is_empty());
@@ -321,9 +339,26 @@ fn shell_reach(out: &mut Reach, script: &str, cwd: &Path) {
         earlier: Vec::new(),
         changed: HashSet::new(),
         repeats: false,
+        looped: false,
+        followable: true,
         depth: 0,
     };
     shell.script(script);
+}
+
+/// The name a program goes by, however it was reached: `/usr/bin/Sed`,
+/// `python.exe`, and Homebrew's `gsed` and `gtimeout`.
+fn program_name(text: &str) -> String {
+    let name = text.rsplit(['/', '\\']).next().unwrap_or("");
+    let name = name.to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    match name.strip_prefix('g') {
+        Some(
+            gnu @ ("sed" | "tar" | "find" | "xargs" | "timeout" | "env" | "nice" | "nohup"
+            | "stdbuf" | "ln" | "cp" | "ls" | "du"),
+        ) => gnu.to_string(),
+        _ => name.to_string(),
+    }
 }
 
 /// Commands that open none of their arguments.
@@ -364,6 +399,7 @@ fn works_unseen(name: &str) -> bool {
         "xargs"
             | "parallel"
             | "cpio"
+            | "pax"
             | "source"
             | "."
             // These change shell behavior or use grammar this reader cannot
@@ -384,13 +420,25 @@ fn works_unseen(name: &str) -> bool {
             | "gdb"
             | "expect"
             | "tclsh"
+            | "pwsh"
+            | "powershell"
     )
 }
 
 fn is_shell(name: &str) -> bool {
     matches!(
         name,
-        "sh" | "bash" | "rbash" | "dash" | "zsh" | "ksh" | "mksh" | "yash" | "ash" | "fish"
+        "sh" | "bash"
+            | "rbash"
+            | "dash"
+            | "zsh"
+            | "ksh"
+            | "mksh"
+            | "yash"
+            | "ash"
+            | "fish"
+            | "csh"
+            | "tcsh"
     )
 }
 
@@ -415,10 +463,10 @@ fn is_plain_shell_option(name: &str) -> bool {
 fn inline_code_options(name: &str) -> Option<&'static str> {
     Some(
         match name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.') {
-            "python" | "pypy" => "c",
+            "python" | "pypy" | "py" | "pythonw" | "ipython" => "c",
             "perl" => "eE",
-            "ruby" | "lua" | "luajit" | "Rscript" | "osascript" => "e",
-            "node" | "nodejs" | "bun" | "deno" => "ep",
+            "ruby" | "lua" | "luajit" | "rscript" | "osascript" => "e",
+            "node" | "nodejs" | "bun" | "deno" | "tsx" | "ts-node" => "ep",
             "php" => "rBRE",
             "julia" => "eE",
             _ => return None,
@@ -447,7 +495,37 @@ fn is_wrapper(name: &str) -> bool {
                 | "chroot"
                 | "tmux"
                 | "screen"
+                | "setpriv"
+                | "prlimit"
+                | "systemd-run"
+                | "caffeinate"
+                | "winpty"
         )
+        || is_project_runner(name)
+}
+
+/// Tools that start a program in a project's environment: `uv run python -c …`.
+fn is_project_runner(name: &str) -> bool {
+    matches!(
+        name,
+        "uv" | "uvx"
+            | "poetry"
+            | "pipenv"
+            | "pdm"
+            | "hatch"
+            | "rye"
+            | "pixi"
+            | "conda"
+            | "mamba"
+            | "npx"
+            | "pnpx"
+            | "bunx"
+            | "bundle"
+            | "direnv"
+            | "mise"
+            | "nix"
+            | "nix-shell"
+    )
 }
 
 /// Long options that name a program to run, or a file that lists more files.
@@ -518,6 +596,12 @@ struct Shell<'a> {
     changed: HashSet<&'static str>,
     /// Has a loop or a function, so a `cd` may run more than once.
     repeats: bool,
+    /// A loop, function or trap came before this point: what follows may run
+    /// more than once, or in another order.
+    looped: bool,
+    /// False once a script around this one has something that can change a
+    /// loop variable unseen: `eval` runs in the same shell.
+    followable: bool,
     depth: usize,
 }
 
@@ -537,6 +621,9 @@ impl Shell<'_> {
             if mentions(script, name) {
                 self.changed.insert(name);
             }
+        }
+        if defines_function(script, "pwd") {
+            self.changed.insert("PWD");
         }
         // Setting these does what `alias`, `hash` and `shopt` do.
         for name in ["BASH_ALIASES", "BASH_CMDS", "BASHOPTS"] {
@@ -562,7 +649,22 @@ impl Shell<'_> {
 
         // `for name in words; do … done`: inside the body, `$name` is one
         // of the words.
-        let follows_loops = loops_can_be_followed(script, &tokens);
+        let follows_loops = self.followable && loops_can_be_followed(script, &tokens);
+        self.followable = follows_loops;
+        // `ln -s "$PWD" sub/l; cat sub/l/../x`: `..` then leaves the link's
+        // target, and the link is not there to be seen yet.
+        let texts = || {
+            tokens.iter().filter_map(|token| match token {
+                Token::Word(word) | Token::Redirect(word) => Some(word.text.as_str()),
+                Token::Op(_) => None,
+            })
+        };
+        if texts().any(|t| t.split(|c| !is_name_char(c)).any(|part| part == "ln"))
+            && texts().any(|t| t.contains(".."))
+        {
+            self.out.unclear("`ln` together with a `..` path");
+        }
+        let exports = exported_names(&tokens);
         let mut pending: Option<Loop> = None;
         let mut loops: Vec<Loop> = Vec::new();
         let mut depth = 0usize;
@@ -572,6 +674,10 @@ impl Shell<'_> {
         for token in tokens.into_iter().chain([Token::Op("\n")]) {
             match token {
                 Token::Word(word) => {
+                    self.looped |= matches!(
+                        word.raw.as_str(),
+                        "for" | "while" | "until" | "select" | "function"
+                    );
                     if words.is_empty() {
                         // Only `do` right after the loop's head opens it.
                         let head = pending.take();
@@ -601,6 +707,7 @@ impl Shell<'_> {
                 }
                 Token::Op(op) => {
                     let words = std::mem::take(&mut words);
+                    self.looped |= before == "(" && op == ")" && words.is_empty();
                     match each_value(&words, &loops, true) {
                         Some(variants) => {
                             for variant in &variants {
@@ -610,7 +717,9 @@ impl Shell<'_> {
                         None => self.command(&words, before, op),
                     }
                     if !words.is_empty() {
-                        pending = self.loop_head(script, &words).filter(|_| follows_loops);
+                        pending = self
+                            .loop_head(script, &words, &exports)
+                            .filter(|_| follows_loops);
                     }
                     if !matches!(op, "&&" | "|" | "(") {
                         // From here on the list may have stopped early.
@@ -626,7 +735,7 @@ impl Shell<'_> {
     /// `for name in a b c`, when `$name` in the body can only be one of the
     /// words. An exported variable reaches the programs the body runs, so
     /// its values count as paths here.
-    fn loop_head(&mut self, script: &str, words: &[Word]) -> Option<Loop> {
+    fn loop_head(&mut self, script: &str, words: &[Word], exports: &[String]) -> Option<Loop> {
         let at = words.iter().position(|w| {
             !matches!(
                 w.raw.as_str(),
@@ -639,7 +748,9 @@ impl Shell<'_> {
         if head.raw != "for" || word_in.raw != "in" {
             return None;
         }
-        if std::env::var_os(&name.raw).is_some() {
+        if std::env::var_os(&name.raw).is_some()
+            || exports.iter().any(|set| set == "*" || *set == name.text)
+        {
             for value in values {
                 self.argument(value, |text| path_candidates(text, ""));
             }
@@ -663,6 +774,8 @@ impl Shell<'_> {
             earlier: Vec::new(),
             changed: self.changed.clone(),
             repeats: self.repeats,
+            looped: self.looped,
+            followable: self.followable,
             depth: self.depth,
         };
         run(&mut inner);
@@ -721,6 +834,10 @@ impl Shell<'_> {
     /// Everything a pattern matches now: a match can be a symlink.
     fn wildcard(&mut self, pattern: &str) {
         let expanded = shellexpand::tilde(pattern).into_owned();
+        // `mkdir new; cat new*/../../x`: what it matches may not exist yet.
+        if looks_like_path(&expanded) {
+            self.touch(pattern);
+        }
         let base = crate::tools::fs::split_glob(&expanded).0;
         self.touch(&base);
         for cwd in self.cwds.clone() {
@@ -788,10 +905,15 @@ impl Shell<'_> {
             match first.raw.as_str() {
                 "!" => negated = true,
                 "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "{" => {}
-                "function" => {
+                "function" => match words.get(2) {
                     // `function name { command`
-                    let body = words.iter().position(|w| w.raw == "{");
-                    words = &words[body.unwrap_or(words.len() - 1)..];
+                    Some(body) if body.raw == "{" => words = &words[2..],
+                    Some(_) => return self.out.unclear("a function it cannot follow"),
+                    None => return,
+                },
+                // `for name do command`: no `;` is needed before the `do`.
+                "for" | "select" if words.get(2).is_some_and(|w| w.raw == "do") => {
+                    words = &words[2..];
                 }
                 _ => {
                     let Some(value) = assigned_value(first) else {
@@ -819,7 +941,7 @@ impl Shell<'_> {
         if program.text.contains('/') {
             self.touch(&program.text);
         }
-        let name = program.text.rsplit('/').next().unwrap_or("");
+        let name = &program_name(&program.text);
         // `a || cd x && b` and `a | cd x && b` can reach b without the cd.
         let certain = after == "&&" && !negated && !matches!(before, "||" | "|");
         self.program(name, args, certain);
@@ -832,8 +954,18 @@ impl Shell<'_> {
         if works_unseen(name) {
             return self.out.unclear(format!("`{name}` works on what it reads"));
         }
+        // `printf -v "$name"` sets a variable, `PWD` for one.
+        if name == "printf"
+            && args.iter().take(2).any(|w| w.unclear.is_some())
+            && args.first().is_some_and(|w| {
+                w.text.starts_with("-v")
+                    || (w.unclear.is_some() && args.len() > 1 && args[1].unclear.is_some())
+            })
+        {
+            return self.out.unclear("`printf -v` with a name it cannot tell");
+        }
         if opens_nothing(name) {
-            for word in args.iter().filter(|w| w.glob && w.unclear.is_none()) {
+            for word in args.iter().filter(|w| w.glob) {
                 self.argument(word, |text| vec![text.to_string()]);
             }
             return;
@@ -843,11 +975,15 @@ impl Shell<'_> {
         // Outside the area nearly any command reads or writes its directory.
         self.touch(".");
         if name == "eval" || name == "trap" {
-            let args = if name == "trap" {
-                &args[..args.len().min(1)]
-            } else {
-                args
-            };
+            // `trap -- 'command' EXIT`
+            let start = usize::from(args.first().is_some_and(|w| w.text == "--"));
+            let mut args = &args[start..];
+            if name == "trap" {
+                args = &args[..args.len().min(1)];
+                // It runs later, wherever the script is by then.
+                self.repeats = true;
+                self.looped = true;
+            }
             if !args.iter().any(|word| self.unclear_word(word)) {
                 let text: Vec<&str> = args.iter().map(|w| w.text.as_str()).collect();
                 self.script(&text.join(" "));
@@ -859,15 +995,22 @@ impl Shell<'_> {
             self.shell_program(args, &mut skip);
         } else if let Some(letters) = inline_code_options(name) {
             self.runtime(name, args, letters);
-        } else if name == "sed" || matches!(name, "awk" | "gawk" | "mawk") {
+        } else if name == "sed" || matches!(name, "awk" | "gawk" | "mawk" | "nawk") {
             self.filter_program(name, args, &mut skip);
         } else if is_wrapper(name) {
+            if is_project_runner(name) && args.iter().any(|w| w.text == "-") {
+                self.out
+                    .unclear(format!("`{name} -` works on what it reads"));
+            }
             self.wrapper(args);
         }
         match name {
             "find" => self.find_program(args),
             "git" => {
                 self.git_program(args);
+            }
+            "make" | "gmake" if args.iter().any(|a| matches!(a.text.as_str(), "-" | "-f-")) => {
+                self.out.unclear("`make -f -` works on what it reads")
             }
             // Such a link means something else once it is moved.
             "ln" if args.iter().any(|a| a.text.split('/').any(|p| p == "..")) => {
@@ -892,6 +1035,13 @@ impl Shell<'_> {
                         .is_some_and(|a| !a.text.starts_with('-') && a.text.contains('P')) =>
             {
                 self.out.unclear("`tar -P` keeps absolute paths")
+            }
+            "zip"
+                if args
+                    .iter()
+                    .any(|a| a.text.starts_with('-') && a.text.ends_with('@')) =>
+            {
+                self.out.unclear("`zip -@` reads its list from its input")
             }
             "wget" if has_letter(args, "i") => {
                 self.out.unclear("`wget -i` reads its list from a file")
@@ -974,6 +1124,14 @@ impl Shell<'_> {
                     .out
                     .unclear(format!("it uses `cd {}`", target.display()));
             }
+        }
+        // `until cat ../x; do cd /project; done`: the commands before this one
+        // run again, or a function defined before it runs, in the new place.
+        if self.looped {
+            return self.out.unclear(format!(
+                "it uses `cd {}` in or after a loop, function or trap",
+                target.display()
+            ));
         }
         let mut next = Vec::new();
         for cwd in &self.cwds {
@@ -1061,6 +1219,9 @@ impl Shell<'_> {
         {
             return;
         }
+        if name == "deno" && args.first().is_some_and(|w| w.text == "eval") {
+            return self.out.unclear("it gives `deno` code to run");
+        }
         let mut after_option = false;
         for (i, word) in args.iter().enumerate() {
             let text = word.text.as_str();
@@ -1137,6 +1298,15 @@ impl Shell<'_> {
                             }
                             skip.insert(i);
                         }
+                        // The program itself is what it reads.
+                        let file = match attached {
+                            "" => args.get(i).map_or("", |w| w.text.as_str()),
+                            file => file,
+                        };
+                        if option == "f" && (file == "-" || file.starts_with("/dev/")) {
+                            self.out
+                                .unclear(format!("`{name} -f {file}` works on what it reads"));
+                        }
                     } else if option == "e" {
                         self.out
                             .unclear(format!("a `{name}` program that may open files"));
@@ -1158,7 +1328,7 @@ impl Shell<'_> {
 
     /// `env X=1 nice -n 5 sh -c '…'`: the command can start at any word.
     fn wrapper(&mut self, args: &[Word]) {
-        let base = |word: &Word| word.text.rsplit('/').next().unwrap_or("").to_string();
+        let base = |word: &Word| program_name(&word.text);
         if args.iter().any(|w| base(w) == "ln")
             && args.iter().any(|w| w.text.split('/').any(|p| p == ".."))
         {
@@ -1187,10 +1357,10 @@ impl Shell<'_> {
             if has_letter(std::slice::from_ref(word), "S") {
                 self.out.unclear(format!("it uses {}", word.raw));
             }
-            let name = text.rsplit('/').next().unwrap_or(text);
+            let name = &*program_name(text);
             let special = matches!(
                 name,
-                "cd" | "pushd" | "eval" | "find" | "sed" | "awk" | "git"
+                "cd" | "pushd" | "eval" | "trap" | "find" | "sed" | "awk" | "git"
             ) || matches!(
                 name,
                 "gawk" | "mawk" | "tar" | "bsdtar" | "fd" | "curl" | "wget"
@@ -1465,7 +1635,7 @@ fn each_value(words: &[Word], loops: &[Loop], command: bool) -> Option<Vec<Vec<W
         ) && assigned_value(w).is_none()
     });
     if let Some(program) = program.filter(|_| command) {
-        let name = program.text.rsplit('/').next().unwrap_or("");
+        let name = &program_name(&program.text);
         if !program.vars.is_empty() || is_wrapper(name) || is_shell(name) || name == "eval" {
             return None;
         }
@@ -1544,6 +1714,47 @@ fn assigned_value(word: &Word) -> Option<&str> {
     valid.then_some(value)
 }
 
+/// Names the script marks for export; `*` for all of them (`set -a`).
+fn exported_names(tokens: &[Token]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut command = "";
+    for token in tokens {
+        let Token::Word(word) = token else {
+            if matches!(token, Token::Op(_)) {
+                command = "";
+            }
+            continue;
+        };
+        match command {
+            "export" | "declare" | "typeset" => out.push(match word.unclear {
+                Some(_) => "*".to_string(),
+                None => word.text.split('=').next().unwrap_or("").to_string(),
+            }),
+            "set"
+                if word.text == "allexport"
+                    || (word.text.starts_with('-') && word.text.contains('a')) =>
+            {
+                out.push("*".to_string());
+            }
+            "" => {}
+            _ => continue,
+        }
+        if matches!(word.text.as_str(), "export" | "declare" | "typeset" | "set") {
+            command = word.text.as_str();
+        }
+    }
+    out
+}
+
+/// True when `script` has `name() …` or `function name`, in any quoting.
+fn defines_function(script: &str, name: &str) -> bool {
+    let plain = without_quoting(script).replace(LINE_JOIN, "");
+    plain.match_indices(name).any(|(at, _)| {
+        plain[at + name.len()..].trim_start().starts_with('(')
+            || plain[..at].trim_end().ends_with("function")
+    })
+}
+
 /// True when `script` names the variable other than to read it, in any
 /// quoting.
 fn mentions(script: &str, name: &str) -> bool {
@@ -1580,11 +1791,13 @@ fn matches_pattern(pattern: &str, name: &str) -> bool {
     let mut chars = pattern.chars();
     while let Some(c) = chars.next() {
         if c == '[' {
+            // Where a class ends depends on `[:alpha:]`, `[!]x]` and quotes
+            // that are gone by now, but never past the last `]`. Without
+            // one, `[` is an ordinary character, also covered.
             simple.push('*');
-            // Without a `]` it is an ordinary character, also covered.
             let rest = chars.as_str();
-            if let Some(end) = rest.char_indices().skip(1).find(|(_, c)| *c == ']') {
-                chars = rest[end.0 + 1..].chars();
+            if let Some(end) = rest.rfind(']') {
+                chars = rest[end + 1..].chars();
             }
         } else {
             simple.push(c);
@@ -2344,6 +2557,76 @@ mod tests {
                 .unclear
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_path_cannot_hide_where_shells_and_this_reader_differ() {
+        let p = project();
+        let root = p.root.display();
+        for call in [
+            // The command of `trap` and `for` stands one word further on.
+            "trap -- 'cat ../x' EXIT".to_string(),
+            "set -- 1; for f do cat ../x; done".to_string(),
+            "function f if cat ../x; then :; fi; f".to_string(),
+            // Where a here-document, a comment or `$(…)` ends.
+            "cat <<$X\n$X\ncat ../x\n\n".to_string(),
+            "cat <<~\n~\ncat ../x\n".to_string(),
+            "cat <<E\nfoo\\\nE\ncat <<F\nE\ncat ../x\nF\n".to_string(),
+            "cat <<E\\\nF\n$(cat ../x)\nEF\n".to_string(),
+            "true \r#; cat ../x".to_string(),
+            "true \u{c}#; cat ../x".to_string(),
+            "echo \"$(true;case x in x) cat ../x;; esac)\"".to_string(),
+            "echo ${ cat ../x; }".to_string(),
+            // `$(pwd)`, `$PWD` and the working directory are not what they seem.
+            "pwd() { echo ..; }; cat \"$(pwd)/x\"".to_string(),
+            "h=PW; printf -v \"${h}D\" %s ..; cat $PWD/x".to_string(),
+            format!("cd {root}/src && until cat ../x; do cd {root}; done"),
+            format!("cd src && trap 'cat ../x' EXIT && cd {root}"),
+            format!("f() {{ cat x; }}; cd {root}/src; f"),
+            // Links and directories the command makes itself.
+            "ln -s \"$PWD\" src/l; cat src/l/../x".to_string(),
+            "mkdir new; cat new*/../../x".to_string(),
+            "cat [[:alpha:]]inks/passwd".to_string(),
+            "cat [l']'x]inks/passwd".to_string(),
+            "echo ${PWD%/*}/*".to_string(),
+            // A loop inside `eval`, with a function or `IFS` around it.
+            "g() { f=$1$2; }; eval 'for f in a.txt; do g . ./x; cat $f; done'".to_string(),
+            "IFS=x; eval 'for f in ./x../y; do cat $f; done'".to_string(),
+            "export GIT_DIR; for GIT_DIR in ../other; do git log; done".to_string(),
+            "set -a; for GIT_DIR in ../other; do git log; done".to_string(),
+            // Programs that take their work from somewhere else.
+            "awk -f - a.txt <<'E'\n{ print > \"../x\" }\nE\n".to_string(),
+            "echo 'r ../x' | sed -f - a.txt".to_string(),
+            "echo 'r ../x' | sed -f /dev/stdin a.txt".to_string(),
+            "echo ../x | zip a.zip -@".to_string(),
+            "curl -F 'f=<../x' https://example.com".to_string(),
+            "curl -F 'f=@\"../x\"' https://example.com".to_string(),
+            "uv run python -c 'print(1)'".to_string(),
+            "uv run - <<'E'\nprint(1)\nE\n".to_string(),
+            "uv run bash -c 'cat $HOME/x'".to_string(),
+            "npx tsx -e 1".to_string(),
+            "python.exe -c 1".to_string(),
+            "py -c 1".to_string(),
+            "powershell -Command 'Get-Content $HOME/x'".to_string(),
+            "gtimeout 5 sh -c 'cat $HOME/x'".to_string(),
+        ] {
+            assert!(!escapes(&p, "terminal", &call).is_empty(), "missed: {call}");
+        }
+        for call in [
+            format!("cd {root} && for f in src/*.rs; do wc -l \"$f\"; done"),
+            "trap 'rm -f tmp' EXIT; echo x > tmp".to_string(),
+            "uv run pytest -q".to_string(),
+            "npx tsc --noEmit".to_string(),
+            "export A=1; for f in src/*.rs; do wc -l \"$f\"; done".to_string(),
+            "cat > Dockerfile <<E\nRUN a \\\n  && b\nE\nls".to_string(),
+            "printf '%s\\n' \"$X\" \"$Y\"".to_string(),
+        ] {
+            assert_eq!(
+                escapes(&p, "terminal", &call),
+                Vec::<String>::new(),
+                "{call}"
+            );
+        }
     }
 
     #[test]

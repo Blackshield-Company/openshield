@@ -595,7 +595,25 @@ pub fn ensure_token_file(path: &str) -> anyhow::Result<String> {
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    crate::config::write_private(&path, format!("{token}\n"))?;
+    // Two processes may start for the first time together: the first file in
+    // place wins and both use what it says.
+    let fresh = path.with_extension(format!("new-{}", uuid::Uuid::new_v4().simple()));
+    crate::config::write_private(&fresh, format!("{token}\n"))?;
+    let placed = std::fs::hard_link(&fresh, &path);
+    let _ = std::fs::remove_file(&fresh);
+    match placed {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let theirs = std::fs::read_to_string(&path)?.trim().to_string();
+            if !theirs.is_empty() {
+                return Ok(theirs);
+            }
+            // An empty file was there before us: replace it.
+            crate::config::write_private(&path, format!("{token}\n"))?;
+        }
+        // No hard links on this file system (Android, some mounts).
+        Err(_) => crate::config::write_private(&path, format!("{token}\n"))?,
+    }
     tracing::info!("Generated desktop auth token at {}", path.display());
     Ok(token)
 }
@@ -641,7 +659,6 @@ mod tests {
         app.clone().oneshot(req).await.unwrap().status()
     }
 
-    #[cfg(unix)]
     fn token_test_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "openshield-auth-{name}-{}-{}",
@@ -705,6 +722,26 @@ mod tests {
         assert!(!token.is_empty());
         assert!(std::fs::read_to_string(&path).unwrap().trim() == token);
         assert_eq!(token_mode(&path), 0o600);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn two_first_starts_at_once_agree_on_the_token() {
+        let dir = token_test_dir("race");
+        for round in 0..50 {
+            let path = dir.join(format!("{round}.token"));
+            let path = path.to_str().unwrap();
+            let go = std::sync::Barrier::new(2);
+            let start = || {
+                go.wait();
+                ensure_token_file(path).unwrap()
+            };
+            let (a, b) = std::thread::scope(|s| {
+                let (a, b) = (s.spawn(start), s.spawn(start));
+                (a.join().unwrap(), b.join().unwrap())
+            });
+            assert_eq!(a, b, "round {round}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1307,6 +1344,71 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("master")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_own_settings_need_the_master_token_to_read_and_to_change() {
+        let auth = AuthState::new("master".into(), true);
+        auth.store_pair_token(
+            "pairing".into(),
+            chrono::Utc::now() + chrono::Duration::seconds(120),
+        );
+        let app = crate::api::build_router(state_with(auth));
+        let file = crate::paths::config_dir().unwrap().join("config.toml");
+        for (tool, args) in [
+            ("fs", serde_json::json!({"operation": "cat", "path": file})),
+            (
+                "edit",
+                serde_json::json!({
+                    "operation": "replace", "file": file,
+                    "old_string": "no such text", "new_string": "x"
+                }),
+            ),
+            (
+                "edit",
+                serde_json::json!({
+                    "path": file, "old_string": "no such text", "new_string": "x"
+                }),
+            ),
+        ] {
+            let call = |token| {
+                let body = serde_json::json!({ "args": args.to_string() });
+                let uri = format!("/api/v1/tools/{tool}");
+                let app = app.clone();
+                async move { send(&app, "POST", &uri, Some(token), None, Some(body)).await }
+            };
+            let res = call("pairing").await;
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+            let error = body_json(res).await["error"].to_string();
+            assert!(error.contains("master token"), "{error}");
+            // With it, a change still needs an approval nobody can give here.
+            if tool == "edit" {
+                let error = body_json(call("master").await).await["error"].to_string();
+                assert!(error.contains("requires approval"), "{error}");
+            }
+        }
+    }
+
+    // Decoded once, as the policy sees it, and not run as JSON text.
+    #[tokio::test]
+    async fn test_tool_arguments_may_be_json() {
+        let app = crate::api::build_router(app_state("master", true));
+        let args = serde_json::json!({ "command": "echo from-json" }).to_string();
+        let res = send(
+            &app,
+            "POST",
+            "/api/v1/tools/terminal",
+            Some("master"),
+            None,
+            Some(serde_json::json!({ "args": args })),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_json(res).await.to_string();
+        assert!(
+            body.contains("from-json") && !body.contains("command"),
+            "{body}"
         );
     }
 

@@ -49,12 +49,30 @@ pub fn track_usage(cost: &CostInfo) {
 }
 
 /// Split token totals for the current process, used by headless NDJSON.
+#[derive(Debug, Clone, Copy)]
 pub struct SessionTokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
     pub cache_read_tokens: u64,
     pub cost_usd: f64,
+}
+
+impl SessionTokenUsage {
+    /// What was added after `earlier` was read.
+    pub fn since(&self, earlier: &Self) -> Self {
+        Self {
+            input_tokens: self.input_tokens.saturating_sub(earlier.input_tokens),
+            output_tokens: self.output_tokens.saturating_sub(earlier.output_tokens),
+            reasoning_tokens: self
+                .reasoning_tokens
+                .saturating_sub(earlier.reasoning_tokens),
+            cache_read_tokens: self
+                .cache_read_tokens
+                .saturating_sub(earlier.cache_read_tokens),
+            cost_usd: (self.cost_usd - earlier.cost_usd).max(0.0),
+        }
+    }
 }
 
 /// Input/output tokens and estimated cost accumulated by [`track_usage`].
@@ -95,6 +113,8 @@ fn estimate_cost(model: &str, prompt_tokens: u32, completion_tokens: u32) -> f64
         m if m.contains("claude-3-opus") => (0.015, 0.075),
         m if m.contains("claude-3-sonnet") => (0.003, 0.015),
         m if m.contains("claude-3-haiku") => (0.00025, 0.00125),
+        m if m.contains("claude-sonnet-5") => (0.002, 0.01),
+        m if m.contains("claude-opus-5") => (0.004, 0.02),
         m if m.contains("claude") => (0.003, 0.015),
         m if m.contains("gemini-1.5-pro") => (0.00125, 0.005),
         m if m.contains("gemini") => (0.00035, 0.0014),
@@ -396,6 +416,23 @@ fn xai_static_key(api_key: &str) -> Option<&str> {
     }
 }
 
+/// Which providers do have a key, and how to use one of them.
+fn keyed_models_hint(config: &crate::config::Config) -> String {
+    let keyed = config.models_with_keys();
+    let Some((_, model)) = keyed.first() else {
+        return String::new();
+    };
+    let names: Vec<&str> = keyed.iter().map(|(name, _)| *name).collect();
+    let file = crate::paths::config_dir()
+        .map(|dir| dir.join("config.toml").display().to_string())
+        .unwrap_or_else(|| "config.toml".to_string());
+    format!(
+        "\nThere is a key for: {}. To use it, set `default_model = \"{model}\"` in {file}, \
+         or pass `--model {model}` to `openshield chat`, `agent` or `headless`.",
+        names.join(", ")
+    )
+}
+
 /// If `value` is an unresolved `${VAR}` placeholder, return the variable name.
 pub fn unresolved_env_placeholder(value: &str) -> Option<&str> {
     let v = value.trim();
@@ -512,6 +549,20 @@ impl PendingToolCalls {
                 .calls
                 .get(&current)
                 .is_some_and(|call| !call.id.is_empty() && call.id != id)
+        {
+            slot = None;
+        }
+        // Without an id, a name on a call whose arguments are already whole
+        // starts the next one, unless a server only repeats the name.
+        if let Some(current) = slot
+            && id.is_empty()
+            && !name.is_empty()
+            && self.calls.get(&current).is_some_and(|call| {
+                !call.name.is_empty()
+                    && (call.name != name || !args.is_empty())
+                    && serde_json::from_str::<serde_json::Value>(&call.arguments)
+                        .is_ok_and(|v| v.is_object())
+            })
         {
             slot = None;
         }
@@ -793,13 +844,19 @@ impl Provider {
             ProviderKind::OpenAiCompatible | ProviderKind::Gemini | ProviderKind::Anthropic
         ) && let Some(var) = unresolved_env_placeholder(&self.api_key)
         {
+            // Not switched to by itself: that would send the prompt to a
+            // company the user did not choose for it.
+            let others = crate::config::Config::load_or_default()
+                .map(|config| keyed_models_hint(&config))
+                .unwrap_or_default();
             anyhow::bail!(
                 "API key for provider '{}' is not set: environment variable {} is undefined. \
                  Export {} (or set `env_file`), or for local servers such as Ollama set \
-                 `api_key` to any non-empty dummy value.",
+                 `api_key` to any non-empty dummy value.{}",
                 self.name,
                 var,
-                var
+                var,
+                others
             );
         }
         Ok(())
@@ -1540,127 +1597,36 @@ impl Provider {
             ));
         }
 
-        let response = self.send_with_retry(&request, 3).await?;
-        let mut stream = response.bytes_stream();
-        let mut chunks = Vec::new();
+        // One reader for both forms: it splits bytes before decoding, reports
+        // errors sent inside a 2xx stream, and measures inactivity rather
+        // than the length of the reply.
+        let (mut rx, _) = self
+            .chat_stream_realtime_with_stall_timeout(request, Some(Duration::from_secs(120)))
+            .await?;
+        let mut chunks: Vec<String> = Vec::new();
         let mut first_token_time: Option<Instant> = None;
-        let mut buffer = String::new();
-        // FIXED: Use a fixed deadline so empty keepalive chunks don't reset the timer
-        let stream_deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        // Prevent unbounded chunk accumulation for very long responses
-        const MAX_CHUNKS: usize = 10_000;
-        let mut merged_buffer = String::new();
-
-        loop {
-            let remaining = stream_deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                chunks.push("[⏱ Stream timed out after 120s of inactivity]".to_string());
-                break;
-            }
-            let chunk_result = match tokio::time::timeout(remaining, stream.next()).await {
-                Ok(Some(result)) => result,
-                Ok(None) => break, // stream ended normally
-                Err(_) => {
-                    chunks.push("[⏱ Stream timed out after 120s of inactivity]".to_string());
+        while let Some(chunk) = rx.recv().await {
+            match chunk {
+                StreamChunk::Reasoning(r) => chunks.push(format!("<think>{r}</think>")),
+                StreamChunk::Content(c) => {
+                    first_token_time.get_or_insert_with(Instant::now);
+                    chunks.push(c);
+                }
+                StreamChunk::ToolCall { .. } => {}
+                StreamChunk::Stalled(stall) => {
+                    chunks.push(format!(
+                        "[⏱ Stream timed out after {}s of inactivity]",
+                        stall.timeout.as_secs()
+                    ));
                     break;
                 }
-            };
-
-            // CRITICAL FIX: Don't kill the entire stream on a single chunk decode error.
-            // Log it and continue — the next chunk may be fine. This prevents the harness
-            // from dying on transient network hiccups or malformed SSE boundaries.
-            let chunk = match chunk_result {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!("SSE chunk decode error (non-realtime): {}", e);
-                    continue;
+                StreamChunk::Finish(reason)
+                    if reason == FINISH_INTERRUPTED || reason == "error" =>
+                {
+                    let detail = chunks.pop().unwrap_or_default();
+                    anyhow::bail!("{}", detail.trim().trim_matches(['[', ']']));
                 }
-            };
-            let text = String::from_utf8_lossy(&chunk);
-            buffer.push_str(&text);
-
-            // Process complete lines from buffer
-            while let Some(pos) = buffer.find('\n') {
-                let line = buffer[..pos].trim().to_string();
-                buffer = buffer[pos + 1..].to_string();
-
-                if let Some(data) = line.strip_prefix("data:") {
-                    let data = data.trim_start();
-                    if data == "[DONE]" {
-                        continue;
-                    }
-                    if let Ok(event) = serde_json::from_str::<serde_json::Value>(data) {
-                        record_stream_usage(&request.model, &self.kind, &event);
-                        let delta_content = match self.kind {
-                            ProviderKind::OpenAiCompatible | ProviderKind::XaiOauth => {
-                                // Stream both content and reasoning_content (Kimi thinking)
-                                let content = event
-                                    .get("choices")
-                                    .and_then(|c| c.get(0))
-                                    .and_then(|c| c.get("delta"))
-                                    .and_then(|d| d.get("content"))
-                                    .and_then(|c| c.as_str());
-                                let reasoning = event
-                                    .get("choices")
-                                    .and_then(|c| c.get(0))
-                                    .and_then(|c| c.get("delta"))
-                                    .and_then(|d| d.get("reasoning_content"))
-                                    .and_then(|c| c.as_str());
-                                // If we have reasoning content, emit it as a special marker
-                                if let Some(r) = reasoning
-                                    && !r.is_empty()
-                                {
-                                    // Emit reasoning content wrapped in think tags so the TUI can display it
-                                    chunks.push(format!("<think>{}</think>", r));
-                                }
-                                content
-                            }
-                            ProviderKind::Anthropic => event
-                                .get("delta")
-                                .and_then(|d| d.get("text"))
-                                .and_then(|t| t.as_str())
-                                .or_else(|| {
-                                    event
-                                        .get("content_block")
-                                        .and_then(|c| c.get("text"))
-                                        .and_then(|t| t.as_str())
-                                }),
-                            ProviderKind::Gemini => event
-                                .get("candidates")
-                                .and_then(|c| c.get(0))
-                                .and_then(|c| c.get("content"))
-                                .and_then(|c| c.get("parts"))
-                                .and_then(|p| p.get(0))
-                                .and_then(|p| p.get("text"))
-                                .and_then(|t| t.as_str()),
-                            ProviderKind::OpenAiCodex => {
-                                // Responses API SSE: text arrives in
-                                // response.output_text.delta events.
-                                if event.get("type").and_then(|t| t.as_str())
-                                    == Some("response.output_text.delta")
-                                {
-                                    event.get("delta").and_then(|d| d.as_str())
-                                } else {
-                                    None
-                                }
-                            }
-                        };
-
-                        if let Some(delta) = delta_content {
-                            if first_token_time.is_none() {
-                                first_token_time = Some(Instant::now());
-                            }
-                            // Merge chunks if we're approaching the limit to save RAM
-                            if chunks.len() >= MAX_CHUNKS {
-                                merged_buffer.push_str(&chunks.join(""));
-                                chunks.clear();
-                                chunks.push(merged_buffer.clone());
-                                merged_buffer.clear();
-                            }
-                            chunks.push(delta.to_string());
-                        }
-                    }
-                }
+                StreamChunk::Finish(_) => {}
             }
         }
 
@@ -2027,6 +1993,7 @@ impl Provider {
                     {
                         let data = data.trim_start();
                         if data == "[DONE]" {
+                            stream_done = true;
                             continue;
                         }
                         let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
@@ -2285,6 +2252,13 @@ impl Provider {
             }
             // Stream ended normally — send Finish so the TUI knows we're done
             // Flush any remaining tool calls that weren't sent due to missing finish_reason
+            if kind == ProviderKind::Anthropic
+                && interrupted.is_none()
+                && !anthropic_stream.is_finished()
+            {
+                // Every whole reply names its stop reason.
+                interrupted = Some("the reply ended before it was complete".to_string());
+            }
             if let Some(cause) = interrupted {
                 // Calls still being assembled are incomplete: never run them.
                 let _ = tx.send(StreamChunk::Content(format!(
@@ -2451,6 +2425,56 @@ mod tests {
             other => panic!("expected one call, got {other:?}"),
         }
         assert!(pending.drain_chunks().is_empty(), "drained calls are gone");
+    }
+
+    /// Some servers send whole calls with no id, one after the other.
+    #[test]
+    fn whole_calls_without_ids_stay_separate() {
+        use super::{PendingToolCalls, StreamChunk};
+        use serde_json::json;
+        let calls = |fragments: &[serde_json::Value]| -> Vec<(String, String)> {
+            let mut pending = PendingToolCalls::default();
+            for fragment in fragments {
+                pending.push_fragment(fragment);
+            }
+            pending
+                .drain_chunks()
+                .into_iter()
+                .filter_map(|chunk| match chunk {
+                    StreamChunk::ToolCall {
+                        name, arguments, ..
+                    } => Some((name, arguments)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let two = [
+            ("fs".to_string(), "{\"a\":1}".to_string()),
+            ("terminal".to_string(), "{\"b\":2}".to_string()),
+        ];
+        for extra in [json!({}), json!({"id": "", "index": 0})] {
+            let fragment = |name: &str, arguments: &str| {
+                let mut out = extra.clone();
+                out["function"] = json!({"name": name, "arguments": arguments});
+                out
+            };
+            assert_eq!(
+                calls(&[
+                    fragment("fs", "{\"a\":1}"),
+                    fragment("terminal", "{\"b\":2}")
+                ]),
+                two
+            );
+            // A name repeated on every piece does not make another call.
+            assert_eq!(
+                calls(&[
+                    fragment("fs", "{\"a\""),
+                    fragment("fs", ":1}"),
+                    fragment("fs", "")
+                ]),
+                two[..1]
+            );
+        }
     }
 
     fn spawn_mock_server(status_line: &'static str, body: &'static str) -> String {
@@ -2832,6 +2856,52 @@ mod tests {
         assert_eq!(unresolved_env_placeholder("ollama"), None);
         assert_eq!(unresolved_env_placeholder("${}"), None);
         assert_eq!(unresolved_env_placeholder("sk-${abc}"), None);
+    }
+
+    /// `chat_stream` collects the reply for callers that want it whole; it has
+    /// to notice the same trouble as the live form.
+    #[tokio::test]
+    async fn a_collected_reply_reports_errors_and_keeps_split_characters() {
+        let provider = |parts: Vec<Vec<u8>>| {
+            Provider::new_without_cache(
+                "test".to_string(),
+                spawn_raw_server("text/event-stream", parts),
+                "k".to_string(),
+                ProviderKind::OpenAiCompatible,
+                HashMap::new(),
+            )
+        };
+        let event = "data: {\"choices\":[{\"delta\":{\"content\":\"café\"}}]}\n\n";
+        let cut = event.find('é').unwrap() + 1;
+        let split = provider(vec![
+            event.as_bytes()[..cut].to_vec(),
+            event.as_bytes()[cut..].to_vec(),
+            b"data: [DONE]\n\n".to_vec(),
+        ]);
+        let (chunks, _) = split.chat_stream(test_request()).await.unwrap();
+        assert_eq!(chunks.concat(), "café");
+
+        let failed = provider(vec![
+            b"data: {\"error\":{\"message\":\"overloaded\"}}\n\n".to_vec(),
+        ]);
+        let error = failed.chat_stream(test_request()).await.err().unwrap();
+        assert!(error.to_string().contains("overloaded"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_key_names_the_providers_that_have_one() {
+        let mut config = crate::config::Config::default();
+        for provider in config.providers.values_mut() {
+            if !provider.base_url.contains("127.0.0.1") {
+                provider.api_key = "${NOT_SET_API_KEY}".to_string();
+            }
+        }
+        assert_eq!(keyed_models_hint(&config), "");
+        config.providers.get_mut("xai").unwrap().api_key = "a key".to_string();
+        let hint = keyed_models_hint(&config);
+        assert!(hint.contains("a key for: xai."), "{hint}");
+        assert!(hint.contains("default_model = \"grok-4.7\""), "{hint}");
+        assert!(hint.contains("--model grok-4.7"), "{hint}");
     }
 
     #[tokio::test]

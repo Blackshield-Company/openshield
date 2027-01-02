@@ -23,6 +23,10 @@ pub struct PermissionProfile {
     pub description: String,
     /// Tool name -> PermissionLevel overrides (empty = use defaults).
     pub tool_permissions: HashMap<String, PermissionLevel>,
+    /// Permission of every other tool: capabilities, custom, plugin and MCP
+    /// tools. None = by the risk of each call.
+    #[serde(default)]
+    pub default_permission: Option<PermissionLevel>,
     /// Auto-approve risk threshold.
     pub auto_approve_risk_level: RiskLevel,
     /// Whether sudo is enabled.
@@ -60,6 +64,7 @@ impl ProfileRegistry {
                 name: "coding".to_string(),
                 description: "Full coding tool access. Auto-approves up to High risk.".to_string(),
                 tool_permissions: coding_tool_permissions(),
+                default_permission: None,
                 auto_approve_risk_level: RiskLevel::High,
                 sudo_enabled: true,
                 allow_escape_working_dir: false,
@@ -75,6 +80,7 @@ impl ProfileRegistry {
                 name: "review".to_string(),
                 description: "Read-only review mode. Auto-approves up to Medium risk.".to_string(),
                 tool_permissions: review_tool_permissions(),
+                default_permission: Some(PermissionLevel::Deny),
                 auto_approve_risk_level: RiskLevel::Medium,
                 sudo_enabled: false,
                 allow_escape_working_dir: false,
@@ -90,6 +96,7 @@ impl ProfileRegistry {
                 name: "safe".to_string(),
                 description: "Ask before every tool call. Maximum caution.".to_string(),
                 tool_permissions: safe_tool_permissions(),
+                default_permission: Some(PermissionLevel::Ask),
                 auto_approve_risk_level: RiskLevel::Low,
                 sudo_enabled: false,
                 allow_escape_working_dir: false,
@@ -106,6 +113,7 @@ impl ProfileRegistry {
                 description: "DANGER: Auto-approves everything including Critical risk."
                     .to_string(),
                 tool_permissions: yolo_tool_permissions(),
+                default_permission: None,
                 auto_approve_risk_level: RiskLevel::Critical,
                 sudo_enabled: true,
                 allow_escape_working_dir: true,
@@ -121,6 +129,7 @@ impl ProfileRegistry {
                 name: "readonly".to_string(),
                 description: "Read-only filesystem access. No edits, no terminal.".to_string(),
                 tool_permissions: readonly_tool_permissions(),
+                default_permission: Some(PermissionLevel::Deny),
                 auto_approve_risk_level: RiskLevel::None,
                 sudo_enabled: false,
                 allow_escape_working_dir: false,
@@ -173,6 +182,7 @@ impl ProfileRegistry {
 
         let mut new_config = config.clone();
         new_config.tool_permissions = profile.tool_permissions.clone();
+        new_config.default_permission = profile.default_permission.clone();
         new_config.auto_approve_risk_level = profile.auto_approve_risk_level.clone();
         new_config.sudo.enabled = profile.sudo_enabled;
         new_config.allow_escape_working_dir = profile.allow_escape_working_dir;
@@ -232,7 +242,23 @@ fn review_tool_permissions() -> HashMap<String, PermissionLevel> {
     m.insert("guardian".to_string(), PermissionLevel::Allow);
     m.insert("repo_map".to_string(), PermissionLevel::Allow);
     m.insert("checkpoint".to_string(), PermissionLevel::Deny);
+    allow_lookups(&mut m);
     m
+}
+
+/// The other tools that only look something up or ask the user.
+fn allow_lookups(permissions: &mut HashMap<String, PermissionLevel>) {
+    for tool in [
+        "clarify",
+        "grep",
+        "web",
+        "x_search",
+        "vision",
+        "session_search",
+        "context_engine",
+    ] {
+        permissions.insert(tool.to_string(), PermissionLevel::Allow);
+    }
 }
 
 fn safe_tool_permissions() -> HashMap<String, PermissionLevel> {
@@ -280,6 +306,7 @@ fn readonly_tool_permissions() -> HashMap<String, PermissionLevel> {
     m.insert("guardian".to_string(), PermissionLevel::Allow);
     m.insert("repo_map".to_string(), PermissionLevel::Allow);
     m.insert("checkpoint".to_string(), PermissionLevel::Deny);
+    allow_lookups(&mut m);
     m
 }
 
@@ -309,6 +336,59 @@ mod tests {
     fn test_switch_unknown() {
         let mut registry = ProfileRegistry::new();
         assert!(registry.switch("nope").is_err());
+    }
+
+    #[test]
+    fn restricted_profiles_cover_the_tools_they_do_not_name() {
+        use crate::security::{SecurityDecision, SecurityEngine};
+        let engine = |profile: &str| {
+            let mut registry = ProfileRegistry::new();
+            registry.switch(profile).unwrap();
+            SecurityEngine::new(registry.apply_to_config(&SecurityConfig::default())).unwrap()
+        };
+        let mut tools = crate::tools::builtin_tool_names();
+        tools.extend(["my_custom_tool".to_string(), "server__tool".to_string()]);
+        let safe = engine("safe");
+        for tool in tools.iter().filter(|tool| *tool != "clarify") {
+            assert!(
+                matches!(
+                    safe.check_tool_call(tool, "{}"),
+                    SecurityDecision::RequireApproval { .. }
+                ),
+                "{tool}"
+            );
+        }
+        for profile in ["readonly", "review"] {
+            let engine = engine(profile);
+            for tool in [
+                "code_execution",
+                "android",
+                "computer_use",
+                "messaging",
+                "cronjob",
+                "delegation",
+                "my_custom_tool",
+                "server__tool",
+            ] {
+                assert!(
+                    matches!(
+                        engine.check_tool_call(tool, "{}"),
+                        SecurityDecision::Deny { .. }
+                    ),
+                    "{profile} {tool}"
+                );
+            }
+            assert!(matches!(
+                engine.check_tool_call("clarify", "Which file?"),
+                SecurityDecision::Allow
+            ));
+        }
+        // Back to coding: unlisted tools go by risk again.
+        let mut registry = ProfileRegistry::new();
+        registry.switch("readonly").unwrap();
+        let readonly = registry.apply_to_config(&SecurityConfig::default());
+        registry.switch("coding").unwrap();
+        assert_eq!(registry.apply_to_config(&readonly).default_permission, None);
     }
 
     #[test]

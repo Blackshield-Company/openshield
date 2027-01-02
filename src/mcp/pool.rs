@@ -31,8 +31,10 @@ use tracing::{info, warn};
 pub struct PoolOptions {
     /// Handshake + first `tools/list` must finish within this.
     pub connect_timeout: Duration,
-    /// Any single request on a live connection.
+    /// A health check on a live connection.
     pub request_timeout: Duration,
+    /// One tool call. Tools may work for minutes (a build, a browser).
+    pub call_timeout: Duration,
     /// How often a healthy connection is checked (and its tools refreshed).
     pub health_interval: Duration,
     /// First reconnect delay; doubles per consecutive failure.
@@ -51,6 +53,7 @@ impl Default for PoolOptions {
         Self {
             connect_timeout: Duration::from_secs(20),
             request_timeout: Duration::from_secs(60),
+            call_timeout: Duration::from_secs(600),
             health_interval: Duration::from_secs(20),
             initial_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(60),
@@ -199,6 +202,39 @@ pub struct ExposedTool {
     pub exposed_name: String,
     /// Deny-list key (`mcp:<server>:<tool>`).
     pub key: String,
+}
+
+/// Providers take tool names of letters, digits, `_` and `-` (64 at most) and
+/// refuse the whole request otherwise; MCP also allows `.` and `/`.
+pub fn model_safe_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect()
+}
+
+/// The name `tool` of `server` gets in front of the model: its own, with the
+/// server in front when that is in use, and a number behind it when even that
+/// is (`a.b` and `a/b` of one server look the same). Adds it to `taken`.
+pub fn exposed_name(server: &str, tool: &str, taken: &mut HashSet<String>) -> String {
+    let mut name = model_safe_name(tool);
+    if name.is_empty() || taken.contains(&name) {
+        name = model_safe_name(&format!("{server}__{tool}"));
+    }
+    let base = name.clone();
+    let mut number = 2;
+    while !taken.insert(name.clone()) {
+        let suffix = format!("_{number}");
+        name = format!("{}{suffix}", &base[..base.len().min(64 - suffix.len())]);
+        number += 1;
+    }
+    name
 }
 
 impl Default for McpPool {
@@ -403,12 +439,7 @@ impl McpPool {
                 continue;
             }
             for tool in shared.tools() {
-                let exposed_name = if taken.contains(&tool.name) {
-                    format!("{server}__{}", tool.name)
-                } else {
-                    tool.name.clone()
-                };
-                taken.insert(exposed_name.clone());
+                let exposed_name = exposed_name(&server, &tool.name, &mut taken);
                 out.push(ExposedTool {
                     key: crate::tools::mcp_tool_key(&server, &tool.name),
                     server: server.clone(),
@@ -446,7 +477,7 @@ impl McpPool {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("MCP server '{server}' is not connected"))?;
         let outcome = tokio::time::timeout(
-            self.inner.opts.request_timeout,
+            self.inner.opts.call_timeout,
             conn.call_tool(tool, arguments),
         )
         .await;
@@ -462,7 +493,7 @@ impl McpPool {
                 shared.broken.notify_one();
                 anyhow::bail!(
                     "MCP server '{server}' did not answer within {}s",
-                    self.inner.opts.request_timeout.as_secs()
+                    self.inner.opts.call_timeout.as_secs()
                 )
             }
         }
@@ -782,6 +813,7 @@ mod tests {
         McpPool::new(PoolOptions {
             connect_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(10),
+            call_timeout: Duration::from_secs(10),
             health_interval: Duration::from_millis(100),
             initial_backoff: Duration::from_millis(50),
             max_backoff: Duration::from_millis(200),
@@ -1008,6 +1040,67 @@ mod tests {
         .await;
         assert_eq!(pool.tools("a").len(), 3);
         assert_eq!(fx.starts(), 1, "a refresh must not reconnect");
+        pool.shutdown().await;
+    }
+
+    #[test]
+    fn exposed_names_are_ones_a_provider_takes_and_all_different() {
+        let mut taken = HashSet::from(["terminal".to_string()]);
+        let long = "x".repeat(80);
+        let mut names = Vec::new();
+        for tool in [
+            "files.read",
+            "files/read",
+            "files read",
+            "terminal",
+            "",
+            &long,
+            &long,
+            &long,
+        ] {
+            names.push(exposed_name("my server", tool, &mut taken));
+        }
+        assert_eq!(
+            &names[..5],
+            [
+                "files_read",
+                "my_server__files_read",
+                "my_server__files_read_2",
+                "my_server__terminal",
+                "my_server__",
+            ]
+        );
+        for name in &names {
+            assert!((1..=64).contains(&name.len()), "{name}");
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+                "{name}"
+            );
+        }
+        assert_eq!(names.iter().collect::<HashSet<_>>().len(), names.len());
+    }
+
+    #[tokio::test]
+    async fn a_tool_with_a_dot_in_its_name_is_offered_called_and_switched_off() {
+        let fx = Fixture::new();
+        std::fs::write(fx.path("tools.json"), r#"["files.read"]"#).unwrap();
+        let pool = fast_pool();
+        pool.start(&config(vec![fx.server("a", true)])).await;
+        wait_for("connected", || {
+            state_of(&pool, "a") == Some(ServerState::Connected)
+        })
+        .await;
+        let exposed = pool.exposed_tools();
+        assert_eq!(exposed[0].exposed_name, "files_read");
+        // The server is asked by the name it knows.
+        assert_eq!(exposed[0].tool.name, "files.read");
+        for off in ["files.read", "files_read", "mcp:a:files.read"] {
+            let tools = pool.make_tools(tokio::runtime::Handle::current());
+            assert_eq!(tools.len(), 1);
+            let kept = crate::tools::filter_disabled(tools, &[off.to_string()]);
+            assert!(kept.is_empty(), "{off}");
+        }
         pool.shutdown().await;
     }
 

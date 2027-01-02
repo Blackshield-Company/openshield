@@ -64,30 +64,14 @@ pub fn redact_text(input: &str, denylist: &[String], report: &mut RedactionRepor
         }
     }
 
-    // API keys and common cloud tokens. Quantifiers stay long enough that
-    // placeholders like `sk-***` are not flagged again on verify.
-    let key_patterns: &[(&str, &str, &str)] = &[
-        (r"sk-[A-Za-z0-9]{16,}", "sk-***", "api_key"),
-        (r"xai-[A-Za-z0-9]{16,}", "xai-***", "api_key"),
-        (r"ghp_[A-Za-z0-9]{20,}", "ghp_***", "api_key"),
-        (r"gho_[A-Za-z0-9]{20,}", "gho_***", "api_key"),
-        (r"github_pat_[A-Za-z0-9_]{20,}", "github_pat_***", "api_key"),
-        (r"AKIA[0-9A-Z]{16}", "AKIA***", "api_key"),
-        (r"AIza[0-9A-Za-z\-_]{20,}", "AIza***", "api_key"),
-    ];
-    for (pattern, replacement, category) in key_patterns {
-        if let Ok(re) = Regex::new(pattern) {
-            let n = re.find_iter(&out).count();
-            if n > 0 {
-                out = re.replace_all(&out, *replacement).into_owned();
-                report.bump(category, n);
-            }
-        }
-    }
+    // The key formats the host hides in tool output.
+    let (masked, n) = openshield_sdk::redact::mask_key_formats(&out);
+    report.bump("api_key", n);
+    out = masked;
 
     // ~/.ssh and absolute .ssh paths (home dirs on Unix and Windows).
     if let Ok(re) = Regex::new(
-        r"(?i)(?:~|\b/home/[^/\s]+|\b/Users/[^/\s]+|\b[A-Za-z]:\\Users\\[^\\\s]+)[\\/]\.ssh(?:[\\/][^\s]*)?",
+        r#"(?i)(?:~|\$HOME|\$\{HOME\}|/home/[^/\s]+|/Users/[^/\s]+|/root|\b[A-Za-z]:\\+Users\\+[^\\\s]+)[\\/]+\.ssh\b(?:[\\/][^\s"']*)?"#,
     ) {
         let n = re.find_iter(&out).count();
         if n > 0 {
@@ -213,6 +197,33 @@ mod tests {
         assert_eq!(report.categories.get("url_password"), Some(&1));
         assert!(!contains_unredacted_secret(&out));
         assert!(contains_unredacted_secret("SECRET_KEY=abc"));
+    }
+
+    #[test]
+    fn redacts_the_keys_the_host_hides_and_absolute_ssh_paths() {
+        let tail = "Ab1".repeat(14);
+        for secret in [
+            format!("sk-ant-api03-{tail}"),
+            format!("sk-proj-{tail}"),
+            format!("sk-or-v1-{tail}"),
+            "xoxb-1234567890-abcdef".to_string(),
+            format!("ghs_{tail}"),
+            format!("ghu_{tail}"),
+            format!("ghr_{tail}"),
+            format!("Authorization: Bearer {tail}"),
+            "/home/alice/.ssh/id_ed25519".to_string(),
+            "/Users/alice/.ssh/id_ed25519".to_string(),
+            "/root/.ssh/id_ed25519".to_string(),
+            r"C:\Users\alice\.ssh\id_ed25519".to_string(),
+        ] {
+            let text = format!("cat {secret} done");
+            assert!(contains_unredacted_secret(&text), "{text}");
+            let mut report = RedactionReport::new();
+            let out = redact_text(&text, &[], &mut report);
+            assert!(!out.contains(&tail) && !out.contains("id_ed25519"), "{out}");
+            assert!(out.ends_with(" done"), "{out}");
+            assert!(!contains_unredacted_secret(&out), "{out}");
+        }
     }
 
     #[test]

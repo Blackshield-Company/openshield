@@ -313,6 +313,14 @@ fn backup_before_edit_with_pruner(
             directory.display()
         )
     })?;
+    // A copy has the mode of the file, but not the closed folder around it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = fs::set_permissions(root, fs::Permissions::from_mode(0o700)) {
+            tracing::warn!("Edit backups may be readable by others: {error}");
+        }
+    }
     let id = uuid::Uuid::new_v4();
     let timestamp = Utc::now().format("%Y%m%dT%H%M%S%.9fZ");
     let backup_path = directory.join(format!("{timestamp}-{id}.snapshot"));
@@ -430,30 +438,196 @@ fn replacement_match_error(path: &str, content: &str, old: &str, kind: &str) -> 
     None
 }
 
-/// Join edited lines the way `original` was written: its line ending (CRLF
-/// or LF) and its final newline, if it had one.
-fn join_lines_like<S: AsRef<str>>(original: &str, lines: &[S]) -> String {
-    let eol = if original.contains("\r\n") {
+/// The line ending most lines of `text` have.
+fn line_ending(text: &str) -> &'static str {
+    let dos = text.matches("\r\n").count();
+    if dos > 0 && dos * 2 >= text.matches('\n').count() {
         "\r\n"
     } else {
         "\n"
-    };
-    let mut out = String::with_capacity(original.len());
-    for (i, line) in lines.iter().enumerate() {
-        if i > 0 {
+    }
+}
+
+/// `old` and `new` with the line endings `content` has. File reads do not show
+/// a CRLF ending, so text copied from one never matched more than one line of
+/// such a file, and new text got LF endings in the middle of it.
+pub(crate) fn with_line_endings_of(content: &str, old: &str, new: &str) -> (String, String) {
+    let as_given = (old.to_string(), new.to_string());
+    if line_ending(content) == "\n" || old.contains('\r') || new.contains('\r') {
+        return as_given;
+    }
+    // Looked for in this form first: text that starts with a line break is
+    // also found as given, but behind the CR, which would then stay alone.
+    let crlf = |text: &str| text.replace('\n', "\r\n");
+    if old.contains('\n') && !content.contains(&crlf(old)) && content.contains(old) {
+        return as_given;
+    }
+    (crlf(old), crlf(new))
+}
+
+/// Put an edited file back together. Lines taken from the file still have
+/// their ending; new ones get `eol`, and the last one keeps or loses its
+/// newline as `final_newline` says.
+fn join_lines(eol: &str, lines: &[&str], final_newline: bool) -> String {
+    let mut out = String::with_capacity(lines.iter().map(|line| line.len() + 2).sum());
+    for line in lines {
+        out.push_str(line);
+        if !line.ends_with('\n') {
             out.push_str(eol);
         }
-        out.push_str(line.as_ref());
     }
-    if !lines.is_empty() && (original.ends_with('\n') || original.is_empty()) {
-        out.push_str(eol);
+    if !final_newline && out.ends_with('\n') {
+        out.pop();
+        if out.ends_with('\r') {
+            out.pop();
+        }
     }
     out
+}
+
+fn has_final_newline(content: &str) -> bool {
+    content.is_empty() || content.ends_with('\n')
 }
 
 /// `~/x` as a path under the home directory, like the fs tool reads it.
 fn expand_user_path(path: &str) -> String {
     shellexpand::tilde(path).into_owned()
+}
+
+/// `content` with every hunk of a unified diff applied, and how many there
+/// were. `Err` says what is wrong with the diff.
+///
+/// Context and removed lines must be what the file holds at that place: a
+/// hunk made against an older copy would otherwise delete whatever now sits
+/// at those line numbers. The line counts in the headers are not relied on,
+/// because models often get them wrong.
+///
+/// A diff that has CR at the end of some body lines, but not of its headers,
+/// shows the endings of the file: its new lines are then taken as they are.
+/// In any other diff they get the ending most lines of the file have.
+fn apply_hunks(content: &str, diff: &str) -> std::result::Result<(String, usize), String> {
+    let hunk_re = Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@").unwrap();
+    let diff_lines: Vec<&str> = diff.lines().collect();
+    let raw_lines: Vec<&str> = diff
+        .split_inclusive('\n')
+        .map(|line| line.strip_suffix('\n').unwrap_or(line))
+        .collect();
+    let shows_endings = raw_lines.iter().any(|line| line.ends_with('\r'))
+        && !raw_lines
+            .iter()
+            .any(|line| line.starts_with("@@") && line.ends_with('\r'));
+    let eol = if shows_endings {
+        "\n"
+    } else {
+        line_ending(content)
+    };
+    let mut hunks: Vec<(usize, Vec<(&str, &str)>)> = Vec::new();
+    let mut i = 0;
+    while i < diff_lines.len() {
+        let Some(header) = hunk_re.captures(diff_lines[i]) else {
+            if diff_lines[i].starts_with("@@") {
+                return Err(format!(
+                    "No valid diff hunks found: `{}` is not a @@ -start,count +start,count @@ header.",
+                    diff_lines[i]
+                ));
+            }
+            i += 1;
+            continue;
+        };
+        // An unreadable number is past the end of every file.
+        let line: usize = header[1].parse().unwrap_or(usize::MAX);
+        // `-N,0` means "after line N"; every other start is the first line.
+        let start = if header.get(2).is_some_and(|count| count.as_str() == "0") {
+            line
+        } else {
+            line.saturating_sub(1)
+        };
+        let mut body = Vec::new();
+        i += 1;
+        while i < diff_lines.len() && !hunk_re.is_match(diff_lines[i]) {
+            let line = diff_lines[i];
+            let next = |n: usize| diff_lines.get(i + n).copied().unwrap_or("");
+            if line.starts_with("diff --git ")
+                || (line.starts_with("--- ")
+                    && next(1).starts_with("+++ ")
+                    && hunk_re.is_match(next(2)))
+            {
+                return Err("The diff changes more than one file; send one diff per file.".into());
+            }
+            if !line.is_empty() && !line.starts_with([' ', '+', '-']) && !line.starts_with("\\ ") {
+                return Err(format!(
+                    "Line {} of the diff, `{line}`, starts with none of ' ', '+' and '-'; an unchanged line needs a space in front.",
+                    i + 1
+                ));
+            }
+            body.push((line, raw_lines[i]));
+            i += 1;
+        }
+        hunks.push((start, body));
+    }
+    if hunks.is_empty() {
+        return Err(
+            "No valid diff hunks found. Expected @@ -start,count +start,count @@ headers.".into(),
+        );
+    }
+    hunks.sort_by_key(|(start, _)| *start);
+
+    let file_lines: Vec<&str> = content.split_inclusive('\n').collect();
+    let mut result: Vec<&str> = Vec::with_capacity(file_lines.len());
+    let mut final_newline = has_final_newline(content);
+    // The next line of the file that has not been copied or removed.
+    let mut at = 0;
+    for (start, body) in &hunks {
+        if *start > file_lines.len() {
+            return Err(format!(
+                "A hunk starts at line {start}, but the file has {} lines. Read the file again and rebuild the diff.",
+                file_lines.len()
+            ));
+        }
+        if *start < at {
+            return Err(format!(
+                "Two hunks overlap at line {}. Read the file again and rebuild the diff.",
+                start + 1
+            ));
+        }
+        result.extend(&file_lines[at..*start]);
+        at = *start;
+        let mut newline_after = None;
+        let mut previous = ' ';
+        for (line, raw) in body {
+            let mark = line.chars().next().unwrap_or(' ');
+            // `lines` leaves the CR of a last line that has no newline.
+            let text = line.get(1..).unwrap_or("").trim_end_matches('\r');
+            match mark {
+                '+' if shows_endings => result.push(&raw[1..]),
+                '+' => result.push(text),
+                '\\' => newline_after = Some(previous == '-'),
+                _ => {
+                    let found = file_lines.get(at).copied();
+                    if found.map(|found| found.trim_end_matches(['\r', '\n'])) != Some(text) {
+                        return Err(format!(
+                            "Diff does not match at line {}: expected `{text}`, found `{}`. Read the file again and rebuild the diff.",
+                            at + 1,
+                            found.map_or("<end of file>", |found| found.trim_end())
+                        ));
+                    }
+                    if mark != '-' {
+                        result.push(file_lines[at]);
+                    }
+                    at += 1;
+                }
+            }
+            previous = mark;
+        }
+        // "\ No newline at end of file" says which side ends without one.
+        if at == file_lines.len()
+            && let Some(newline) = newline_after
+        {
+            final_newline = newline;
+        }
+    }
+    result.extend(&file_lines[at..]);
+    Ok((join_lines(eol, &result, final_newline), hunks.len()))
 }
 
 pub struct EditTool;
@@ -615,6 +789,8 @@ impl EditTool {
         let content =
             fs::read_to_string(path).with_context(|| format!("Failed to read {}", path))?;
 
+        let (old, new) = with_line_endings_of(&content, old, new);
+        let (old, new) = (old.as_str(), new.as_str());
         if let Some(error) = replacement_match_error(path, &content, old, kind) {
             return Ok(error);
         }
@@ -662,13 +838,12 @@ impl EditTool {
     /// The diff must be a unified diff with @@ -start,count +start,count @@ headers.
     fn apply_unified_diff(&self, args: &str) -> Result<String> {
         // First line is path, rest is the diff content
-        let mut lines = args.lines();
-        let path = lines.next().unwrap_or("").trim();
+        let (path, diff_content) = args.split_once('\n').unwrap_or((args, ""));
+        let path = &expand_user_path(path.trim());
         if path.is_empty() {
             return Ok("Usage: edit diff <path>\n<unified diff content>".to_string());
         }
 
-        let diff_content: String = lines.collect::<Vec<_>>().join("\n");
         if diff_content.trim().is_empty() {
             return Ok("No diff content provided.".to_string());
         }
@@ -676,114 +851,15 @@ impl EditTool {
         let file_content =
             fs::read_to_string(path).with_context(|| format!("Failed to read {}", path))?;
 
-        let file_lines: Vec<&str> = file_content.lines().collect();
-        let mut result_lines: Vec<String> = file_lines.iter().map(|s| s.to_string()).collect();
-
-        // Parse unified diff hunks: @@ -start,count +start,count @@
-        let hunk_re = Regex::new(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@").unwrap();
-
-        let diff_lines: Vec<&str> = diff_content.lines().collect();
-        let mut i = 0;
-        let mut hunk_count = 0;
-
-        // We process hunks in reverse order so line numbers stay valid
-        let mut hunks: Vec<(usize, usize, Vec<&str>)> = Vec::new();
-
-        while i < diff_lines.len() {
-            let line = diff_lines[i];
-            if let Some(cap) = hunk_re.captures(line) {
-                let old_start: usize = cap[1].parse().unwrap_or(1);
-                let _old_count: usize = cap
-                    .get(2)
-                    .map(|m| m.as_str().parse().unwrap_or(0))
-                    .unwrap_or(0);
-                let new_start: usize = cap[3].parse().unwrap_or(1);
-                let _new_count: usize = cap
-                    .get(4)
-                    .map(|m| m.as_str().parse().unwrap_or(0))
-                    .unwrap_or(0);
-
-                // Collect hunk body lines
-                let mut hunk_body: Vec<&str> = Vec::new();
-                i += 1;
-                while i < diff_lines.len() && !diff_lines[i].starts_with("@@") {
-                    hunk_body.push(diff_lines[i]);
-                    i += 1;
-                }
-
-                hunks.push((old_start, new_start, hunk_body));
-                hunk_count += 1;
-            } else {
-                i += 1;
+        let (new_content, hunk_count) = match apply_hunks(&file_content, diff_content) {
+            Ok(applied) => applied,
+            Err(problem) => {
+                return Ok(format!("{problem} No edit was made to {path}."));
             }
-        }
-
-        if hunk_count == 0 {
-            return Ok(
-                "No valid diff hunks found. Expected @@ -start,count +start,count @@ headers."
-                    .to_string(),
-            );
-        }
-
-        // Every context and removed line must be what the file holds at that
-        // place. A hunk made against an older copy would otherwise delete
-        // whatever now sits at those line numbers.
-        for (old_start, _new_start, hunk_body) in &hunks {
-            let mut at = old_start.saturating_sub(1);
-            for hunk_line in hunk_body {
-                let expected = if let Some(rest) = hunk_line.strip_prefix('-') {
-                    rest
-                } else if let Some(rest) = hunk_line.strip_prefix(' ') {
-                    rest
-                } else if hunk_line.is_empty() {
-                    // A blank context line whose leading space was trimmed.
-                    ""
-                } else {
-                    continue;
-                };
-                let found = file_lines.get(at).copied();
-                if found.map(|line| line.trim_end_matches('\r')) != Some(expected) {
-                    return Ok(format!(
-                        "Diff does not match {} at line {}: expected `{}`, found `{}`. No edit was made; read the file again and rebuild the diff.",
-                        path,
-                        at + 1,
-                        expected,
-                        found.unwrap_or("<end of file>")
-                    ));
-                }
-                at += 1;
-            }
-        }
-
-        // Process hunks in reverse order (by old_start descending) so line numbers don't shift
-        hunks.sort_by_key(|b| std::cmp::Reverse(b.0));
-
-        for (old_start, _new_start, hunk_body) in hunks {
-            let start_idx = old_start.saturating_sub(1); // 1-based to 0-based
-            let mut offset: isize = 0;
-
-            for hunk_line in &hunk_body {
-                let idx = (start_idx as isize + offset) as usize;
-                if hunk_line.starts_with('-') {
-                    // Remove line at current position
-                    if idx < result_lines.len() {
-                        result_lines.remove(idx);
-                    }
-                    // offset stays same since we removed current line
-                } else if let Some(rest) = hunk_line.strip_prefix('+') {
-                    // Insert after current position
-                    result_lines.insert(idx, rest.to_string());
-                    offset += 1; // we added a line, so advance
-                } else if hunk_line.starts_with(' ') || hunk_line.is_empty() {
-                    // Context line — just advance
-                    offset += 1;
-                }
-            }
-        }
+        };
 
         backup_before_edit(Path::new(path))?;
 
-        let new_content = join_lines_like(&file_content, &result_lines);
         crate::utils::write_atomic(Path::new(path), new_content)
             .with_context(|| format!("Failed to write {}", path))?;
 
@@ -797,7 +873,7 @@ impl EditTool {
     /// <new content>
     fn rewrite_file(&self, args: &str) -> Result<String> {
         // First line is path, rest is content
-        let path = args.lines().next().unwrap_or("").trim();
+        let path = &expand_user_path(args.lines().next().unwrap_or("").trim());
         if path.is_empty() {
             return Ok("Usage: edit rewrite <path>\n<new content>".to_string());
         }
@@ -856,7 +932,7 @@ impl EditTool {
 
         // Parse path and range
         let space_idx = path_range.rfind(' ').unwrap_or(0);
-        let path = &path_range[..space_idx].trim();
+        let path = &expand_user_path(path_range[..space_idx].trim());
         let range_str = &path_range[space_idx..].trim();
 
         if path.is_empty() || range_str.is_empty() {
@@ -877,7 +953,7 @@ impl EditTool {
 
         let content =
             fs::read_to_string(path).with_context(|| format!("Failed to read {}", path))?;
-        let mut file_lines: Vec<&str> = content.lines().collect();
+        let mut file_lines: Vec<&str> = content.split_inclusive('\n').collect();
 
         let start_idx = start.saturating_sub(1);
         let end_idx = end.saturating_sub(1);
@@ -896,7 +972,11 @@ impl EditTool {
         let new_lines_vec: Vec<&str> = new_lines.lines().collect();
         file_lines.splice(start_idx..=end_idx.min(file_lines.len() - 1), new_lines_vec);
 
-        let new_content = join_lines_like(&content, &file_lines);
+        let new_content = join_lines(
+            line_ending(&content),
+            &file_lines,
+            has_final_newline(&content),
+        );
         crate::utils::write_atomic(Path::new(path), new_content)
             .with_context(|| format!("Failed to write {}", path))?;
 
@@ -1062,6 +1142,214 @@ mod tests {
             fs::read_to_string(&file).unwrap(),
             "one\ntwo\nTHREE\nfour\n"
         );
+        cleanup(&dir);
+    }
+
+    /// Diffs with no context lines say "after line N"; ones with a mistake in
+    /// them must not land somewhere else.
+    #[test]
+    fn a_diff_lands_where_it_says_or_not_at_all() {
+        let file = "one\ntwo\nthree\nfour\nfive\n";
+        let applied = |diff: &str| apply_hunks(file, diff).map(|(text, _)| text);
+        assert_eq!(
+            applied("@@ -3,0 +4 @@\n+NEW").unwrap(),
+            "one\ntwo\nthree\nNEW\nfour\nfive\n"
+        );
+        assert_eq!(
+            applied("@@ -0,0 +1 @@\n+TOP\n@@ -5,0 +7 @@\n+END").unwrap(),
+            "TOP\none\ntwo\nthree\nfour\nfive\nEND\n"
+        );
+        for (diff, why) in [
+            ("@@ -100,0 +101,1 @@\n+NEW", "has 5 lines"),
+            ("@@ -99999999999999999999999,0 +1 @@\n+NEW", "has 5 lines"),
+            // The context line lost its space.
+            ("@@ -3,2 +3,3 @@\nthree\n+NEW\n four", "starts with none of"),
+            (
+                "@@ -1 +1 @@\n-one\n+ONE\n@@ -1 +1 @@\n-one\n+uno",
+                "overlap",
+            ),
+            (
+                "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-one\n+ONE\n\
+                 diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -5 +5 @@\n-five\n+G",
+                "more than one file",
+            ),
+            (
+                "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-one\n+ONE\n--- a/g\n+++ b/g\n@@ -3,0 +4 @@\n+G",
+                "more than one file",
+            ),
+        ] {
+            let error = applied(diff).expect_err(diff);
+            assert!(error.contains(why), "{diff:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_diff_can_add_and_remove_the_final_newline() {
+        let remove = "@@ -1,2 +1,2 @@\n a\n-b\n+b\n\\ No newline at end of file";
+        assert_eq!(apply_hunks("a\nb\n", remove).unwrap().0, "a\nb");
+        let add = "@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+b";
+        assert_eq!(apply_hunks("a\nb", add).unwrap().0, "a\nb\n");
+        // Not said: as it was.
+        assert_eq!(
+            apply_hunks("a\nb", "@@ -2 +2 @@\n-b\n+c").unwrap().0,
+            "a\nc"
+        );
+    }
+
+    #[test]
+    fn a_diff_that_shows_line_endings_sets_them() {
+        let applied = |file: &str, diff: &str| apply_hunks(file, diff).unwrap().0;
+        assert_eq!(applied("a\nb\n", "@@ -1 +1 @@\n-a\n+a\r\n"), "a\r\nb\n");
+        assert_eq!(applied("a\r\nb\r\n", "@@ -1 +1 @@\n-a\r\n+a\n"), "a\nb\r\n");
+        // One that came through something that made all its lines CRLF.
+        assert_eq!(applied("a\nb\n", "@@ -1 +1 @@\r\n-a\r\n+c\r\n"), "c\nb\n");
+        // And one that shows none.
+        assert_eq!(applied("a\r\nb\r\n", "@@ -1 +1 @@\n-a\n+c\n"), "c\r\nb\r\n");
+    }
+
+    /// What git writes for a change must give exactly that change.
+    #[test]
+    fn diffs_made_by_git_apply_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old_file, new_file) = (dir.path().join("old"), dir.path().join("new"));
+        let mut seed = 7u32;
+        let mut random = move |below: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % below
+        };
+        for round in 0..45 {
+            let mut old = String::new();
+            let mut new = String::new();
+            for _ in 0..1 + random(12) {
+                // Some files with CRLF, some with both.
+                let eol = match round % 5 {
+                    0 => "\r\n",
+                    1 if random(2) == 0 => "\r\n",
+                    _ => "\n",
+                };
+                let line = format!("line {}{eol}", random(4));
+                match random(5) {
+                    0 => old.push_str(&line),
+                    1 => new.push_str(&line),
+                    2 => {
+                        old.push_str(&line);
+                        new.push_str(&format!("changed {}{eol}", random(3)));
+                    }
+                    _ => {
+                        old.push_str(&line);
+                        new.push_str(&line);
+                    }
+                }
+            }
+            if round % 3 == 0 {
+                old = old.trim_end().to_string();
+            }
+            if round % 4 == 0 {
+                new = new.trim_end().to_string();
+            }
+            if old == new || old.is_empty() {
+                continue;
+            }
+            fs::write(&old_file, &old).unwrap();
+            fs::write(&new_file, &new).unwrap();
+            for context in ["-U0", "-U1", "-U3"] {
+                let output = std::process::Command::new("git")
+                    .args([
+                        "-c",
+                        "core.autocrlf=false",
+                        "diff",
+                        "--no-index",
+                        "--no-color",
+                    ])
+                    .args(["--no-ext-diff", context, "old", "new"])
+                    .current_dir(dir.path())
+                    .output()
+                    .unwrap();
+                let diff = String::from_utf8(output.stdout).unwrap();
+                let (applied, _) = apply_hunks(&old, &diff)
+                    .unwrap_or_else(|error| panic!("{error}\n{old:?}\n{diff}"));
+                if diff.contains('\r') || !old.contains('\r') || round % 5 == 0 {
+                    assert_eq!(applied, new, "{context}\n{old:?}\n{diff}");
+                } else {
+                    // Only new LF lines, in a file with both endings.
+                    assert_eq!(applied.replace('\r', ""), new.replace('\r', ""));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edits_of_a_crlf_file_match_and_stay_crlf() {
+        let dir = temp_dir();
+        let file = format!("{dir}/dos.txt");
+        fs::write(&file, "a\r\nb\r\nc\r\n").unwrap();
+        let call = serde_json::json!({
+            "operation": "replace", "file": file, "old_string": "a\nb", "new_string": "x\ny\nz"
+        });
+        let args = crate::tools::normalize_tool_args("edit", &call.to_string());
+        let out = EditTool.execute(&args).unwrap();
+        assert!(out.starts_with("Replaced in"), "{out}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "x\r\ny\r\nz\r\nc\r\n");
+
+        // Text that starts with a line break takes the whole of it.
+        fs::write(&file, "a\r\nb\r\nc\r\n").unwrap();
+        let call = serde_json::json!({
+            "operation": "replace", "file": file, "old_string": "\nb", "new_string": ""
+        });
+        EditTool.execute(&call.to_string()).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a\r\nc\r\n");
+
+        // One stray CRLF does not turn the rest of the file into CRLF.
+        fs::write(&file, "a\r\nb\nc\nd\n").unwrap();
+        EditTool
+            .execute(&format!("lines {file} 2-2 ||| B"))
+            .unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a\r\nB\nc\nd\n");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn old_text_that_ends_like_the_separator_is_replaced_whole() {
+        let dir = temp_dir();
+        let file = format!("{dir}/f.txt");
+        fs::write(&file, "x |||\n").unwrap();
+        let call = serde_json::json!({
+            "operation": "replace", "file": file, "old_string": "x |||", "new_string": "NEW"
+        });
+        EditTool
+            .execute(&crate::tools::normalize_tool_args(
+                "edit",
+                &call.to_string(),
+            ))
+            .unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "NEW\n");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn every_edit_command_reads_the_home_shorthand() {
+        for call in [
+            "diff ~/openshield-no-such-file\n@@ -1 +1 @@\n-a\n+b",
+            "lines ~/openshield-no-such-file 1-1 ||| x",
+        ] {
+            let error = format!("{:#}", EditTool.execute(call).unwrap_err());
+            assert!(!error.contains('~'), "{call}: {error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backups_are_closed_to_other_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir();
+        let file = format!("{dir}/f.txt");
+        fs::write(&file, "one").unwrap();
+        EditTool.execute(&format!("write {file} two")).unwrap();
+        let mode = fs::metadata(format!("{dir}/state"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
         cleanup(&dir);
     }
 
